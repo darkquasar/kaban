@@ -146,4 +146,11 @@ fn each_statement_shape_gets_the_loop_order_its_estimates_imply() {
     );
     assert_eq!(point.rows.len(), 1, "{point:?}");
     assert_eq!(point.rows, full.rows);
+    // Only a byte comparison is answered by the lookup: NOCASE matches an uppercased id.
+    let nocase = run(
+        &store,
+        "SELECT id FROM search('seaglass', 10) WHERE id = ?1 COLLATE NOCASE",
+        vec![SqlValue::Text(hub.to_string().to_uppercase())],
+    );
+    assert_eq!(nocase.rows, vec![vec![SqlValue::Text(hub.to_string())]]);
 }

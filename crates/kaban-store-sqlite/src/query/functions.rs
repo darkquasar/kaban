@@ -189,7 +189,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 let lookup = input
                     .constraints
                     .iter()
-                    .position(|c| c.column == "id" && c.op == ConstraintOp::Eq);
+                    .position(|c| c.column == "id" && c.op == ConstraintOp::Eq && c.binary);
                 if let Some(bit) = lookup {
                     // One ranking per statement serves every lookup: each is a probe of it.
                     return Plan {

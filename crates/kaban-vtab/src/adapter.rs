@@ -529,6 +529,9 @@ impl FunctionTable {
                 column: column_name,
                 op,
                 value,
+                binary: info
+                    .collation(index)
+                    .is_ok_and(|c| c.eq_ignore_ascii_case("BINARY")),
             });
             sources.push((index, column, op));
         }
