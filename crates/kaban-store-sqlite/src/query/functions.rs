@@ -556,7 +556,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 if scan.strategy == KNOWN_EMPTY || k == 0 {
                     Data::Empty
                 } else {
-                    let ranked = self.ranked(q, k, budget)?;
+                    let (slot, ranked) = self.ranked(q, k, budget)?;
                     let next = match (scan.strategy, scan.bound) {
                         (POINT_LOOKUP, [id]) => {
                             let at = ranked.hits.iter().position(
@@ -566,7 +566,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                         }
                         _ => 0..ranked.hits.len(),
                     };
-                    Data::Search { ranked, next }
+                    Data::Search { ranked, next, slot }
                 }
             }
             ("body", [Value::Text(id)]) => Data::Body(self.body(id, budget)?),
@@ -575,18 +575,23 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         };
         Ok(Cursor {
             data,
+            held: None,
             _storage: storage,
         })
     }
-    /// The ranking of `search(q, k)`, computed once per statement and shared by its scans.
-    fn ranked(&self, q: &str, k: usize, budget: &QueryBudget) -> Result<Rc<Ranked>> {
-        let known = self
-            .ranked
-            .borrow()
-            .iter()
-            .find_map(|(text, n, ranked)| (text == q && *n == k).then(|| Rc::clone(ranked)));
-        if let Some(ranked) = known {
-            return Ok(ranked);
+    /// The ranking of `search(q, k)` with its slot in the statement's cache, computed once per
+    /// statement and shared by its scans.
+    fn ranked(&self, q: &str, k: usize, budget: &QueryBudget) -> Result<(usize, Rc<Ranked>)> {
+        let known =
+            self.ranked
+                .borrow()
+                .iter()
+                .enumerate()
+                .find_map(|(slot, (text, n, ranked))| {
+                    (text == q && *n == k).then(|| (slot, Rc::clone(ranked)))
+                });
+        if let Some(known) = known {
+            return Ok(known);
         }
         let mut charge = budget.reserve(0)?;
         super::charge(
@@ -598,10 +603,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             hits,
             _charge: charge,
         });
-        self.ranked
-            .borrow_mut()
-            .push((q.to_owned(), k, Rc::clone(&ranked)));
-        Ok(ranked)
+        let mut cache = self.ranked.borrow_mut();
+        cache.push((q.to_owned(), k, Rc::clone(&ranked)));
+        Ok((cache.len() - 1, ranked))
     }
     /// The top `k` matches of `q` by (score desc, public `NodeId` asc) as (id, score) (GRA-07,
     /// REC-02). The reader breaks ties by local id, so its pages are read until a score below
@@ -771,7 +775,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 }
                 ("rels", Value::Text(names)) => rels = Some(names),
                 // NodeId arguments, looked up when the function reads them.
-                (_, Value::Text(_)) => {}
+                ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_)) => {}
                 (argument, _) => return Err(refused(argument, "wrong argument type")),
             }
         }
@@ -1025,7 +1029,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         self.guard.body_lookup(|| {
             self.tx
                 .query_row(
-                    "SELECT text FROM main.node WHERE id=?1 AND lifecycle <> 'purged'",
+                    "SELECT text FROM main.node WHERE id=?1 AND lifecycle IN ('active','archived')",
                     [id],
                     |row| {
                         body = Some(self.decode_body(row.get_ref(0)?, budget));
@@ -1111,6 +1115,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
 
 pub(super) struct Cursor {
     data: Data,
+    /// The charge of the row last handed to SQLite, held until the next row or the close.
+    held: Option<BudgetLease>,
     _storage: BudgetLease,
 }
 /// One statement's ranking of a `search(q, k)`, with its charge.
@@ -1124,6 +1130,8 @@ enum Data {
     Search {
         ranked: Rc<Ranked>,
         next: Range<usize>,
+        /// The ranking's slot in the statement's cache, which sets its rowid range.
+        slot: usize,
     },
     Body(Option<(String, BudgetLease)>),
     Table(Table),
@@ -1218,6 +1226,8 @@ impl ExecutionPayload for Payload<'_, '_> {
         cursor: &mut Cursor,
         _budget: &QueryBudget,
     ) -> Option<std::result::Result<Vec<Value>, FnError>> {
+        // SQLite has moved past the previous row by the time it asks for the next one.
+        let _previous = cursor.held.take();
         let row = match &mut cursor.data {
             Data::Empty => return None,
             Data::Model(at) => {
@@ -1225,11 +1235,13 @@ impl ExecutionPayload for Payload<'_, '_> {
                 *at += 1;
                 return Some(Ok(row.clone()));
             }
-            Data::Search { ranked, next } => {
-                // Its rank is a hit's rowid in every scan, point lookups included.
+            Data::Search { ranked, next, slot } => {
+                // A hit's rowid is its rank within its ranking's own range of 1501 (k is at most
+                // 1500), in every scan of the statement, point lookups included.
                 let at = next.next()?;
                 let (id, score) = ranked.hits.get(at)?;
-                let rowid = i64::try_from(at + 1).unwrap_or(i64::MAX);
+                let rowid = i64::try_from(slot.saturating_mul(1501).saturating_add(at + 1))
+                    .unwrap_or(i64::MAX);
                 Ok(vec![
                     Value::Text(id.clone()),
                     Value::Real(*score),
@@ -1237,7 +1249,8 @@ impl ExecutionPayload for Payload<'_, '_> {
                 ])
             }
             Data::Body(body) => {
-                let (body, _charge) = body.take()?;
+                let (body, charge) = body.take()?;
+                cursor.held = Some(charge);
                 Ok(vec![Value::Text(body)])
             }
             Data::Table(table) => {

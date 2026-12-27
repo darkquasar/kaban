@@ -1,9 +1,9 @@
 //! The public query connection permits model reads and refuses other statement classes.
 #![allow(clippy::unwrap_used, clippy::panic)]
 mod common;
-use common::{Scratch, created};
+use common::{Scratch, created, ctx};
 use kaban_core::{
-    MemoryStore, QueryLimits, SchemaStore, SqlValue, Statement, StoreError, ViewName,
+    ForgetMode, MemoryStore, QueryLimits, SchemaStore, SqlValue, Statement, StoreError, ViewName,
 };
 use kaban_store_sqlite::SqliteStore;
 use sha2::Digest as _;
@@ -356,6 +356,23 @@ fn a_body_reads_back_exactly_and_a_large_one_is_refused_by_value_bytes() {
         store.query(&unknown, &QueryLimits::default()).unwrap().rows,
         Vec::<Vec<SqlValue>>::new()
     );
+    // A forgotten node keeps its text in storage, but its body is no longer read back.
+    for mode in [ForgetMode::Tombstone, ForgetMode::Invalidate] {
+        let gone = created(&store, "Fact", "a note left behind").id;
+        store
+            .forget(&kaban_core::NodeId::parse(&gone).unwrap(), mode, &ctx())
+            .unwrap();
+        let mut forgotten = statement("SELECT body FROM body(?1)");
+        forgotten.params.push(SqlValue::Text(gone));
+        assert_eq!(
+            store
+                .query(&forgotten, &QueryLimits::default())
+                .unwrap()
+                .rows,
+            Vec::<Vec<SqlValue>>::new(),
+            "{mode:?}"
+        );
+    }
     let small = QueryLimits {
         value_bytes: 100,
         ..Default::default()

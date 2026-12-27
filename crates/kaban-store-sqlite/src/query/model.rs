@@ -126,19 +126,7 @@ impl Model {
             stored: BTreeSet::new(),
             storage,
         };
-        let mut names = tx
-            .prepare("SELECT lower(name) FROM main.sqlite_master")
-            .sql()?;
-        let mut names = names.query([]).sql()?;
-        while let Some(row) = names.next().sql()? {
-            budget.check()?;
-            let name: String = row.get(0).sql()?;
-            super::charge(
-                &mut model.storage,
-                (size_of::<String>() + name.len()) as u64,
-            )?;
-            model.stored.insert(name);
-        }
+        model.read_stored(tx, "main", budget)?;
         let mut counts = BTreeMap::new();
         for d in defs.values() {
             if !d.per_commit {
@@ -346,7 +334,28 @@ impl Model {
                 )?;
             }
         }
+        // The views just installed are stored objects too: a private one is never a free name.
+        model.read_stored(tx, "temp", budget)?;
         Ok(model)
+    }
+    /// Adds the lowercase name of every object stored in `schema` (`main` or `temp`).
+    fn read_stored(
+        &mut self,
+        tx: &Transaction<'_>,
+        schema: &str,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        let mut names = tx
+            .prepare(&format!("SELECT lower(name) FROM {schema}.sqlite_master"))
+            .sql()?;
+        let mut names = names.query([]).sql()?;
+        while let Some(row) = names.next().sql()? {
+            budget.check()?;
+            let name: String = row.get(0).sql()?;
+            super::charge(&mut self.storage, (size_of::<String>() + name.len()) as u64)?;
+            self.stored.insert(name);
+        }
+        Ok(())
     }
     const EDGE_FROM: &'static str = "FROM main.edge e JOIN main.node s ON s.rid=e.src JOIN main.node d ON d.rid=e.dst WHERE s.lifecycle <> 'purged' AND d.lifecycle <> 'purged'";
     fn endpoints() -> Fields {

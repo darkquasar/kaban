@@ -781,6 +781,76 @@ fn search_breaks_score_ties_by_public_node_id_whatever_the_local_order() {
     }
 }
 
+/// QRY-06: a tie group longer than one page is read pass by pass, and that reading is charged
+/// to the request: at the least budget (to 1 KiB) that answers a one-page search of the same
+/// store, the tied search is refused by `memory_bytes`; a sufficient budget gets its winners.
+#[test]
+fn a_tie_group_read_over_many_pages_is_charged_to_the_memory_budget() {
+    let scratch = Scratch::new("kaban-query", "ties-memory");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (ties, k) = (200, 3);
+    let ids: Vec<NodeId> = (0..ties).map(|_| NodeId::new()).collect();
+    let texts = ids.iter().map(|_| "lanternfly").chain(["mothwing"; 2]);
+    let ops = ids
+        .iter()
+        .cloned()
+        .chain([NodeId::new(), NodeId::new()])
+        .zip(texts)
+        .map(|(id, text)| Op::UpsertNode {
+            id,
+            node: NewNode {
+                kind: "Fact".into(),
+                text: text.into(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
+        .unwrap();
+    let search = |q: &str, memory_bytes: u64| {
+        let statement = Statement {
+            view: ViewName::Main,
+            sql: format!("SELECT id FROM search('{q}', {k})"),
+            params: vec![],
+        };
+        let limits = QueryLimits {
+            time: WAIT,
+            memory_bytes,
+            ..Default::default()
+        };
+        store.query(&statement, &limits)
+    };
+    let (mut short, mut enough) = (1_u64 << 10, 1_u64 << 30);
+    while enough - short > 1 << 10 {
+        let mid = short.midpoint(enough);
+        if search("mothwing", mid).is_ok() {
+            enough = mid;
+        } else {
+            short = mid;
+        }
+    }
+    let tight = search("lanternfly", enough);
+    assert!(
+        matches!(
+            tight,
+            Err(kaban_core::StoreError::QueryLimit {
+                limit: "memory_bytes",
+                ..
+            })
+        ),
+        "{enough}: {tight:?}"
+    );
+    let mut want: Vec<_> = ids.iter().map(ToString::to_string).collect();
+    want.sort();
+    let want: Vec<_> = want
+        .into_iter()
+        .take(k)
+        .map(|id| vec![SqlValue::Text(id)])
+        .collect();
+    assert_eq!(search("lanternfly", 1 << 30).unwrap().rows, want);
+}
+
 /// GRA-08: `expand` reports every edge it met next to the nodes, a cycle's back-edge included,
 /// at a `code@` view where per-commit relations have no row view.
 #[test]
@@ -1093,6 +1163,10 @@ fn every_graph_function_answers_as_the_engine_does_in_public_node_ids() {
         (
             format!("SELECT degree FROM degree('{c}', {rels}, 'sideways')"),
             "dir",
+        ),
+        (
+            format!("SELECT id FROM time_window_expand('{a}', {rels}, 'x', 4, 3, 10)"),
+            "since",
         ),
         (format!("SELECT id FROM pagerank({rels})"), "cap"),
     ] {
