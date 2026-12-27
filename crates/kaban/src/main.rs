@@ -167,7 +167,7 @@ enum BenchCg {
     /// The rollup bench
     Rollup(bench::rollup::Args),
     /// The query bench
-    Query,
+    Query(bench::query::Args),
     /// The code graph bench
     Code,
     /// The git history bench

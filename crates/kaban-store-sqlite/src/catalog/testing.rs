@@ -30,6 +30,8 @@ use super::pin::{Pin, PinnedView, budget_exceeded};
 use super::tables::{ExtentId, ExtentRef, SedimentRow, SedimentSeq};
 use crate::SqliteStore;
 
+pub mod s1;
+
 /// The classes the test helpers load sediment for: the test class's alone.
 const TEST: &[ExtentClass] = &[ExtentClass::Test];
 
