@@ -49,6 +49,10 @@ thread_local! {
     pub(crate) static DOCS_COLLECTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`Budgeted`] cancels its budget once it has collected this many documents.
     pub(crate) static CANCEL_AT_DOC: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// The segments [`Budgeted`] built a scorer for: the tests count them.
+    pub(crate) static SEGMENTS_SCORED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// [`Budgeted`] cancels its budget on entering the segment with this ordinal.
+    pub(crate) static CANCEL_AT_SEGMENT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
 }
 
 /// Effective `[text, summary, tags, ident_terms]` weights.
@@ -604,7 +608,7 @@ fn top(
     Ok(page)
 }
 
-/// `inner` collecting one document at a time and checking `budget` at each segment's start and
+/// `inner` collecting one document at a time and checking `budget` on entering each segment and
 /// every [`DOC_BATCH`] documents, so a cancelled or late query stops inside one large segment
 /// (C8, PC-17). Tantivy sees an internal error; [`top`] reports the budget's.
 struct Budgeted<'b, C> {
@@ -641,9 +645,20 @@ impl<C: Collector> Collector for Budgeted<'_, C> {
         ord: SegmentOrdinal,
         segment: &SegmentReader,
     ) -> tantivy::Result<<C::Child as SegmentCollector>::Fruit> {
+        #[cfg(test)]
+        if ord == CANCEL_AT_SEGMENT.get() {
+            self.budget.cancel();
+        }
+        // Before the segment's collector and scorer exist: a segment without matches would
+        // otherwise never reach the loop's check.
+        if self.budget.check().is_err() {
+            return Err(TantivyError::InternalError("query budget exceeded".into()));
+        }
         let mut child = self.for_segment(ord, segment)?;
         let alive = segment.alive_bitset();
         let mut scorer = weight.scorer(segment, 1.0)?;
+        #[cfg(test)]
+        SEGMENTS_SCORED.set(SEGMENTS_SCORED.get() + 1);
         let mut doc = scorer.doc();
         let mut seen: u32 = 0;
         while doc != TERMINATED {
@@ -1114,5 +1129,56 @@ mod tests {
             collected <= u64::from(super::DOC_BATCH),
             "documents collected after the cancellation: {collected}"
         );
+    }
+
+    /// C8: collection checks the budget on entering each segment, before its scorer is built,
+    /// so a query cancelled between segments stops there even when no later segment matches.
+    #[test]
+    fn a_search_cancelled_between_segments_builds_no_further_scorer() {
+        // Arrange: three segments, one match in the first; cancelled entering the second
+        let (index, fields, weights) = raw_index();
+        let mut writer = index.writer_with_num_threads(1, 32 << 20).unwrap();
+        for (n, text) in ["quokka", "wombat", "wombat"].into_iter().enumerate() {
+            writer
+                .add_document(doc(&fields, i64::try_from(n).unwrap(), "default", text))
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 3);
+        let budget = QueryBudget::new(u64::MAX, None);
+        super::SEGMENTS_SCORED.set(0);
+        super::CANCEL_AT_SEGMENT.set(1);
+
+        // Act
+        let outcome = run_hiding(
+            &fields,
+            &weights,
+            &searcher,
+            &TextQuery {
+                text: "quokka",
+                mode: MatchMode::Lexical,
+                filter: SeedFilter::of(&RecallQuery::default()),
+                limit: 10,
+                sufficient: 1,
+                skip: 0,
+            },
+            &[],
+            &budget,
+        );
+        super::CANCEL_AT_SEGMENT.set(u32::MAX);
+
+        // Assert
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::Error::Budget(BudgetExceeded {
+                    limit: Limit::Cancelled,
+                    ..
+                }))
+            ),
+            "expected the budget's cancellation, got {outcome:?}"
+        );
+        assert_eq!(super::SEGMENTS_SCORED.get(), 1, "segments scored");
     }
 }
