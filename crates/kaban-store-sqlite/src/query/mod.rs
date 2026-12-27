@@ -13,6 +13,9 @@ use kaban_vtab::{Execution, RequestScope, Runtime};
 use rusqlite::{Batch, ErrorCode, OpenFlags, fallible_iterator::FallibleIterator, types::ValueRef};
 use std::path::Path;
 
+/// The most rows a statement may return, and the largest `expand` cap (QRY-09).
+const ROW_CEILING: u32 = 1500;
+
 fn refused(construct: &str, reason: &str) -> StoreError {
     StoreError::QueryRefused {
         construct: construct.into(),
@@ -52,7 +55,7 @@ pub(crate) fn run(
 ) -> Result<RowSet> {
     let (limits, budget) = execution.into_parts();
     budget.check().map_err(exceeded)?;
-    if limits.rows > 1500 {
+    if limits.rows > ROW_CEILING {
         return Err(limit("rows", u64::from(limits.rows)));
     }
     let result = execute(store, path, statement, &limits, &budget);

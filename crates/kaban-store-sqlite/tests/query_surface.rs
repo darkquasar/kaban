@@ -639,3 +639,170 @@ fn a_named_code_view_uses_h_after_locking_g_and_ignores_h_plus_one() {
         matches!(store.query(&sql,&limits),Err(kaban_core::StoreError::QueryRefused{construct,..}) if construct=="view")
     );
 }
+
+fn main_query(
+    store: &SqliteStore,
+    sql: &str,
+    params: Vec<SqlValue>,
+) -> kaban_core::Result<kaban_core::RowSet> {
+    let statement = Statement {
+        view: ViewName::Main,
+        sql: sql.into(),
+        params,
+    };
+    let limits = QueryLimits {
+        time: WAIT,
+        ..Default::default()
+    };
+    store.query(&statement, &limits)
+}
+
+/// GRA-04, QRY-09: `expand` checks its cap and depth before it looks at the graph, so an
+/// unknown source cannot turn a bad request into an empty success; an unknown relation is
+/// refused by name.
+#[test]
+fn expand_refuses_bad_caps_depths_and_unknown_relations_before_graph_lookups() {
+    let scratch = Scratch::new("kaban-query", "expand-bounds");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let known = nid(&created(&store, "Fact", "a quiet harbor").id);
+    let unknown = SqlValue::Text(NodeId::new().to_string());
+    let run = |src: &SqlValue, rels: &str, depth: i64, cap: i64| {
+        main_query(
+            &store,
+            &format!("SELECT id FROM expand(?1,'{rels}',{depth},{cap})"),
+            vec![src.clone()],
+        )
+    };
+
+    let over = run(&unknown, "RELATES_TO", 1, 1501);
+    assert!(
+        matches!(
+            over,
+            Err(kaban_core::StoreError::QueryLimit {
+                limit: "cap",
+                value: 1501
+            })
+        ),
+        "{over:?}"
+    );
+    assert_eq!(
+        run(&unknown, "RELATES_TO", 1, 1500).unwrap().rows,
+        Vec::<Vec<SqlValue>>::new()
+    );
+    for (depth, cap, construct) in [(1, 0, "cap"), (1, -1, "cap"), (0, 10, "depth")] {
+        let refused = run(&unknown, "RELATES_TO", depth, cap);
+        assert!(
+            matches!(&refused, Err(kaban_core::StoreError::QueryRefused { construct: c, .. }) if c == construct),
+            "depth {depth} cap {cap}: {refused:?}"
+        );
+    }
+    let src = SqlValue::Text(known.to_string());
+    let unknown_rel = run(&src, "RELATES_TO,NO_SUCH_REL", 1, 10);
+    assert!(
+        matches!(&unknown_rel, Err(kaban_core::StoreError::QueryRefused { reason, .. }) if reason.contains("NO_SUCH_REL")),
+        "{unknown_rel:?}"
+    );
+}
+
+/// GRA-07, REC-02: `search` cuts its top k among tied scores by public `NodeId`, so two stores
+/// holding the same public records in different local orders return the same rows.
+#[test]
+fn search_breaks_score_ties_by_public_node_id_whatever_the_local_order() {
+    let ids: Vec<NodeId> = (0..6).map(|_| NodeId::new()).collect();
+    let mut want: Vec<_> = ids.iter().map(ToString::to_string).collect();
+    want.sort();
+    want.truncate(3);
+    let want: Vec<_> = want
+        .into_iter()
+        .map(|id| vec![SqlValue::Text(id)])
+        .collect();
+    // New ids sort by creation, so the reverse insertion gives local ids the opposite order.
+    for (name, reversed) in [("ties-reverse", true), ("ties-forward", false)] {
+        let scratch = Scratch::new("kaban-query", name);
+        let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+        let mut order = ids.clone();
+        if reversed {
+            order.reverse();
+        }
+        let ops = order
+            .into_iter()
+            .map(|id| Op::UpsertNode {
+                id,
+                node: NewNode {
+                    kind: "Fact".into(),
+                    text: "lanternfly".into(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        store
+            .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
+            .unwrap();
+        let found = main_query(&store, "SELECT id FROM search('lanternfly', 3)", vec![]).unwrap();
+        assert_eq!(found.rows, want, "{name}");
+        assert!(found.truncated, "{name}: six matches cut to three");
+    }
+}
+
+/// GRA-08: `expand` reports every edge it met next to the nodes, a cycle's back-edge included,
+/// at a `code@` view where per-commit relations have no row view.
+#[test]
+fn expand_reports_a_cycle_back_edge_at_a_code_view() {
+    let scratch = Scratch::new("kaban-query", "code-cycle");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let a = nid(&created(&store, "Fact", "cycle start").id);
+    let b = nid(&created(&store, "Fact", "cycle end").id);
+    let view: ViewName = CODE.parse().unwrap();
+    for (src, dst) in [(&a, &b), (&b, &a)] {
+        catalog_testing::publish_code_batch(
+            &store,
+            &scratch.db(),
+            &view,
+            WriteBatch::new(WorkspaceId::default(), vec![]),
+            src,
+            dst,
+            "RELATES_TO",
+        )
+        .unwrap();
+    }
+    let statement = Statement {
+        view,
+        sql: "SELECT kind, from_id, id, rel, depth FROM expand(?1,'RELATES_TO',2,10)".into(),
+        params: vec![SqlValue::Text(a.to_string())],
+    };
+    let limits = QueryLimits {
+        time: WAIT,
+        ..Default::default()
+    };
+    let text = |s: &str| SqlValue::Text(s.into());
+    let rows = store
+        .query(&statement, &limits)
+        .map(|r| r.rows)
+        .map_err(|e| e.to_string());
+    assert_eq!(
+        rows,
+        Ok(vec![
+            vec![
+                text("node"),
+                SqlValue::Null,
+                text(b.as_str()),
+                SqlValue::Null,
+                SqlValue::Integer(1)
+            ],
+            vec![
+                text("edge"),
+                text(a.as_str()),
+                text(b.as_str()),
+                text("RELATES_TO"),
+                SqlValue::Null
+            ],
+            vec![
+                text("edge"),
+                text(b.as_str()),
+                text(a.as_str()),
+                text("RELATES_TO"),
+                SqlValue::Null
+            ],
+        ])
+    );
+}

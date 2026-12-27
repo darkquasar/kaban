@@ -506,7 +506,8 @@ fn the_work_file_loads_typed_columns_and_rollups_under_the_qualified_label() {
         let parent = SqlValue::Text(epic.to_string());
         let joined = public(
             "SELECT s.id,p.id,c.id FROM search(?1,1) s
-            JOIN expand(s.id,'work:PART_OF',1,1) p JOIN expand(p.id,'RELATES_TO',1,1) c",
+            JOIN expand(s.id,'work:PART_OF',1,1) p JOIN expand(p.id,'RELATES_TO',1,1) c
+            WHERE p.kind='node' AND c.kind='node'",
             vec![SqlValue::Text("taskmarker719".into())],
         )
         .unwrap();
@@ -780,6 +781,16 @@ rels:
     assert_eq!(
         query("SELECT rel FROM edges", vec![]).unwrap().rows,
         vec![vec![SqlValue::Text("scoped:MEASURED".into())]]
+    );
+    // Rows and graph agree at one view: a per-commit relation is reached at a code view only.
+    let history_expand = query(
+        "SELECT id FROM expand(?1,'scoped:HISTORY',1,10)",
+        vec![SqlValue::Text(src.to_string())],
+    );
+    assert!(
+        matches!(&history_expand, Err(kaban_core::StoreError::QueryRefused { reason, .. })
+            if reason.contains("scoped:HISTORY") && reason.contains("code@")),
+        "{history_expand:?}"
     );
     let arguments = query(
         "SELECT column_name FROM model() WHERE kind='function'

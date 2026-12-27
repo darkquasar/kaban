@@ -24,6 +24,8 @@ pub(super) struct Model {
     public: BTreeMap<String, String>,
     pub(super) rows: Vec<Vec<Value>>,
     pub(super) max_row_bytes: u64,
+    /// The stored names of the per-commit relations: no row view, reached at a `code@` view.
+    pub(super) per_commit: BTreeSet<String>,
     storage: BudgetLease,
 }
 
@@ -108,6 +110,7 @@ impl Model {
             public: BTreeMap::new(),
             rows: vec![],
             max_row_bytes: 0,
+            per_commit: BTreeSet::new(),
             storage,
         };
         let mut counts = BTreeMap::new();
@@ -191,11 +194,14 @@ impl Model {
                 ],
             )]),
         )?;
-        let rels: Vec<_> = defs
-            .values()
-            .filter(|d| d.kind == "rel" && d.per_commit)
-            .map(|d| literal(&d.name))
-            .collect();
+        for d in defs.values().filter(|d| d.kind == "rel" && d.per_commit) {
+            super::charge(
+                &mut model.storage,
+                (size_of::<String>() + d.name.len()) as u64,
+            )?;
+            model.per_commit.insert(d.name.clone());
+        }
+        let rels: Vec<_> = model.per_commit.iter().map(|name| literal(name)).collect();
         let mut edge_filter = String::new();
         if !rels.is_empty() {
             let _ = write!(edge_filter, " AND e.rel NOT IN ({})", rels.join(","));

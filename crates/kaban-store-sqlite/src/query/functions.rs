@@ -7,7 +7,7 @@ use crate::sql_error::SqlResultExt;
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::text_index::{MatchMode, Searched, SeedFilter, TextHit, TextQuery};
 use kaban_core::{NodeId, Result, StoreError, ViewName};
-use kaban_index_graph::{Caps, Charged, Direction, Reached, RelSelection};
+use kaban_index_graph::{Caps, Charged, Direction, LocalId, Reached, RelId, RelSelection};
 use kaban_vtab::{
     Arg, ColumnDef, ColumnKind, ExecutionPayload, FnError, Plan, PlanInput, QueryConnection, Scan,
     Value,
@@ -28,15 +28,25 @@ const fn column(name: &'static str, kind: ColumnKind, hidden: bool) -> ColumnDef
 }
 
 use ColumnKind::{Integer, Real, Text};
+/// `search(q, k)`: the top `k` matches by score, ties by public `NodeId`; a statement whose
+/// matches `k` cut reports `truncated`, as for its final row cap.
 const SEARCH: &[ColumnDef] = &[
     column("id", Text, false),
     column("score", Real, false),
     column("q", Text, true),
     column("k", Integer, true),
 ];
+/// `expand(src, rels, depth, cap)`: `rels` is a comma-separated list of relation names and
+/// `cap` bounds the distinct nodes reached from `src` across all of them (GRA-01, GRA-04). Each
+/// reached node is one `kind = 'node'` row with its first depth; each edge met, back-edges
+/// included, is one `kind = 'edge'` row from `from_id` along `rel` to `id` (GRA-08). A cut
+/// reports `truncated`.
 const EXPAND: &[ColumnDef] = &[
     column("id", Text, false),
     column("depth", Integer, false),
+    column("kind", Text, false),
+    column("from_id", Text, false),
+    column("rel", Text, false),
     column("src", Text, true),
     column("rels", Text, true),
     column("max_depth", Integer, true),
@@ -185,76 +195,65 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             }
             ("search", [Value::Text(q), Value::Integer(k)]) => {
                 let limit = usize::try_from(*k).map_err(|_| refused("search", "invalid k"))?;
-                if scan.strategy == 1 {
-                    return Ok(Cursor {
-                        data: Data::Empty,
-                        _storage: storage,
-                    });
-                }
-                super::charge(
-                    &mut storage,
-                    (limit as u64).saturating_mul(size_of::<TextHit>() as u64),
-                )?;
-                let inputs = self
-                    .text
-                    .get()
-                    .ok_or_else(|| refused("search", "no pinned text inputs"))?;
-                let query = TextQuery {
-                    text: q,
-                    mode: MatchMode::Lexical,
-                    filter: SeedFilter {
-                        kinds: &[],
-                        tags: &[],
-                        workspace_id: None,
-                        code_ref: None,
-                    },
-                    limit,
-                    sufficient: limit,
-                    skip: 0,
-                };
-                if limit == 0 {
+                if scan.strategy == 1 || limit == 0 {
                     Data::Empty
                 } else {
-                    let index = &self.store.text_index;
-                    match inputs.with_reader(
-                        index,
-                        inputs.select(index),
-                        budget,
-                        |reader, snapshot| reader.search(snapshot, &query, budget),
-                    )? {
-                        Searched::Hits { hits, .. } => Data::Search(hits.into_iter()),
-                        Searched::Unavailable => {
-                            return Err(refused("search", "text index unavailable"));
-                        }
-                    }
+                    Data::Search(self.top(q, limit, &mut storage, budget)?.into_iter())
                 }
             }
             (
                 "expand",
                 [
                     Value::Text(src),
-                    Value::Text(rel),
+                    Value::Text(rels),
                     Value::Integer(depth),
                     Value::Integer(cap),
                 ],
             ) => {
+                // The request's own bounds come first: no graph lookup can hide a bad one.
+                if *cap > i64::from(super::ROW_CEILING) {
+                    return Err(super::limit("cap", cap.unsigned_abs()));
+                }
+                let caps = Caps {
+                    depth: u8::try_from(*depth)
+                        .ok()
+                        .filter(|d| *d > 0)
+                        .ok_or_else(|| refused("depth", "expand depth must be 1 to 255"))?,
+                    rows: u32::try_from(*cap)
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| refused("cap", "expand cap must be at least 1"))?,
+                };
                 let graph = self
                     .graph
                     .get()
                     .ok_or_else(|| refused("expand", "no pinned graph inputs"))?;
-                let caps = Caps {
-                    depth: u8::try_from(*depth).map_err(|_| refused("expand", "invalid depth"))?,
-                    rows: u32::try_from(*cap).map_err(|_| refused("expand", "invalid cap"))?,
-                };
+                // At most one name per input byte, each held with its id.
+                super::charge(
+                    &mut storage,
+                    (rels.len() as u64).saturating_mul(1 + size_of::<(RelId, String)>() as u64),
+                )?;
+                let mut names = Vec::new();
+                for name in rels.split(',') {
+                    if *self.view == ViewName::Main && self.model.per_commit.contains(name) {
+                        return Err(refused(
+                            "rels",
+                            &format!("per_commit relation {name} is reached at a code@ view"),
+                        ));
+                    }
+                    let id = graph
+                        .rel_id(name)
+                        .ok_or_else(|| refused("rels", &format!("unknown relation {name}")))?;
+                    names.push((id, name.to_owned()));
+                }
                 let source =
                     NodeId::parse(src).map_err(|_| refused("expand", "invalid source NodeId"))?;
-                let source = self.guard.id_lookup(|| graph.node_id_to_rid(&source))?;
-                match (source, graph.rel_id(rel)) {
-                    (Some(source), Some(rel)) => {
+                match self.guard.id_lookup(|| graph.node_id_to_rid(&source))? {
+                    Some(source) => {
                         let reached = kaban_index_graph::expand(
                             &graph.view(budget)?,
                             &[source],
-                            &RelSelection::only(vec![rel]),
+                            &RelSelection::only(names.iter().map(|(id, _)| *id).collect()),
                             Direction::Out,
                             caps,
                             budget,
@@ -263,9 +262,13 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                         if reached.truncated {
                             self.truncated.set(true);
                         }
-                        Data::Expand(reached, 0)
+                        Data::Expand {
+                            reached,
+                            names,
+                            at: 0,
+                        }
                     }
-                    _ => Data::Empty,
+                    None => Data::Empty,
                 }
             }
             _ => return Err(refused("arguments", "invalid table function arguments")),
@@ -274,6 +277,126 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             data,
             _storage: storage,
         })
+    }
+    /// The top `k` matches of `q` by (score desc, public `NodeId` asc) as (id, score) (GRA-07,
+    /// REC-02). The reader breaks ties by local id, so its window grows until every match tied
+    /// with the k-th is in it; a cut of the matches sets `truncated`.
+    fn top(
+        &self,
+        q: &str,
+        k: usize,
+        storage: &mut BudgetLease,
+        budget: &QueryBudget,
+    ) -> Result<Vec<(String, f64)>> {
+        let inputs = self
+            .text
+            .get()
+            .ok_or_else(|| refused("search", "no pinned text inputs"))?;
+        let index = &self.store.text_index;
+        // A hit, then its public id string and score.
+        let per_hit = (size_of::<TextHit>() + size_of::<(String, f64)>() + 36) as u64;
+        let mut window = k;
+        let mut charged = 0;
+        loop {
+            super::charge(storage, (window - charged) as u64 * per_hit)?;
+            charged = window;
+            let query = TextQuery {
+                text: q,
+                mode: MatchMode::Lexical,
+                filter: SeedFilter {
+                    kinds: &[],
+                    tags: &[],
+                    workspace_id: None,
+                    code_ref: None,
+                },
+                limit: window,
+                sufficient: k,
+                skip: 0,
+            };
+            let Searched::Hits { hits, exhausted } =
+                inputs.with_reader(index, inputs.select(index), budget, |reader, snapshot| {
+                    reader.search(snapshot, &query, budget)
+                })?
+            else {
+                return Err(refused("search", "text index unavailable"));
+            };
+            let kth = hits.get(k - 1).map(|h| h.score);
+            let last = hits.last().map(|h| h.score);
+            if !exhausted && kth.is_some() && last.map(f64::to_bits) == kth.map(f64::to_bits) {
+                window = window.saturating_mul(2);
+                continue;
+            }
+            if !exhausted || hits.len() > k {
+                self.truncated.set(true);
+            }
+            let mut ranked = hits
+                .into_iter()
+                .filter(|h| kth.is_none_or(|kth| h.score.total_cmp(&kth).is_ge()))
+                .map(|h| Ok((self.public_text_id(h.rid)?, h.score)))
+                .collect::<Result<Vec<_>>>()?;
+            ranked.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            ranked.truncate(k);
+            return Ok(ranked);
+        }
+    }
+    /// The public id of a text hit's node row.
+    fn public_text_id(&self, rid: i64) -> Result<String> {
+        self.guard.id_lookup(|| {
+            self.tx
+                .query_row(
+                    "SELECT id FROM main.node WHERE rid=?1 AND lifecycle <> 'purged'",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .sql()
+        })
+    }
+    /// The public id of a graph node.
+    fn public_graph_id(&self, n: LocalId) -> Result<String> {
+        let graph = self
+            .graph
+            .get()
+            .ok_or_else(|| refused("expand", "missing graph"))?;
+        self.guard
+            .id_lookup(|| graph.rid_to_node_id(n))?
+            .map(|id| id.to_string())
+            .ok_or_else(|| refused("expand", "missing public identity"))
+    }
+    /// The next `expand` row: the reached nodes, then the edges met.
+    fn expand_row(
+        &self,
+        reached: &Reached,
+        names: &[(RelId, String)],
+        at: usize,
+    ) -> Option<Result<Vec<Value>>> {
+        let text = |s: &str| Value::Text(s.into());
+        if let Some(&(n, depth)) = reached.nodes.get(at) {
+            return Some(self.public_graph_id(n).map(|id| {
+                let depth = Value::Integer(i64::from(depth));
+                vec![
+                    Value::Text(id),
+                    depth,
+                    text("node"),
+                    Value::Null,
+                    Value::Null,
+                ]
+            }));
+        }
+        let &(from, rel, to) = reached.edges.get(at - reached.nodes.len())?;
+        let rel = names
+            .iter()
+            .find(|(id, _)| *id == rel)
+            .map(|(_, name)| text(name))
+            .ok_or_else(|| refused("expand", "edge outside the selected relations"));
+        Some(rel.and_then(|rel| {
+            Ok(vec![
+                Value::Text(self.public_graph_id(to)?),
+                Value::Null,
+                text("edge"),
+                Value::Text(self.public_graph_id(from)?),
+                rel,
+            ])
+        }))
     }
     fn record(&self, error: StoreError) -> FnError {
         *self.error.borrow_mut() = Some(error);
@@ -291,8 +414,12 @@ pub(super) struct Cursor {
 enum Data {
     Model(usize),
     Empty,
-    Search(std::vec::IntoIter<TextHit>),
-    Expand(Charged<Reached>, usize),
+    Search(std::vec::IntoIter<(String, f64)>),
+    Expand {
+        reached: Charged<Reached>,
+        names: Vec<(RelId, String)>,
+        at: usize,
+    },
 }
 impl ExecutionPayload for Payload<'_, '_> {
     type Cursor = Cursor;
@@ -309,7 +436,7 @@ impl ExecutionPayload for Payload<'_, '_> {
         cursor: &mut Cursor,
         _budget: &QueryBudget,
     ) -> Option<std::result::Result<Vec<Value>, FnError>> {
-        let (id, value) = match &mut cursor.data {
+        let row = match &mut cursor.data {
             Data::Empty => return None,
             Data::Model(at) => {
                 let row = self.model.rows.get(*at)?;
@@ -317,37 +444,15 @@ impl ExecutionPayload for Payload<'_, '_> {
                 return Some(Ok(row.clone()));
             }
             Data::Search(hits) => {
-                let hit = hits.next()?;
-                let id: Result<String> = self.guard.id_lookup(|| {
-                    self.tx
-                        .query_row(
-                            "SELECT id FROM main.node WHERE rid=?1 AND lifecycle <> 'purged'",
-                            [hit.rid],
-                            |r| r.get(0),
-                        )
-                        .sql()
-                });
-                (id, Value::Real(hit.score))
+                let (id, score) = hits.next()?;
+                Ok(vec![Value::Text(id), Value::Real(score)])
             }
-            Data::Expand(reached, at) => {
-                let (rid, depth) = *reached.nodes.get(*at)?;
+            Data::Expand { reached, names, at } => {
+                let row = self.expand_row(reached, names, *at)?;
                 *at += 1;
-                let id = self
-                    .graph
-                    .get()
-                    .ok_or_else(|| refused("expand", "missing graph"))
-                    .and_then(|graph| {
-                        self.guard
-                            .id_lookup(|| graph.rid_to_node_id(rid))?
-                            .map(|id| id.to_string())
-                            .ok_or_else(|| refused("expand", "missing public identity"))
-                    });
-                (id, Value::Integer(i64::from(depth)))
+                row
             }
         };
-        Some(
-            id.map(|id| vec![Value::Text(id), value])
-                .map_err(|e| self.record(e)),
-        )
+        Some(row.map_err(|e| self.record(e)))
     }
 }

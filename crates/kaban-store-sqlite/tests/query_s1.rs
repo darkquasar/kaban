@@ -46,9 +46,10 @@ fn text(s: impl Into<String>) -> SqlValue {
 }
 
 /// 25 search hits, 70 targets and 5 excluded sources in one batch. Fewer filler words rank a hit
-/// higher; the best hit has 60 `RELATES_TO` targets, past the cap. Hits fan out 0 to 3 targets
-/// per other relation, so relation counts tie in pairs. The excluded sources would otherwise put
-/// `MENTIONS` second.
+/// higher; the best hit has 10 targets per relation, overlapping into 59 distinct targets, so
+/// each relation stays under the cap while the hit's union passes it. Other hits fan out 0 to 3
+/// targets per relation, so relation counts tie in pairs. The excluded sources would otherwise
+/// put `MENTIONS` second.
 fn seed(store: &SqliteStore) -> Vec<NodeId> {
     let mut ops = Vec::new();
     let mut ids = Vec::new();
@@ -92,12 +93,13 @@ fn seed(store: &SqliteStore) -> Vec<NodeId> {
             format!("hit {i}"),
         );
         for (r, rel) in RELS.into_iter().enumerate() {
-            let fanout = if i == 0 && rel == "RELATES_TO" {
-                60
-            } else {
-                (i + r) % 4
-            };
-            for k in 0..fanout {
+            if i == 0 {
+                for k in 0..10 {
+                    edge(&mut ops, &hit, &targets[r * 7 + k], rel);
+                }
+                continue;
+            }
+            for k in 0..(i + r) % 4 {
                 edge(&mut ops, &hit, &targets[(i * 7 + r * 3 + k) % 70], rel);
             }
         }
@@ -128,9 +130,9 @@ fn summary(store: &SqliteStore, id: &NodeId) -> SqlValue {
         .map_or(SqlValue::Null, SqlValue::Text)
 }
 
-/// Queries a and b by hand: text search, local-to-public conversion, one-hop expansion per
-/// relation in search order, then a row fetch per result. Returns both row sets and whether an
-/// expansion reached its cap.
+/// Queries a and b by hand: text search, local-to-public conversion, one one-hop expansion per
+/// hit over all eight relations in search order, then a row fetch per result. Returns both row
+/// sets and whether an expansion reached its cap.
 fn direct_search_and_expand(store: &SqliteStore) -> (Vec<Row>, Vec<Row>, bool) {
     let query = TextQuery {
         text: TERM,
@@ -161,17 +163,14 @@ fn direct_search_and_expand(store: &SqliteStore) -> (Vec<Row>, Vec<Row>, bool) {
             let local = LocalId(u32::try_from(hit.rid).unwrap());
             scored.push((local, g.node_id(local)?.expect("a present hit"), hit.score));
         }
+        let only = RelSelection::only(RELS.map(|rel| g.rel(rel).expect("a declared rel")).to_vec());
         'hits: for (src, id, _) in &scored {
-            for rel in RELS {
-                let only = RelSelection::only(vec![g.rel(rel).expect("a declared rel")]);
-                let reached =
-                    expand(g.view(), &[*src], &only, Direction::Out, caps, &budget).unwrap();
-                capped |= reached.truncated;
-                for &(dst, _) in &reached.nodes {
-                    pairs.push((id.clone(), g.node_id(dst)?.expect("a present target"), rel));
-                    if pairs.len() == ROWS as usize {
-                        break 'hits;
-                    }
+            let reached = expand(g.view(), &[*src], &only, Direction::Out, caps, &budget).unwrap();
+            capped |= reached.truncated;
+            for &(dst, _) in &reached.nodes {
+                pairs.push((id.clone(), g.node_id(dst)?.expect("a present target")));
+                if pairs.len() == ROWS as usize {
+                    break 'hits;
                 }
             }
         }
@@ -190,14 +189,7 @@ fn direct_search_and_expand(store: &SqliteStore) -> (Vec<Row>, Vec<Row>, bool) {
         .collect();
     let b = pairs
         .iter()
-        .map(|(src, dst, rel)| {
-            vec![
-                text(src.as_str()),
-                text(dst.as_str()),
-                summary(store, dst),
-                text(*rel),
-            ]
-        })
+        .map(|(src, dst)| vec![text(src.as_str()), text(dst.as_str()), summary(store, dst)])
         .collect();
     (a, b, capped)
 }
@@ -253,12 +245,6 @@ fn the_s1_queries_return_the_rows_of_a_direct_store_pipeline() {
     let scratch = Scratch::new("kaban-query", "s1");
     let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
     let ids = seed(&store);
-    let rels = RELS
-        .iter()
-        .enumerate()
-        .map(|(i, rel)| format!("({i},'{rel}')"))
-        .collect::<Vec<_>>()
-        .join(",");
 
     // Act
     let (want_a, want_b, capped) = direct_search_and_expand(&store);
@@ -275,12 +261,11 @@ fn the_s1_queries_return_the_rows_of_a_direct_store_pipeline() {
     let b = sql(
         &store,
         format!(
-            "WITH rels(ord, rel) AS (VALUES {rels})
-             SELECT s.id, e.id, n.summary, r.rel FROM search(?1, {HITS}) s
-             CROSS JOIN rels r CROSS JOIN expand(s.id, r.rel, 1, {CAP}) e
-             CROSS JOIN nodes n ON n.id = e.id LIMIT {ROWS}"
+            "SELECT s.id, e.id, n.summary FROM search(?1, {HITS}) s
+             CROSS JOIN expand(s.id, ?2, 1, {CAP}) e
+             CROSS JOIN nodes n ON n.id = e.id WHERE e.kind = 'node' LIMIT {ROWS}"
         ),
-        vec![text(TERM)],
+        vec![text(TERM), text(RELS.join(","))],
         ROWS,
     );
     let c = sql(
@@ -300,7 +285,28 @@ fn the_s1_queries_return_the_rows_of_a_direct_store_pipeline() {
         want_b.len(),
         want_c.len()
     );
-    assert_eq!((a.rows, a.truncated), (want_a, false), "query a");
-    assert_eq!((b.rows, b.truncated), (want_b, capped), "query b");
+    // 25 matches cut to 20 and the best hit's union cut to the cap both report truncation.
+    assert!(capped, "the best hit's expansion reaches the cap");
+    // One cap per hit across all relations, each target once, in search order.
+    let mut per_hit: Vec<(&SqlValue, Vec<&SqlValue>)> = Vec::new();
+    for row in &b.rows {
+        match per_hit.iter_mut().find(|(hit, _)| *hit == &row[0]) {
+            Some((_, targets)) => targets.push(&row[1]),
+            None => per_hit.push((&row[0], vec![&row[1]])),
+        }
+    }
+    for (hit, targets) in &per_hit {
+        assert!(targets.len() <= CAP as usize, "{hit:?} passes the cap");
+        for (i, target) in targets.iter().enumerate() {
+            assert!(!targets[..i].contains(target), "{hit:?} repeats {target:?}");
+        }
+    }
+    assert_eq!(
+        per_hit.first().map(|(hit, targets)| (*hit, targets.len())),
+        Some((&want_a[0][0], CAP as usize)),
+        "the best hit fills its cap"
+    );
+    assert_eq!((b.rows, b.truncated), (want_b, true), "query b");
+    assert_eq!((a.rows, a.truncated), (want_a, true), "query a");
     assert_eq!((c.rows, c.truncated), (want_c, false), "query c");
 }
