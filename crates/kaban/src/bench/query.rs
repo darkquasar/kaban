@@ -82,6 +82,10 @@ mod imp {
         (0..n).map(|_| corpus.term()).collect::<Vec<_>>().join(" ")
     }
 
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+
     fn kind(k: usize, hits: usize) -> &'static str {
         match k {
             k if k < hits => "Fact",
@@ -127,6 +131,10 @@ mod imp {
         }
         write(std::mem::take(&mut ops))?;
         let mut edges = 0;
+        // A stride coprime to the corpus size visits every node once per `nodes` steps.
+        let stride = (7919..=7919 + nodes)
+            .find(|&s| nodes == 0 || gcd(s, nodes) == 1)
+            .unwrap_or(1);
         for k in 0..nodes {
             let degree = match kind(k, hits) {
                 _ if k == 0 => 96,
@@ -134,8 +142,8 @@ mod imp {
                 _ => corpus.rng.below(25),
             };
             let start = corpus.rng.below(nodes);
-            let targets = (1..)
-                .map(|j| (start + j * 7919) % nodes)
+            let targets = (1..=nodes)
+                .map(|j| (start + j * stride) % nodes)
                 .filter(|&t| t != k)
                 .take(degree);
             for (j, t) in targets.enumerate() {
