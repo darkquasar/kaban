@@ -63,6 +63,9 @@ impl KabanApi {
                 }
             });
         }
+        if r.rows == Some(0) {
+            return Err(ApiError::Invalid("rows is 1 to 1500".into()));
+        }
         let cfg = self.engine().query;
         let (time_ms, memory_mib) = if r.long_running {
             (cfg.long_time_ms, cfg.long_memory_mib)

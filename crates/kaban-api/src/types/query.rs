@@ -20,6 +20,7 @@ pub struct QueryRequest {
     pub view: Option<String>,
     /// The most rows to return: 50 by default, at most 1500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1500))]
     pub rows: Option<u32>,
     /// Run under the project's long-running time and memory ceilings (`query.long_time_ms`,
     /// `query.long_memory_mib`) instead of the ordinary ones. Default false.

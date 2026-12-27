@@ -6743,7 +6743,8 @@ expression: tools
         "rows": {
           "description": "The most rows to return: 50 by default, at most 1500.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 1500,
+          "minimum": 1,
           "type": [
             "integer",
             "null"

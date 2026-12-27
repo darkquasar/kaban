@@ -260,6 +260,13 @@ fn the_request_selects_its_limits_within_the_project_ceilings() {
         .query_with(sql("SELECT 1"), |budget| budget.cancel())
         .unwrap_err()
         .to_string();
+    let zero = api
+        .query(QueryRequest {
+            rows: Some(0),
+            ..sql("SELECT 1")
+        })
+        .unwrap_err()
+        .to_string();
 
     assert!(
         ordinary.contains("memory_bytes") && ordinary.contains("long_running"),
@@ -269,6 +276,7 @@ fn the_request_selects_its_limits_within_the_project_ceilings() {
     assert_eq!(most.unwrap().rows, vec![vec![json!(1)]]);
     assert!(over.contains("rows") && over.contains("1500"), "{over}");
     assert!(cancelled.contains("cancelled"), "{cancelled}");
+    assert!(zero.contains("rows is 1 to 1500"), "{zero}");
 }
 
 /// The CLI and the MCP tool surface rows and refusals: exit 0 and 4, a reply and a tool error.
