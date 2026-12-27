@@ -8,6 +8,7 @@ mod card;
 mod forget;
 mod ingest;
 pub mod ingest_jobs;
+mod query;
 mod recall;
 mod receipt;
 mod remember;
@@ -23,6 +24,7 @@ pub use remember::{
 
 pub use card::{Card, EdgeCard, Provenance};
 
+pub use query::{QueryRequest, QueryResponse};
 pub use recall::{RecallRequest, RecallResponse};
 
 pub use traverse::{EdgeFilter, TraverseRequest, TraverseResponse};

@@ -3,9 +3,9 @@
 
 use super::{ControlEntry, Direction, Empty, SNAPSHOT_COMMIT, Shape, ToolSchemas, entry};
 use crate::types::{
-    ForgetRequest, ForgetResponse, LinkRequest, LinkResponse, RecallRequest, RecallResponse,
-    RememberRequest, RememberResponse, SchemaExtendRequest, SchemaResponse, StatsRequest,
-    StatsResponse, TraverseRequest, TraverseResponse,
+    ForgetRequest, ForgetResponse, LinkRequest, LinkResponse, QueryRequest, QueryResponse,
+    RecallRequest, RecallResponse, RememberRequest, RememberResponse, SchemaExtendRequest,
+    SchemaResponse, StatsRequest, StatsResponse, TraverseRequest, TraverseResponse,
 };
 use kaban_core::TypeDef;
 
@@ -281,6 +281,7 @@ pub(super) fn schemas() -> Vec<ToolSchemas> {
         super::schemas::<LinkRequest, LinkResponse>("link"),
         super::schemas::<RecallRequest, RecallResponse>("recall"),
         super::schemas::<TraverseRequest, TraverseResponse>("traverse"),
+        super::schemas::<QueryRequest, QueryResponse>("query"),
         super::schemas::<Empty, SchemaResponse>("schema_describe"),
         super::schemas::<SchemaExtendRequest, TypeDef>("schema_extend"),
         super::schemas::<ForgetRequest, ForgetResponse>("forget"),

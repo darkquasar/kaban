@@ -18,6 +18,13 @@ pub trait SchemaStore: Send + Sync {
     /// # Errors
     /// `InvalidName`, `UnknownKind` (endpoint kinds), `Builtin` or a backend error.
     fn schema_extend(&self, def: TypeDef) -> Result<TypeDef>;
+    /// Every row of the query model (`model()` at `main`, QRY-05): each SQL view and its
+    /// columns, each table function with its columns and arguments, and each per-commit
+    /// relation, complete in one snapshot. `schema_describe` publishes them.
+    ///
+    /// # Errors
+    /// A query limit or refusal, or a backend error.
+    fn query_model(&self) -> Result<super::RowSet>;
     /// Decide the archive-on-link rels of later writes by `rules` (the service's loaded
     /// ontology, published on every load). A store that decides by no ontology ignores it.
     fn adopt_rules(&self, rules: Arc<RuleSet>) {

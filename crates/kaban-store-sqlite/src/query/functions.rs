@@ -190,6 +190,9 @@ const CLUSTERING: &[ColumnDef] = &[
 ];
 /// `body(id)`: one row holding the node's body, none for an id with no present node.
 const BODY: &[ColumnDef] = &[column("body", Text, false), column("id", Text, true)];
+/// `model()`: one row per view or function column, per function argument and per per-commit
+/// relation. `description` is the object's text (an argument row: the argument's syntax);
+/// `from_kinds` and `to_kinds` are a relation's comma-separated endpoint labels, empty for any.
 const MODEL: &[ColumnDef] = &[
     column("kind", Text, false),
     column("ontology", Text, false),
@@ -199,6 +202,9 @@ const MODEL: &[ColumnDef] = &[
     column("sql_column", Text, false),
     column("role", Text, false),
     column("per_commit", Integer, false),
+    column("description", Text, false),
+    column("from_kinds", Text, false),
+    column("to_kinds", Text, false),
 ];
 /// Every table function; all but `search`, `model` and `body` run on the graph engine.
 pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
@@ -223,6 +229,119 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
     ("adamic_adar", PAIR),
     ("triangle_count", TRIANGLES),
     ("clustering", CLUSTERING),
+];
+/// What each table function returns, published as the `description` of its `model()` column
+/// rows (QRY-05). A response's `truncated` reports any cut: the final row cap, `k` or a `cap`.
+pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
+    (
+        "search",
+        "The top k text matches by score, ties by id, in that order. Bind id to read one node's score. A cut by k sets truncated.",
+    ),
+    (
+        "model",
+        "Every name a statement may use: views, their columns, functions, their arguments and per-commit relations.",
+    ),
+    (
+        "body",
+        "One row holding the node's body; no row for an id with no present node. Call it as body(n.id) beside nodes.",
+    ),
+    (
+        "expand",
+        "Every node reached from src along outgoing rels edges once (kind node, with its first depth), then every edge met, back-edges included (kind edge, from from_id along rel to id). cap bounds the distinct nodes reached from all sources; a cut sets truncated.",
+    ),
+    (
+        "closure",
+        "As expand: the nodes and edges reached along outgoing edges.",
+    ),
+    ("reverse_closure", "As expand, along incoming edges."),
+    (
+        "time_window_expand",
+        "As closure, along edges created from since to until (epoch milliseconds, inclusive).",
+    ),
+    (
+        "reachable",
+        "One row: 1 when dst is reached from src along outgoing edges, 0 when everything src reaches was seen. A cap that cuts first is refused.",
+    ),
+    (
+        "shortest_path",
+        "The nodes of a shortest path from src (step 0) to dst; no rows when dst is not reached.",
+    ),
+    (
+        "weighted_shortest_path",
+        "The cheapest path from src to dst by edge confidence, its total cost on every row.",
+    ),
+    (
+        "meet",
+        "The nodes both a and b reach at the least combined depth.",
+    ),
+    (
+        "common_neighbours",
+        "The neighbours a and b share along rels in direction dir.",
+    ),
+    (
+        "degree",
+        "One row: the number of n's rels edges in direction dir.",
+    ),
+    (
+        "topo_order",
+        "What nodes reach, themselves included, in topological order; a cycle is refused naming one of its nodes.",
+    ),
+    (
+        "wcc",
+        "Each node with a member id naming its weakly connected component; a cut by cap sets truncated.",
+    ),
+    (
+        "pagerank",
+        "The top cap nodes by score, ties by id; a cut sets truncated.",
+    ),
+    ("ppr", "As pagerank, personalised to seeds."),
+    (
+        "jaccard",
+        "One row: the Jaccard similarity of the neighbours of a and b.",
+    ),
+    (
+        "adamic_adar",
+        "One row: the Adamic-Adar score of the neighbours of a and b.",
+    ),
+    (
+        "triangle_count",
+        "One row: the number of triangles; a graph of more than cap nodes is refused.",
+    ),
+    ("clustering", "One row: n's local clustering coefficient."),
+];
+/// The syntax of each argument name, published as the `description` of its `model()` row.
+pub(super) const ARGUMENTS: &[(&str, &str)] = &[
+    ("q", "Search text."),
+    ("k", "Required: the most hits, at most 1500."),
+    ("id", "One node id."),
+    (
+        "src",
+        "The start node id. expand, closure, reverse_closure and time_window_expand take several, comma-separated with no whitespace and no empty entries.",
+    ),
+    ("dst", "One node id."),
+    ("a", "One node id."),
+    ("b", "One node id."),
+    ("n", "One node id."),
+    (
+        "nodes",
+        "Node ids, comma-separated with no whitespace and no empty entries; an unknown id is skipped.",
+    ),
+    (
+        "seeds",
+        "Node ids, comma-separated with no whitespace and no empty entries; an unknown id is skipped.",
+    ),
+    (
+        "rels",
+        "Relation names, comma-separated with no whitespace and no empty entries; an unknown name is refused.",
+    ),
+    ("max_depth", "Required: the most hops, 1 to 255."),
+    (
+        "cap",
+        "Required: 1 to 1500. The function's description says what it bounds.",
+    ),
+    ("dir", "out, in or both."),
+    ("since", "Epoch milliseconds, inclusive."),
+    ("until", "Epoch milliseconds, inclusive."),
 ];
 /// Whether `name` is a graph function.
 fn on_graph(name: &str) -> bool {

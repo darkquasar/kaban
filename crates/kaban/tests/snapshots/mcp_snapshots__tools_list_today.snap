@@ -1778,6 +1778,10 @@ expression: today
                 "null"
               ]
             },
+            "per_commit": {
+              "description": "Relationship edges live in a commit graph, without a SQL row view.",
+              "type": "boolean"
+            },
             "props_schema": {
               "default": null,
               "description": "Optional JSON schema for props."
@@ -1827,6 +1831,15 @@ expression: today
           },
           "type": "array"
         },
+        "model": {
+          "default": [],
+          "description": "The query model: one object per name a `query` statement may use (each view column,\nfunction column and function argument, and each per-commit relation), with `kind`,\n`ontology`, `declared_name`, `sql_name`, `column_name`, `sql_column`, `role`,\n`per_commit`, `description` and, for a relation, `from_kinds` and `to_kinds`\n(comma-separated; empty for any).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
         "naming": {
           "$ref": "#/$defs/Naming",
           "description": "Naming conventions."
@@ -1842,7 +1855,8 @@ expression: today
       "required": [
         "labels",
         "relationships",
-        "naming"
+        "naming",
+        "model"
       ],
       "type": "object"
     }
@@ -2207,6 +2221,10 @@ expression: today
             "string",
             "null"
           ]
+        },
+        "per_commit": {
+          "description": "Relationship edges live in a commit graph, without a SQL row view.",
+          "type": "boolean"
         },
         "props_schema": {
           "default": null,

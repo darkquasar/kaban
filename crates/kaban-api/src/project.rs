@@ -132,6 +132,15 @@ impl KabanApi {
         serde_json::from_value(clean).ok()
     }
 
+    /// Outgoing projection of one query row (or `model()` row, or the column names): every
+    /// string masked on a redact hit; `None` when one hits a reject rule (the row is dropped).
+    pub(crate) fn project_row(&self, row: Value) -> Option<Value> {
+        if !self.scan_on_read() {
+            return Some(row);
+        }
+        self.project_value("query", &row)
+    }
+
     /// Gate a JSON value on the read path as `field`; `None` on a reject hit.
     fn project_value(&self, field: &str, value: &Value) -> Option<Value> {
         self.scan_json(READ, field, value, &mut Vec::new()).ok()

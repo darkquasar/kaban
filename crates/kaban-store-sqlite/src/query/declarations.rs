@@ -11,6 +11,10 @@ pub(super) struct Declaration {
     pub(super) name: String,
     pub(super) ns: String,
     pub(super) per_commit: bool,
+    pub(super) description: String,
+    /// A relation's endpoint labels, comma-separated; empty for any.
+    pub(super) from_kinds: String,
+    pub(super) to_kinds: String,
     pub(super) columns: Vec<String>,
     pub(super) props: Vec<String>,
     pub(super) rollups: Vec<Grouping>,
@@ -34,6 +38,25 @@ fn name(row: &Row<'_>, index: usize, storage: &mut BudgetLease) -> Result<String
     Ok(value.into())
 }
 
+/// Published text that is no SQL name: charged once for each `model()` row that repeats it.
+fn text(row: &Row<'_>, index: usize, storage: &mut BudgetLease) -> Result<String> {
+    let value: Option<String> = row.get(index).sql()?;
+    let value = value.unwrap_or_default();
+    super::charge(storage, (size_of::<String>() + value.len()) as u64)?;
+    Ok(value)
+}
+
+/// A stored JSON list of endpoint labels as one comma-separated text.
+fn kinds(row: &Row<'_>, index: usize, storage: &mut BudgetLease) -> Result<String> {
+    let stored = text(row, index, storage)?;
+    if stored.is_empty() {
+        return Ok(stored);
+    }
+    let kinds: Vec<String> = serde_json::from_str(&stored)
+        .map_err(|_| super::refused("model", "invalid endpoint kinds"))?;
+    Ok(kinds.join(","))
+}
+
 pub(super) fn read(
     tx: &Transaction<'_>,
     budget: &QueryBudget,
@@ -47,7 +70,8 @@ pub(super) fn read(
     let mut defs = BTreeMap::new();
     let mut stmt = tx
         .prepare(&format!(
-            "SELECT rowid,kind,ns,name,{flag} FROM main.schema_type ORDER BY rowid"
+            "SELECT rowid,kind,ns,name,{flag},description,from_kinds,to_kinds
+             FROM main.schema_type ORDER BY rowid"
         ))
         .sql()?;
     let mut rows = stmt.query([]).sql()?;
@@ -57,6 +81,8 @@ pub(super) fn read(
         let ns = name(row, 2, storage)?;
         let bare = name(row, 3, storage)?;
         let stored = format_stored(&ns, &bare);
+        let description = text(row, 5, storage)?;
+        let (from_kinds, to_kinds) = (kinds(row, 6, storage)?, kinds(row, 7, storage)?);
         // Covers the fixed-size declaration, projection and allowlist entries,
         // including initial tree nodes and array growth.
         super::charge(storage, 4096)?;
@@ -67,6 +93,9 @@ pub(super) fn read(
                 ns,
                 name: stored,
                 per_commit: row.get(4).sql()?,
+                description,
+                from_kinds,
+                to_kinds,
                 columns: vec![],
                 props: vec![],
                 rollups: vec![],

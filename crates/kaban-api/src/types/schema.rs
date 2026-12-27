@@ -53,4 +53,11 @@ pub struct SchemaResponse {
     pub relationships: Vec<TypeDef>,
     /// Naming conventions.
     pub naming: Naming,
+    /// The query model: one object per name a `query` statement may use (each view column,
+    /// function column and function argument, and each per-commit relation), with `kind`,
+    /// `ontology`, `declared_name`, `sql_name`, `column_name`, `sql_column`, `role`,
+    /// `per_commit`, `description` and, for a relation, `from_kinds` and `to_kinds`
+    /// (comma-separated; empty for any).
+    #[serde(default)]
+    pub model: Vec<serde_json::Map<String, Value>>,
 }

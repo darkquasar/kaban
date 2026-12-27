@@ -1408,6 +1408,9 @@ impl SchemaStore for SqliteStore {
     fn schema(&self) -> Result<Vec<TypeDef>> {
         ontology::all_defs(&self.lock())
     }
+    fn query_model(&self) -> Result<kaban_core::RowSet> {
+        crate::query::model(self, self.path.as_deref())
+    }
     fn adopt_rules(&self, rules: Arc<RuleSet>) {
         *self
             .rules

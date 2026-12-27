@@ -105,6 +105,10 @@ enum Cmd {
     /// Search memories (the `recall` tool). Exit 0 ok, 2 rejected by policy, 4 invalid
     /// request, 5 store error
     Recall(cli::recall::Flags),
+    /// Run one read-only statement over the memory graph (the `query` tool). Exit 0 ok, 2
+    /// rejected by policy, 4 invalid request, refused construct or exceeded limit, 5 store
+    /// error
+    Query(cli::query::Flags),
     /// Tombstone, invalidate, archive or purge a memory (the `forget` tool; actor agent). Exit
     /// 0 ok, 2 rejected by policy, 3 not found, 4 invalid request, 5 store error
     Forget(cli::forget::Flags),

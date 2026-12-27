@@ -380,7 +380,10 @@ pub(crate) fn read_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Resu
 /// Read the body of one record through the current catalog snapshot.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "T14 consumes the scoped body reader")
+    expect(
+        dead_code,
+        reason = "only the catalog tests read through it; query body(id) decodes on its guarded lookup"
+    )
 )]
 pub(crate) fn read_body(reader: &crate::catalog::phase::Reader<'_>, rid: i64) -> Result<Vec<u8>> {
     reader

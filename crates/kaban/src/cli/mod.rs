@@ -16,6 +16,7 @@ pub(crate) mod hook;
 pub(crate) mod ingest;
 pub(crate) mod ontology;
 pub(crate) mod output;
+pub(crate) mod query;
 pub(crate) mod recall;
 pub(crate) mod reindex;
 pub(crate) mod remember;
@@ -253,6 +254,7 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
         },
         Cmd::Remember(flags) => run_tool_command(cli, format, flags, remember::run),
         Cmd::Recall(flags) => run_tool_command(cli, format, flags, recall::run),
+        Cmd::Query(flags) => run_tool_command(cli, format, flags, query::run),
         Cmd::Stats(flags) => run_tool_command(cli, format, flags, stats::run),
         Cmd::Forget(flags) => run_tool_command(cli, format, flags, forget::run),
         Cmd::Serve { http: true } => stubs::not_available("serve --http", "M7"),

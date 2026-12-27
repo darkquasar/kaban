@@ -9,6 +9,7 @@
 pub(crate) mod doctor;
 mod mutate;
 mod query;
+mod query_sql;
 mod remember;
 mod schema;
 

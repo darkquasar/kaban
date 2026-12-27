@@ -65,6 +65,40 @@ pub(crate) fn run(
         other => other,
     })
 }
+/// The most `model()` rows [`model`] reads in its one statement.
+const MODEL_ROWS: u32 = 1 << 16;
+
+/// Every row of `model()` at `main`, in one statement at one snapshot, for `schema_describe`
+/// (QRY-05). The public row ceiling does not cut it: the declared model bounds its size, and a
+/// model past [`MODEL_ROWS`] is refused rather than described in part. A store without a file
+/// runs no query and so publishes no rows.
+pub(crate) fn model(store: &SqliteStore, path: Option<&Path>) -> Result<RowSet> {
+    let statement = Statement {
+        sql: "SELECT * FROM model()".into(),
+        params: vec![],
+        view: kaban_core::ViewName::Main,
+    };
+    if path.is_none() {
+        return Ok(RowSet {
+            columns: vec![],
+            rows: vec![],
+            truncated: false,
+        });
+    }
+    let limits = QueryLimits {
+        rows: MODEL_ROWS,
+        ..QueryLimits::default()
+    };
+    let budget = QueryBudget::new(limits.memory_bytes, Some(limits.time));
+    let rows = execute(store, path, &statement, &limits, &budget).map_err(|e| match e {
+        StoreError::BudgetExceeded(e) => exceeded(e),
+        other => other,
+    })?;
+    if rows.truncated {
+        return Err(limit("model_rows", u64::from(MODEL_ROWS) + 1));
+    }
+    Ok(rows)
+}
 fn execute(
     store: &SqliteStore,
     path: Option<&Path>,

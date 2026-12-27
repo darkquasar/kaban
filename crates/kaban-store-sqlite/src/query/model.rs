@@ -1,6 +1,6 @@
 //! The SQL names and fixed projections derived from the statement's ontology snapshot.
 use super::declarations::{self, Declaration};
-use super::functions::FUNCTIONS;
+use super::functions::{ARGUMENTS, DESCRIPTIONS, FUNCTIONS};
 use crate::rollup::{identifier, key_column, literal};
 use crate::sql_error::SqlResultExt;
 use kaban_core::Result;
@@ -36,6 +36,16 @@ struct Object<'a> {
     ontology: &'a str,
     declared: &'a str,
     sql: Option<String>,
+    description: &'a str,
+    /// A relation's comma-separated `from_kinds` and `to_kinds`; `None` for any other object.
+    endpoints: Option<(&'a str, &'a str)>,
+}
+
+fn described<'a>(table: &[(&str, &'a str)], name: &str) -> &'a str {
+    table
+        .iter()
+        .find_map(|(n, text)| (*n == name).then_some(*text))
+        .unwrap_or_default()
 }
 
 fn text(s: &str) -> Value {
@@ -154,6 +164,8 @@ impl Model {
                 ontology: "",
                 declared: name,
                 sql: Some(name.into()),
+                description: described(DESCRIPTIONS, name),
+                endpoints: None,
             };
             for c in columns {
                 // SQL needs distinct column names for a result depth and an input depth.
@@ -162,16 +174,14 @@ impl Model {
                 } else {
                     c.name
                 };
-                model.metadata(
-                    &object,
-                    Some((declared, c.name)),
-                    if c.argument.is_some() {
-                        "argument"
-                    } else {
-                        "column"
-                    },
-                    false,
-                );
+                let (role, note) = if c.argument.is_some() {
+                    ("argument", Some(described(ARGUMENTS, c.name)))
+                } else {
+                    ("column", None)
+                };
+                let published = note.unwrap_or(object.description);
+                super::charge(&mut model.storage, published.len() as u64)?;
+                model.metadata(&object, Some((declared, c.name)), role, false, note);
             }
         }
         let nodes = Object {
@@ -179,6 +189,8 @@ impl Model {
             ontology: "",
             declared: "nodes",
             sql: Some("nodes".into()),
+            description: "Every present node.",
+            endpoints: None,
         };
         model.view(
             tx,
@@ -227,6 +239,8 @@ impl Model {
             ontology: "",
             declared: "edges",
             sql: Some("edges".into()),
+            description: "Every edge between present nodes, but per-commit relations.",
+            endpoints: None,
         };
         let mut edge = Self::endpoints();
         edge.extend(fixed(&[
@@ -268,9 +282,11 @@ impl Model {
                 ontology: ns,
                 declared: &d.name,
                 sql: (!d.per_commit).then(|| mapped(&d.kind, ns, &d.name)),
+                description: &d.description,
+                endpoints: (d.kind == "rel").then_some((&d.from_kinds, &d.to_kinds)),
             };
             if d.per_commit {
-                model.metadata(&object, None, "relationship", true);
+                model.metadata(&object, None, "relationship", true, None);
             } else if d.kind == "label" {
                 model.label(tx, prefix, &object, d)?;
             } else if d.kind == "rel" {
@@ -307,6 +323,8 @@ impl Model {
                     ontology: ns,
                     declared: &r.name,
                     sql: Some(mapped("rollup", ns, &name)),
+                    description: "",
+                    endpoints: None,
                 };
                 let mut fields = fixed(&[("value", "r.value")]);
                 extend_fields(
@@ -376,7 +394,9 @@ impl Model {
         column: Option<(&str, &str)>,
         role: &str,
         per_commit: bool,
+        note: Option<&str>,
     ) {
+        let optional = |s: &str| if s.is_empty() { Value::Null } else { text(s) };
         let row = vec![
             text(obj.kind),
             text(obj.ontology),
@@ -386,6 +406,9 @@ impl Model {
             column.map_or(Value::Null, |(_, s)| text(s)),
             text(role),
             Value::Integer(i64::from(per_commit)),
+            optional(note.unwrap_or(obj.description)),
+            obj.endpoints.map_or(Value::Null, |(from, _)| text(from)),
+            obj.endpoints.map_or(Value::Null, |(_, to)| text(to)),
         ];
         let bytes = row
             .iter()
@@ -420,7 +443,9 @@ impl Model {
         super::charge(
             &mut self.storage,
             (fields.len() as u64).saturating_mul(
-                512 + 2 * (public.len() + obj.declared.len() + obj.ontology.len()) as u64,
+                512 + 2 * (public.len() + obj.declared.len() + obj.ontology.len()) as u64
+                    + (obj.description.len() + obj.endpoints.map_or(0, |(f, t)| f.len() + t.len()))
+                        as u64,
             ),
         )?;
         let private = format!("{prefix}_{}", self.private.len());
@@ -431,7 +456,7 @@ impl Model {
             let quoted = identifier(&name);
             projection.push(format!("{expr} AS {quoted}"));
             names.push(quoted);
-            self.metadata(obj, Some((&declared, &name)), "column", false);
+            self.metadata(obj, Some((&declared, &name)), "column", false, None);
             cols.insert(name);
         }
         let projection = projection.join(",");

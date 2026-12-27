@@ -545,6 +545,59 @@ pub struct EngineConfig {
     pub bench: Bench,
     /// `[catalog]`
     pub catalog: CatalogCfg,
+    /// `[query]`
+    pub query: QueryCfg,
+}
+
+/// `[query]`: the time and memory of one query statement (QRY-10). An ordinary request gets
+/// `time_ms` and `memory_mib`; a request that opts in to long-running mode gets the ceilings
+/// `long_time_ms` and `long_memory_mib`, which a project may raise. Rows are not configurable:
+/// 50 by default, 1500 at most per request (QRY-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QueryCfg {
+    /// Time of an ordinary statement, in milliseconds.
+    pub time_ms: u64,
+    /// Memory of an ordinary statement, in MiB.
+    pub memory_mib: u64,
+    /// Time of a long-running statement, in milliseconds.
+    pub long_time_ms: u64,
+    /// Memory of a long-running statement, in MiB.
+    pub long_memory_mib: u64,
+}
+
+impl Default for QueryCfg {
+    fn default() -> Self {
+        // owner decision 2026-11-21 (QRY-10)
+        Self {
+            time_ms: 2_000,
+            memory_mib: 64,
+            long_time_ms: 30_000,
+            long_memory_mib: 256,
+        }
+    }
+}
+
+impl QueryCfg {
+    /// Refuse a zero value or a long-running ceiling below its ordinary value, naming its key.
+    ///
+    /// # Errors
+    /// [`ConfigError::Range`] with the key's dotted path (the first refused key).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let refused = [
+            ("query.time_ms", self.time_ms == 0),
+            ("query.memory_mib", self.memory_mib == 0),
+            ("query.long_time_ms", self.long_time_ms < self.time_ms),
+            (
+                "query.long_memory_mib",
+                self.long_memory_mib < self.memory_mib,
+            ),
+        ];
+        match refused.into_iter().find(|(_, out_of_range)| *out_of_range) {
+            Some((path, _)) => Err(ConfigError::Range { path: path.into() }),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Why a configuration file failed to load. Content-free: an I/O class, a field path.
@@ -643,6 +696,7 @@ fn parse(text: &str) -> Result<EngineConfig, ConfigError> {
     }
     cfg.recall.effective_rrf_k()?;
     cfg.catalog.validate()?;
+    cfg.query.validate()?;
     let flat = flatten(&cfg);
     for budget in BUDGETS {
         if flat.get(budget).is_some_and(|v| v.as_u64() == Some(0)) {
@@ -805,6 +859,26 @@ mod catalog_tests {
         assert_eq!(default_maintenance_memory_mib(Some(1_024)), 512);
         assert_eq!(default_maintenance_memory_mib(Some(16_384)), 1_024);
         assert_eq!(default_maintenance_memory_mib(None), 1_024);
+    }
+
+    #[test]
+    fn a_query_value_out_of_range_is_refused_naming_its_key() {
+        for (yaml, key) in [
+            ("{time_ms: 0}", "query.time_ms"),
+            ("{memory_mib: 0}", "query.memory_mib"),
+            ("{long_time_ms: 1999}", "query.long_time_ms"),
+            ("{memory_mib: 300}", "query.long_memory_mib"),
+        ] {
+            let refused = parse(&format!("query: {yaml}\n"));
+            assert_eq!(
+                refused,
+                Err(ConfigError::Range { path: key.into() }),
+                "{yaml}"
+            );
+        }
+        let raised = parse("query: {long_time_ms: 60000, long_memory_mib: 1024}\n").unwrap();
+        assert_eq!(raised.query.long_memory_mib, 1024);
+        assert_eq!(raised.query.time_ms, 2000);
     }
 
     #[test]

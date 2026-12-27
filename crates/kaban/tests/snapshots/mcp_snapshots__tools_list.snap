@@ -6722,6 +6722,88 @@ expression: tools
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
+      "title": "Query"
+    },
+    "description": "Run one read-only SQL statement over the memory graph at one snapshot: the nodes and edges views, a view per declared label and relationship, rollups, text search, every graph function and node bodies. schema_describe lists every usable name in its model. 50 rows by default, rows up to 1500; long_running opts in to the project's larger time and memory ceilings. Every string is filtered by the read policy.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "long_running": {
+          "default": false,
+          "description": "Run under the project's long-running time and memory ceilings (`query.long_time_ms`,\n`query.long_memory_mib`) instead of the ordinary ones. Default false.",
+          "type": "boolean"
+        },
+        "params": {
+          "default": [],
+          "description": "Values for the statement's placeholders, in order: null, a boolean (bound as 1 or 0), a\nnumber or a string.",
+          "items": true,
+          "type": "array"
+        },
+        "rows": {
+          "description": "The most rows to return: 50 by default, at most 1500.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sql": {
+          "description": "One read-only statement over the views and functions that `schema_describe` lists in\n`model`.",
+          "type": "string"
+        },
+        "view": {
+          "description": "The view every read uses: `main` (default) or `code@<40 lowercase hex commit>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "type": "object"
+    },
+    "name": "query",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "columns": {
+          "description": "Column names in projection order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rows": {
+          "description": "Rows in the statement's order. A node id is its text, a blob lowercase hex, a real that\nis not finite null; a row the read policy hides is omitted.",
+          "items": {
+            "items": true,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "Whether a cut omitted results: the row cap, a search `k` or a graph function's `cap`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
       "title": "Recall"
     },
     "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). Use full_text=true to get bodies and props.",
@@ -8139,6 +8221,10 @@ expression: tools
                 "null"
               ]
             },
+            "per_commit": {
+              "description": "Relationship edges live in a commit graph, without a SQL row view.",
+              "type": "boolean"
+            },
             "props_schema": {
               "default": null,
               "description": "Optional JSON schema for props."
@@ -8188,6 +8274,15 @@ expression: tools
           },
           "type": "array"
         },
+        "model": {
+          "default": [],
+          "description": "The query model: one object per name a `query` statement may use (each view column,\nfunction column and function argument, and each per-commit relation), with `kind`,\n`ontology`, `declared_name`, `sql_name`, `column_name`, `sql_column`, `role`,\n`per_commit`, `description` and, for a relation, `from_kinds` and `to_kinds`\n(comma-separated; empty for any).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
         "naming": {
           "$ref": "#/$defs/Naming",
           "description": "Naming conventions."
@@ -8203,7 +8298,8 @@ expression: tools
       "required": [
         "labels",
         "relationships",
-        "naming"
+        "naming",
+        "model"
       ],
       "type": "object"
     }
@@ -8568,6 +8664,10 @@ expression: tools
             "string",
             "null"
           ]
+        },
+        "per_commit": {
+          "description": "Relationship edges live in a commit graph, without a SQL row view.",
+          "type": "boolean"
         },
         "props_schema": {
           "default": null,

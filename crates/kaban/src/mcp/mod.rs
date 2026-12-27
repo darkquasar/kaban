@@ -1,6 +1,6 @@
-//! MCP stdio adapter: the eight memory tools (`remember`, `link`, `recall`, `traverse`,
-//! `schema_describe`, `schema_extend`, `forget`, `stats`), the ingest tools with the `ingest`
-//! feature and the `code_*` tools with `code-graph`, plus four resources (`kaban://schema`,
+//! MCP stdio adapter: the nine memory tools (`remember`, `link`, `recall`, `traverse`,
+//! `query`, `schema_describe`, `schema_extend`, `forget`, `stats`), the ingest tools with the
+//! `ingest` feature and the `code_*` tools with `code-graph`, plus four resources (`kaban://schema`,
 //! `kaban://stats`, `kaban://documents` with `ingest`, `kaban://code-index` with `code-graph`),
 //! each a thin wrapper over [`KabanApi`] that adds no behaviour. Tool errors carry the service
 //! error's message text (never an offending value).
@@ -36,9 +36,10 @@ use kaban_api::ingest_jobs::{
     IngestSubmitRequest,
 };
 use kaban_api::{
-    ForgetRequest, ForgetResponse, KabanApi, LinkRequest, LinkResponse, RecallRequest,
-    RecallResponse, RememberRequest, RememberResponse, SchemaExtendRequest, SchemaResponse,
-    StatsRequest, StatsResponse, TraverseRequest, TraverseResponse,
+    ForgetRequest, ForgetResponse, KabanApi, LinkRequest, LinkResponse, QueryRequest,
+    QueryResponse, RecallRequest, RecallResponse, RememberRequest, RememberResponse,
+    SchemaExtendRequest, SchemaResponse, StatsRequest, StatsResponse, TraverseRequest,
+    TraverseResponse,
 };
 #[cfg(feature = "ingest")]
 use kaban_api::{IndexDocsRequest, IndexDocsResponse, IndexStatus};
@@ -394,6 +395,40 @@ impl KabanServer {
     )]
     async fn traverse(&self, Parameters(p): Parameters<TraverseRequest>) -> CallToolResult {
         self.tool_call("traverse", move |api| api.traverse(p)).await
+    }
+
+    #[tool(
+        description = "Run one read-only SQL statement over the memory graph at one snapshot: the nodes and edges views, a view per declared label and relationship, rollups, text search, every graph function and node bodies. schema_describe lists every usable name in its model. 50 rows by default, rows up to 1500; long_running opts in to the project's larger time and memory ceilings. Every string is filtered by the read policy.",
+        output_schema = output_schema::<QueryResponse>(),
+        annotations(
+            title = "Query",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn query(
+        &self,
+        cancel: CancellationToken,
+        Parameters(p): Parameters<QueryRequest>,
+    ) -> CallToolResult {
+        self.tool_call("query", move |api| {
+            // the client's cancellation stops the statement through its own budget; the
+            // watcher ends with the call
+            let mut watcher = None;
+            let reply = api.query_with(p, |budget| {
+                watcher = Some(tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    budget.cancel();
+                }));
+            });
+            if let Some(watcher) = watcher {
+                watcher.abort();
+            }
+            reply
+        })
+        .await
     }
 
     #[tool(
