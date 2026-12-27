@@ -86,6 +86,35 @@ fn recall_and_query_mask_a_secret_bearing_body_identically() {
     assert_eq!(queried.rows, vec![vec![json!(text)]]);
 }
 
+/// S1: a cell is read under its column name, as a props value is read under its key, so a
+/// stored value that is harmless alone is withheld when the statement names it a credential.
+#[test]
+fn a_cell_under_a_credential_column_name_is_withheld() {
+    let s = Scratch::new("kaban-query", "credential-column");
+    let store = store(&s);
+    let api = api(&store, "", QueryCfg::default());
+    let id = api
+        .remember(RememberRequest {
+            kind: "Fact".into(),
+            text: "Qx9vLm2pRt7wZk".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let read = |column: &str| {
+        api.query(QueryRequest {
+            sql: format!("SELECT b.body AS {column} FROM nodes n, body(n.id) b WHERE n.id = ?1"),
+            params: vec![json!(id)],
+            ..Default::default()
+        })
+        .unwrap()
+        .rows
+    };
+
+    assert_eq!(read("note"), vec![vec![json!("Qx9vLm2pRt7wZk")]]);
+    assert_eq!(read("password"), Vec::<Vec<Value>>::new());
+}
+
 /// QRY-05: `schema_describe` carries every `model()` row, past the 50-row default, with each
 /// declared kind's description and each relation's endpoints, and names no refused object.
 #[test]

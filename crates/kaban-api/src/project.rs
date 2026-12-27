@@ -141,6 +141,16 @@ impl KabanApi {
         self.project_value("query", &row)
     }
 
+    /// Outgoing projection of one query cell, read under its column name as a props value is
+    /// read under its key; `None` on a reject hit (the row is dropped).
+    pub(crate) fn project_cell(&self, column: &str, cell: &Value) -> Option<Value> {
+        if !self.scan_on_read() {
+            return Some(cell.clone());
+        }
+        self.scan_json_under(READ, "query", cell, Some(column), &mut Vec::new())
+            .ok()
+    }
+
     /// Gate a JSON value on the read path as `field`; `None` on a reject hit.
     fn project_value(&self, field: &str, value: &Value) -> Option<Value> {
         self.scan_json(READ, field, value, &mut Vec::new()).ok()

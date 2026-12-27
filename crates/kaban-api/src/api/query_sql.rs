@@ -85,11 +85,12 @@ impl KabanApi {
         self.project_rows(set)
     }
 
-    /// The rows of `set` as JSON, through the read gate: a redact hit masks a string, a reject
-    /// hit drops its row (a column name hit refuses the result).
+    /// The rows of `set` as JSON, through the read gate: each cell is read under its column
+    /// name, a redact hit masks a string, a reject hit drops its row (a column name hit refuses
+    /// the result).
     pub(super) fn project_rows(&self, set: RowSet) -> Result<QueryResponse, ApiError> {
         let columns = Value::Array(set.columns.into_iter().map(Value::String).collect());
-        let columns = match self.project_row(columns) {
+        let columns: Vec<String> = match self.project_row(columns) {
             Some(Value::Array(names)) => names
                 .into_iter()
                 .map(|n| match n {
@@ -107,10 +108,11 @@ impl KabanApi {
             .rows
             .into_iter()
             .filter_map(|row| {
-                match self.project_row(Value::Array(row.into_iter().map(cell).collect())) {
-                    Some(Value::Array(cells)) => Some(cells),
-                    _ => None,
-                }
+                columns
+                    .iter()
+                    .zip(row)
+                    .map(|(column, value)| self.project_cell(column, &cell(value)))
+                    .collect::<Option<Vec<_>>>()
             })
             .collect();
         Ok(QueryResponse {
