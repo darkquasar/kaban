@@ -1178,3 +1178,32 @@ fn every_graph_function_answers_as_the_engine_does_in_public_node_ids() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Declared labels named `Node` and `Edge` are legal and their views must not shadow the
+/// stored tables the graph functions read for the public tie order.
+#[test]
+fn a_scored_graph_query_answers_with_labels_named_node_and_edge_declared() {
+    let scratch = Scratch::new("kaban-query", "graph-shadow");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let entity = store
+        .schema()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "Entity")
+        .unwrap();
+    for name in ["Node", "Edge"] {
+        let mut def = entity.clone();
+        def.name = name.into();
+        def.ns = None;
+        def.builtin = false;
+        def.declaration = kaban_core::TypeDeclaration::default();
+        store.schema_extend(def).unwrap();
+    }
+    let a = nid(&created(&store, "Fact", "a quiet harbor").id);
+    let b = nid(&created(&store, "Fact", "a far lighthouse").id);
+    store
+        .link(&a, &b, "RELATES_TO", None, None, &ctx())
+        .unwrap();
+    let ranked = main_query(&store, "SELECT id FROM pagerank('RELATES_TO', 10)", vec![]);
+    assert!(matches!(&ranked, Ok(r) if r.rows.len() == 2), "{ranked:?}");
+}

@@ -118,8 +118,8 @@ impl GraphClass {
         let rows = txn.conn();
         let records: i64 = rows
             .query_row(
-                "SELECT (SELECT count(*) FROM node WHERE lifecycle <> ?1)
-                          + (SELECT count(*) FROM edge)",
+                "SELECT (SELECT count(*) FROM main.node WHERE lifecycle <> ?1)
+                          + (SELECT count(*) FROM main.edge)",
                 [PURGED],
                 |r| r.get(0),
             )
@@ -129,7 +129,7 @@ impl GraphClass {
         let mut records = Records::default();
         {
             let mut stmt = rows
-                .prepare("SELECT rid FROM node WHERE lifecycle <> ?1 ORDER BY rid")
+                .prepare("SELECT rid FROM main.node WHERE lifecycle <> ?1 ORDER BY rid")
                 .sql()?;
             let rids = stmt.query_map([PURGED], |r| r.get::<_, i64>(0)).sql()?;
             for rid in rids {
@@ -141,7 +141,7 @@ impl GraphClass {
                 });
             }
             let mut stmt = rows
-                .prepare("SELECT src, dst, rel, confidence, created_at FROM edge")
+                .prepare("SELECT src, dst, rel, confidence, created_at FROM main.edge")
                 .sql()?;
             let mut edges = stmt.query([]).sql()?;
             while let Some(r) = edges.next().sql()? {
@@ -207,7 +207,7 @@ impl IndexClass for GraphClass {
                 read::Rels::from_rows(rows.into_iter().map(Ok), n)?
             };
             let mut row = reader.prepare(
-                "SELECT confidence, created_at FROM edge WHERE src = ?1 AND dst = ?2 AND rel = ?3",
+                "SELECT confidence, created_at FROM main.edge WHERE src = ?1 AND dst = ?2 AND rel = ?3",
             )?;
             for e in changes.edges() {
                 let (kind, attr) = match e.op {

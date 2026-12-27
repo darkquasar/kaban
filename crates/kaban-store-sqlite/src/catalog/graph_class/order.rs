@@ -55,7 +55,7 @@ impl Identities {
     ) -> Result<Arc<NodeOrder>> {
         let charge = shared_charge::<NodeOrder>(budget)?;
         let max: Option<i64> = rows
-            .query_row("SELECT max(rid) FROM node", [], |r| r.get(0))
+            .query_row("SELECT max(rid) FROM main.node", [], |r| r.get(0))
             .sql()?;
         let ceiling = max.map(local_id).transpose()?;
         let last = self
@@ -88,7 +88,7 @@ impl Keys {
     fn extend(&mut self, rows: &Connection, budget: &QueryBudget) -> Result<()> {
         let after = self.last().map_or(-1, |rid| i64::from(rid.0));
         let mut stmt = rows
-            .prepare("SELECT rid, unhex(id, '-') FROM node WHERE rid > ?1 ORDER BY rid")
+            .prepare("SELECT rid, unhex(id, '-') FROM main.node WHERE rid > ?1 ORDER BY rid")
             .sql()?;
         let mut rows = stmt.query([after]).sql()?;
         let mut batch = [(LocalId(0), TieRank([0; 16])); 128];
