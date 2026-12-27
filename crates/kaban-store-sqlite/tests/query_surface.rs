@@ -843,3 +843,264 @@ fn expand_reports_a_cycle_back_edge_at_a_code_view() {
         ])
     );
 }
+
+/// GRA-01, REC-02, GRA-07: every graph function is a table function taking and returning
+/// public `NodeId`s. Each row is one SQL call and the same call made on the graph engine
+/// directly at the same snapshot, its local ids mapped to `NodeId`s. The fixture's local ids run
+/// opposite to its `NodeId`s, so a tie broken by local id would show. Caps that cut, parameters
+/// out of range and missing arguments are refused by name, never answered with empty rows.
+#[test]
+#[allow(clippy::many_single_char_names, clippy::float_cmp)] // fixture names; same-engine scores
+fn every_graph_function_answers_as_the_engine_does_in_public_node_ids() {
+    use kaban_index_graph as g;
+    type Rows = Vec<Vec<SqlValue>>;
+    let scratch = Scratch::new("kaban-query", "graph-functions");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let mut ids: Vec<NodeId> = (0..6).map(|_| NodeId::new()).collect();
+    ids.sort();
+    let ops = ids
+        .iter()
+        .rev()
+        .map(|id| Op::UpsertNode {
+            id: id.clone(),
+            node: NewNode {
+                kind: "Fact".into(),
+                text: "graph fixture".into(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
+        .unwrap();
+    // a -> b -> c -> d with a cheaper a -> b -> c than a -> c; e -> f apart.
+    let [a, b, c, d, e, f] = <[NodeId; 6]>::try_from(ids).unwrap();
+    for (src, dst, confidence) in [
+        (&a, &b, 0.5),
+        (&a, &c, 2.0),
+        (&b, &c, 0.5),
+        (&c, &d, 1.0),
+        (&e, &f, 1.0),
+    ] {
+        store
+            .link(src, dst, "RELATES_TO", Some(confidence), None, &ctx())
+            .unwrap();
+    }
+    let rels = "'RELATES_TO'";
+    let caps = g::Caps { depth: 3, rows: 10 };
+    let (a, b, c, d, e) = (a.as_str(), b.as_str(), c.as_str(), d.as_str(), e.as_str());
+    let budget = || kaban_core::query_budget::QueryBudget::new(u64::MAX, Some(WAIT));
+    let cases: Vec<(String, Rows)> = catalog_testing::with_main_graph(&store, &budget(), |m| {
+        let v = m.view();
+        let sel = g::RelSelection::only(vec![m.rel("RELATES_TO").unwrap()]);
+        let order = m.order()?;
+        let at = |id: &str| m.local(&nid(id)).unwrap().unwrap();
+        let id = |n: g::LocalId| SqlValue::Text(m.node_id(n).unwrap().unwrap().to_string());
+        let int = |n: u64| SqlValue::Integer(i64::try_from(n).unwrap());
+        let reached = |r: g::Charged<g::Reached>| -> Rows {
+            let r = r.value();
+            r.nodes
+                .iter()
+                .map(|&(n, depth)| vec![id(n), int(u64::from(depth))])
+                .collect()
+        };
+        let ids = |ns: &[g::LocalId]| -> Rows { ns.iter().map(|&n| vec![id(n)]).collect() };
+        let steps = |ns: &[g::LocalId]| -> Rows {
+            (0..).zip(ns).map(|(i, &n)| vec![id(n), int(i)]).collect()
+        };
+        let ranked = |r: g::Charged<g::Ranked>| -> Rows {
+            r.value()
+                .rows
+                .iter()
+                .map(|&(n, s)| vec![id(n), SqlValue::Real(s)])
+                .collect()
+        };
+        let b0 = budget();
+        let p = g::RankParams::default();
+        let w = g::weighted_shortest_path(v, at(a), at(c), &sel, caps, &*order, &b0)
+            .unwrap()
+            .unwrap();
+        let (cost, path) = w.value();
+        #[allow(clippy::cast_precision_loss)] // a small fixture cost
+        let cost = SqlValue::Real(*cost as f64 / 1e6);
+        let weighted: Rows = steps(path)
+            .into_iter()
+            .map(|mut row| {
+                row.push(cost.clone());
+                row
+            })
+            .collect();
+        let nodes = "WHERE kind = 'node'";
+        Ok(vec![
+            (
+                format!("SELECT id, depth FROM expand('{a}', {rels}, 3, 10) {nodes}"),
+                reached(g::expand(v, &[at(a)], &sel, g::Direction::Out, caps, &b0).unwrap()),
+            ),
+            (
+                format!("SELECT id, depth FROM expand('{a},{e}', {rels}, 1, 10) {nodes}"),
+                reached(
+                    g::expand(
+                        v,
+                        &[at(a), at(e)],
+                        &sel,
+                        g::Direction::Out,
+                        g::Caps { depth: 1, rows: 10 },
+                        &b0,
+                    )
+                    .unwrap(),
+                ),
+            ),
+            (
+                format!("SELECT id, depth FROM closure('{a}', {rels}, 3, 10) {nodes}"),
+                reached(g::closure(v, &[at(a)], &sel, caps, &b0).unwrap()),
+            ),
+            (
+                format!("SELECT id, depth FROM reverse_closure('{d}', {rels}, 3, 10) {nodes}"),
+                reached(g::reverse_closure(v, &[at(d)], &sel, caps, &b0).unwrap()),
+            ),
+            (
+                format!(
+                    "SELECT id, depth FROM time_window_expand('{a}', {rels}, 0, {}, 3, 10) {nodes}",
+                    i64::MAX
+                ),
+                reached(
+                    g::time_window_expand(v, &[at(a)], &sel, (0, i64::MAX), caps, &b0).unwrap(),
+                ),
+            ),
+            (
+                format!("SELECT reachable FROM reachable('{a}', '{d}', {rels}, 3, 10)"),
+                vec![vec![int(u64::from(
+                    g::reachable(v, at(a), at(d), &sel, caps, &b0).unwrap(),
+                ))]],
+            ),
+            (
+                format!("SELECT id, step FROM shortest_path('{a}', '{d}', {rels}, 3, 10)"),
+                steps(
+                    g::shortest_path(v, at(a), at(d), &sel, caps, &b0)
+                        .unwrap()
+                        .unwrap()
+                        .value(),
+                ),
+            ),
+            (
+                format!(
+                    "SELECT id, step, cost FROM weighted_shortest_path('{a}', '{c}', {rels}, 3, 10)"
+                ),
+                weighted,
+            ),
+            (
+                format!("SELECT id FROM meet('{a}', '{b}', {rels}, 3, 10)"),
+                ids(g::meet(v, at(a), at(b), &sel, caps, &b0).unwrap().value()),
+            ),
+            (
+                format!("SELECT id FROM common_neighbours('{a}', '{b}', {rels}, 'both')"),
+                ids(
+                    g::common_neighbours(v, at(a), at(b), &sel, g::Direction::Both, &b0)
+                        .unwrap()
+                        .value(),
+                ),
+            ),
+            (
+                format!("SELECT degree FROM degree('{c}', {rels}, 'in')"),
+                vec![vec![int(u64::from(
+                    g::degree(v, at(c), &sel, g::Direction::In, &b0).unwrap(),
+                ))]],
+            ),
+            (
+                format!("SELECT id, position FROM topo_order('{a}', {rels}, 3, 10)"),
+                steps(g::topo_order(v, &[at(a)], &sel, caps, &b0).unwrap().value()),
+            ),
+            (
+                format!("SELECT id, component FROM wcc({rels}, 10)"),
+                g::wcc(v, &sel, g::RowCap(10), &b0)
+                    .unwrap()
+                    .value()
+                    .rows
+                    .iter()
+                    .map(|&(n, root)| vec![id(n), id(root)])
+                    .collect(),
+            ),
+            (
+                format!("SELECT id, score FROM pagerank({rels}, 10)"),
+                ranked(g::pagerank(v, &sel, p, &*order, g::RowCap(10), &b0).unwrap()),
+            ),
+            (
+                format!("SELECT id, score FROM ppr('{a}', {rels}, 10)"),
+                ranked(g::ppr(v, &[at(a)], &sel, p, &*order, g::RowCap(10), &b0).unwrap()),
+            ),
+            (
+                format!("SELECT score FROM jaccard('{a}', '{b}', {rels})"),
+                vec![vec![SqlValue::Real(
+                    g::jaccard(v, at(a), at(b), &sel, &b0).unwrap(),
+                )]],
+            ),
+            (
+                format!("SELECT score FROM adamic_adar('{a}', '{b}', {rels})"),
+                vec![vec![SqlValue::Real(
+                    g::adamic_adar(v, at(a), at(b), &sel, &b0).unwrap(),
+                )]],
+            ),
+            (
+                format!("SELECT count FROM triangle_count({rels}, 10)"),
+                vec![vec![int(
+                    g::triangle_count(v, &sel, g::RowCap(10), &b0).unwrap()
+                )]],
+            ),
+            (
+                format!("SELECT score FROM clustering('{a}', {rels})"),
+                vec![vec![SqlValue::Real(
+                    g::clustering(v, at(a), &sel, &b0).unwrap(),
+                )]],
+            ),
+        ])
+    })
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (sql, want) in &cases {
+        let got = main_query(&store, sql, vec![]).map(|r| r.rows);
+        if !matches!(&got, Ok(rows) if rows == want) || want.is_empty() {
+            wrong.push(format!("{sql}\n  want {want:?}\n  got  {got:?}"));
+        }
+    }
+    // Equal PageRank scores come out by ascending public NodeId.
+    let pagerank = &cases
+        .iter()
+        .find(|(sql, _)| sql.contains("pagerank"))
+        .unwrap()
+        .1;
+    for pair in pagerank.windows(2) {
+        if let ([SqlValue::Text(x), SqlValue::Real(s)], [SqlValue::Text(y), SqlValue::Real(t)]) =
+            (&pair[0][..], &pair[1][..])
+            && s == t
+        {
+            assert!(x < y, "tie {x} {y}");
+        }
+    }
+    // A cap that cuts the answer, a parameter out of range, a direction and a missing cap.
+    for (sql, construct) in [
+        (
+            format!("SELECT id FROM shortest_path('{a}', '{d}', {rels}, 1, 10)"),
+            "depth",
+        ),
+        (
+            format!("SELECT count FROM triangle_count({rels}, 2)"),
+            "cap",
+        ),
+        (
+            format!("SELECT id FROM time_window_expand('{a}', {rels}, 5, 4, 3, 10)"),
+            "window",
+        ),
+        (
+            format!("SELECT degree FROM degree('{c}', {rels}, 'sideways')"),
+            "dir",
+        ),
+        (format!("SELECT id FROM pagerank({rels})"), "cap"),
+    ] {
+        let got = main_query(&store, &sql, vec![]);
+        if !matches!(&got, Err(kaban_core::StoreError::QueryRefused { construct: c, .. }) if c == construct)
+        {
+            wrong.push(format!("{sql}\n  want refused {construct}\n  got  {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

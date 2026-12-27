@@ -102,7 +102,7 @@ fn execute(
             return Err(refused("database", "database identity changed"));
         }
         let model = guard.install_model(tx, budget)?;
-        let payload = Payload::new(tx, pin, &s.view, store, &guard, model)?;
+        let payload = Payload::new(tx, pin, &s.view, store, &guard, model, limits.value_bytes)?;
         let plan = |name, input: &kaban_vtab::PlanInput<'_>, _: &QueryBudget| {
             Ok(payload.plan(name, input))
         };
@@ -118,6 +118,13 @@ fn execute(
                     }
                     if let Some(e) = payload.error.borrow_mut().take() {
                         return e;
+                    }
+                    // kaban-vtab refuses a call without a required argument by its name.
+                    if let rusqlite::Error::SqliteFailure(_, Some(message)) = &e
+                        && let Some((_, argument)) =
+                            message.split_once(": missing required argument ")
+                    {
+                        return refused(argument, "missing required argument");
                     }
                     if e.sqlite_error_code() == Some(ErrorCode::TooBig) {
                         return limit(

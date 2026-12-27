@@ -156,8 +156,8 @@ impl Model {
                 sql: Some(name.into()),
             };
             for c in columns {
-                // SQL needs distinct column names for expand's result depth and input depth.
-                let declared = if name == "expand" && c.name == "max_depth" {
+                // SQL needs distinct column names for a result depth and an input depth.
+                let declared = if c.name == "max_depth" {
                     "depth"
                 } else {
                     c.name

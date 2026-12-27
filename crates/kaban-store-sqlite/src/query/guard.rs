@@ -10,6 +10,7 @@ const CATALOG: u8 = 0;
 const MODEL_SETUP: u8 = 3;
 const USER: u8 = 1;
 const ID_LOOKUP: u8 = 2;
+const BODY_LOOKUP: u8 = 4;
 
 pub(super) struct Guard {
     phase: AtomicU8,
@@ -91,6 +92,10 @@ impl Guard {
     pub(super) fn id_lookup<T>(&self, f: impl FnOnce() -> T) -> T {
         self.during(ID_LOOKUP, f)
     }
+    /// The fixed lookup of one node's body by its public id.
+    pub(super) fn body_lookup<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.during(BODY_LOOKUP, f)
+    }
     fn during<T>(&self, phase: u8, f: impl FnOnce() -> T) -> T {
         let _restore = Restore(&self.phase, self.phase.swap(phase, Ordering::Relaxed));
         f()
@@ -168,6 +173,9 @@ impl Guard {
                 let ok = match (phase, ctx.database_name, table_name, ctx.accessor) {
                     (ID_LOOKUP, Some("main"), "node", None) => {
                         matches!(column_name, "id" | "rid" | "lifecycle")
+                    }
+                    (BODY_LOOKUP, Some("main"), "node", None) => {
+                        matches!(column_name, "id" | "lifecycle" | "text")
                     }
                     // SQLite's fake empty-column read of a CTE or subquery it takes no column
                     // from: no schema, no value. Their own reads are authorized one by one. An

@@ -326,3 +326,184 @@ fn a_grouping_beyond_the_memory_budget_is_refused_and_a_spilling_one_within_it_i
         vec![vec![SqlValue::Integer(NODES * NODES)]]
     );
 }
+
+/// `body(id)` returns the stored body exactly as the row reads return it, decoded from the
+/// codec, one row for a present node and none for an unknown id; a body larger than
+/// `value_bytes` is refused by that name before it is decoded.
+#[test]
+fn a_body_reads_back_exactly_and_a_large_one_is_refused_by_value_bytes() {
+    let scratch = Scratch::new("query", "body");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let text = "a lighthouse keeper's log, line after line. ".repeat(40);
+    let id = created(&store, "Fact", &text).id;
+    let stored = store
+        .get(&kaban_core::NodeId::parse(&id).unwrap(), false)
+        .unwrap()
+        .unwrap()
+        .text;
+    assert_eq!(stored, text);
+    let mut read = statement("SELECT b.body FROM nodes n, body(n.id) b WHERE n.id = ?1");
+    read.params.push(SqlValue::Text(id));
+    assert_eq!(
+        store.query(&read, &QueryLimits::default()).unwrap().rows,
+        vec![vec![SqlValue::Text(stored)]]
+    );
+    let mut unknown = statement("SELECT body FROM body(?1)");
+    unknown
+        .params
+        .push(SqlValue::Text(kaban_core::NodeId::new().to_string()));
+    assert_eq!(
+        store.query(&unknown, &QueryLimits::default()).unwrap().rows,
+        Vec::<Vec<SqlValue>>::new()
+    );
+    let small = QueryLimits {
+        value_bytes: 100,
+        ..Default::default()
+    };
+    let refused = store.query(&read, &small);
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::QueryLimit {
+                limit: "value_bytes",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// QRY-05: `model()` names exactly the declared model, the two fixed views and the table
+/// functions the surface accepts.
+#[test]
+fn the_model_names_the_declared_model_the_fixed_views_and_every_function() {
+    let scratch = Scratch::new("query", "model-names");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let all = QueryLimits {
+        rows: 1500,
+        ..Default::default()
+    };
+    let names = store
+        .query(
+            &statement("SELECT DISTINCT kind, declared_name FROM model()"),
+            &all,
+        )
+        .unwrap();
+    assert!(!names.truncated);
+    let mut found: Vec<(String, String)> = names
+        .rows
+        .into_iter()
+        .map(|row| match &row[..] {
+            [SqlValue::Text(kind), SqlValue::Text(name)] => (kind.clone(), name.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    found.sort();
+    let mut want: Vec<(String, String)> = store
+        .schema()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.kind, d.name))
+        .chain(["nodes", "edges"].map(|v| ("view".into(), v.into())))
+        .chain(
+            [
+                "adamic_adar",
+                "body",
+                "closure",
+                "clustering",
+                "common_neighbours",
+                "degree",
+                "expand",
+                "jaccard",
+                "meet",
+                "model",
+                "pagerank",
+                "ppr",
+                "reachable",
+                "reverse_closure",
+                "search",
+                "shortest_path",
+                "time_window_expand",
+                "topo_order",
+                "triangle_count",
+                "wcc",
+                "weighted_shortest_path",
+            ]
+            .map(|f| ("function".into(), f.into())),
+        )
+        .collect();
+    want.sort();
+    assert_eq!(found, want);
+}
+
+/// QRY-06, PC-17: a whole-graph function's working storage is charged to the request even when
+/// it returns one row. At the smallest memory budget that loads the graph and answers `degree`,
+/// `pagerank` with cap 1 is refused by name.
+#[test]
+fn pagerank_with_cap_one_is_refused_when_its_working_storage_does_not_fit() {
+    let scratch = Scratch::new("query", "pagerank-memory");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let ops = (0..4000)
+        .map(|i| kaban_core::Op::UpsertNode {
+            id: kaban_core::NodeId::new(),
+            node: kaban_core::NewNode {
+                kind: "Fact".into(),
+                text: format!("node {i}"),
+                ..Default::default()
+            },
+        })
+        .collect();
+    kaban_core::IngestStore::apply_batch(
+        &store,
+        kaban_core::WriteBatch::new(kaban_core::WorkspaceId::default(), ops),
+        &common::ctx(),
+    )
+    .unwrap();
+    let mut degree = statement("SELECT degree FROM degree(?1, 'RELATES_TO', 'out')");
+    degree.params = store
+        .query(
+            &statement("SELECT id FROM nodes LIMIT 1"),
+            &QueryLimits::default(),
+        )
+        .unwrap()
+        .rows
+        .swap_remove(0);
+    let with = |memory_bytes| QueryLimits {
+        memory_bytes,
+        ..Default::default()
+    };
+    // The least budget (to 1 KiB) under which the graph loads.
+    let (mut short, mut enough) = (1_u64 << 10, 1_u64 << 30);
+    while enough - short > 1 << 10 {
+        let mid = short.midpoint(enough);
+        if store.query(&degree, &with(mid)).is_ok() {
+            enough = mid;
+        } else {
+            short = mid;
+        }
+    }
+    let ranked = store.query(
+        &statement("SELECT id FROM pagerank('RELATES_TO', 1)"),
+        &with(enough),
+    );
+    assert!(
+        matches!(
+            ranked,
+            Err(StoreError::QueryLimit {
+                limit: "memory_bytes",
+                ..
+            })
+        ),
+        "{enough}: {ranked:?}"
+    );
+    assert_eq!(
+        store
+            .query(
+                &statement("SELECT count(*) FROM pagerank('RELATES_TO', 1)"),
+                &with(1 << 30)
+            )
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Integer(1)]]
+    );
+}

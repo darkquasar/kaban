@@ -1,18 +1,22 @@
 //! Statement-local search and graph scans.
 use super::{guard::Guard, refused};
 use crate::SqliteStore;
+use crate::body_codec;
 use crate::catalog::class::ExtentClass;
 use crate::catalog::{graph_class, pin::Pin, text_class::TextInputs};
 use crate::sql_error::SqlResultExt;
+use kaban_core::BackendSource;
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::text_index::{MatchMode, Searched, SeedFilter, TextHit, TextQuery};
 use kaban_core::{NodeId, Result, StoreError, ViewName};
-use kaban_index_graph::{Caps, Charged, Direction, LocalId, Reached, RelId, RelSelection};
+use kaban_index_graph::{
+    self as g, Caps, Direction, GraphError, Hold, LocalId, RelId, RelSelection, RowCap,
+};
 use kaban_vtab::{
     Arg, ColumnDef, ColumnKind, ConstraintOp, ExecutionPayload, FnError, Plan, PlanInput,
     QueryConnection, Scan, Value,
 };
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction, types::ValueRef};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -46,11 +50,12 @@ const SEARCH: &[ColumnDef] = &[
     column("q", Text, true),
     column("k", Integer, true),
 ];
-/// `expand(src, rels, depth, cap)`: `rels` is a comma-separated list of relation names and
-/// `cap` bounds the distinct nodes reached from `src` across all of them (GRA-01, GRA-04). Each
-/// reached node is one `kind = 'node'` row with its first depth; each edge met, back-edges
-/// included, is one `kind = 'edge'` row from `from_id` along `rel` to `id` (GRA-08). A cut
-/// reports `truncated`.
+/// `expand(src, rels, depth, cap)`: `src` is one or more comma-separated `NodeId`s, `rels` a
+/// comma-separated list of relation names and `cap` bounds the distinct nodes reached across
+/// all of them (GRA-01, GRA-04). Each reached node is one `kind = 'node'` row with its first
+/// depth; each edge met, back-edges included, is one `kind = 'edge'` row from `from_id` along
+/// `rel` to `id` (GRA-08). A cut reports `truncated`. `closure` follows outgoing edges and
+/// `reverse_closure` incoming ones, as `expand` does.
 const EXPAND: &[ColumnDef] = &[
     column("id", Text, false),
     column("depth", Integer, false),
@@ -62,6 +67,129 @@ const EXPAND: &[ColumnDef] = &[
     column("max_depth", Integer, true),
     column("cap", Integer, true),
 ];
+/// `time_window_expand(src, rels, since, until, depth, cap)`: `closure` along edges created
+/// within the inclusive window of epoch milliseconds.
+const TIME_WINDOW: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("depth", Integer, false),
+    column("kind", Text, false),
+    column("from_id", Text, false),
+    column("rel", Text, false),
+    column("src", Text, true),
+    column("rels", Text, true),
+    column("since", Integer, true),
+    column("until", Integer, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `reachable(src, dst, rels, depth, cap)`: one row, 1 when `dst` is reached along outgoing
+/// edges and 0 when the search saw everything `src` reaches; a cap that cuts first refuses.
+const REACHABLE: &[ColumnDef] = &[
+    column("reachable", Integer, false),
+    column("src", Text, true),
+    column("dst", Text, true),
+    column("rels", Text, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `shortest_path(src, dst, rels, depth, cap)`: the path's nodes from `src` (step 0) to `dst`.
+const PATH: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("step", Integer, false),
+    column("src", Text, true),
+    column("dst", Text, true),
+    column("rels", Text, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `weighted_shortest_path(src, dst, rels, depth, cap)`: the cheapest path by edge confidence,
+/// its total `cost` on every row.
+const WEIGHTED: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("step", Integer, false),
+    column("cost", Real, false),
+    column("src", Text, true),
+    column("dst", Text, true),
+    column("rels", Text, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `meet(a, b, rels, depth, cap)`: the nodes both reach at the least combined depth.
+const MEET: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("a", Text, true),
+    column("b", Text, true),
+    column("rels", Text, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `common_neighbours(a, b, rels, dir)`: `dir` is `out`, `in` or `both`.
+const COMMON: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("a", Text, true),
+    column("b", Text, true),
+    column("rels", Text, true),
+    column("dir", Text, true),
+];
+/// `degree(n, rels, dir)`: one row, the number of edges.
+const DEGREE: &[ColumnDef] = &[
+    column("degree", Integer, false),
+    column("n", Text, true),
+    column("rels", Text, true),
+    column("dir", Text, true),
+];
+/// `topo_order(nodes, rels, depth, cap)`: what `nodes` reach, themselves included, in order.
+const TOPO: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("position", Integer, false),
+    column("nodes", Text, true),
+    column("rels", Text, true),
+    column("max_depth", Integer, true),
+    column("cap", Integer, true),
+];
+/// `wcc(rels, cap)`: each node with a member `NodeId` naming its weakly connected component.
+const WCC: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("component", Text, false),
+    column("rels", Text, true),
+    column("cap", Integer, true),
+];
+/// `pagerank(rels, cap)`: the top `cap` nodes by score, ties by public `NodeId` (GRA-07).
+const PAGERANK: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("score", Real, false),
+    column("rels", Text, true),
+    column("cap", Integer, true),
+];
+/// `ppr(seeds, rels, cap)`: `pagerank` personalised to the comma-separated `seeds`.
+const PPR: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("score", Real, false),
+    column("seeds", Text, true),
+    column("rels", Text, true),
+    column("cap", Integer, true),
+];
+/// `jaccard(a, b, rels)` and `adamic_adar(a, b, rels)`: one row, the pair's score.
+const PAIR: &[ColumnDef] = &[
+    column("score", Real, false),
+    column("a", Text, true),
+    column("b", Text, true),
+    column("rels", Text, true),
+];
+/// `triangle_count(rels, cap)`: one row; a graph of more than `cap` nodes is refused.
+const TRIANGLES: &[ColumnDef] = &[
+    column("count", Integer, false),
+    column("rels", Text, true),
+    column("cap", Integer, true),
+];
+/// `clustering(n, rels)`: one row, the local clustering coefficient.
+const CLUSTERING: &[ColumnDef] = &[
+    column("score", Real, false),
+    column("n", Text, true),
+    column("rels", Text, true),
+];
+/// `body(id)`: one row holding the node's body, none for an id with no present node.
+const BODY: &[ColumnDef] = &[column("body", Text, false), column("id", Text, true)];
 const MODEL: &[ColumnDef] = &[
     column("kind", Text, false),
     column("ontology", Text, false),
@@ -72,8 +200,34 @@ const MODEL: &[ColumnDef] = &[
     column("role", Text, false),
     column("per_commit", Integer, false),
 ];
-pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] =
-    &[("search", SEARCH), ("expand", EXPAND), ("model", MODEL)];
+/// Every table function; all but `search`, `model` and `body` run on the graph engine.
+pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
+    ("search", SEARCH),
+    ("model", MODEL),
+    ("body", BODY),
+    ("expand", EXPAND),
+    ("closure", EXPAND),
+    ("reverse_closure", EXPAND),
+    ("time_window_expand", TIME_WINDOW),
+    ("reachable", REACHABLE),
+    ("shortest_path", PATH),
+    ("weighted_shortest_path", WEIGHTED),
+    ("meet", MEET),
+    ("common_neighbours", COMMON),
+    ("degree", DEGREE),
+    ("topo_order", TOPO),
+    ("wcc", WCC),
+    ("pagerank", PAGERANK),
+    ("ppr", PPR),
+    ("jaccard", PAIR),
+    ("adamic_adar", PAIR),
+    ("triangle_count", TRIANGLES),
+    ("clustering", CLUSTERING),
+];
+/// Whether `name` is a graph function.
+fn on_graph(name: &str) -> bool {
+    !matches!(name, "search" | "model" | "body")
+}
 pub(super) fn register(conn: &QueryConnection<'_>) -> rusqlite::Result<()> {
     for &(name, columns) in FUNCTIONS {
         kaban_vtab::register_execution(conn, name, columns)?;
@@ -92,8 +246,10 @@ pub(super) struct Payload<'a, 'conn> {
     model: &'a super::model::Model,
     text: OnceCell<TextInputs>,
     graph: OnceCell<graph_class::LoadedView<'a>>,
+    /// The largest value a statement may produce (QRY-06): a body above it is not decoded.
+    value_bytes: u64,
     uses_search: Cell<bool>,
-    uses_expand: Cell<bool>,
+    uses_graph: Cell<bool>,
     /// Each `search(q, k)` ranking this statement computed, kept for its point lookups.
     ranked: RefCell<Vec<(String, usize, Rc<Ranked>)>>,
     pub(super) truncated: Cell<bool>,
@@ -108,6 +264,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         store: &'a SqliteStore,
         guard: &'a Guard,
         model: &'a super::model::Model,
+        value_bytes: u32,
     ) -> Result<Self> {
         if *view != ViewName::Main {
             if !matches!(view, ViewName::Code(_)) {
@@ -145,8 +302,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             model,
             text: OnceCell::new(),
             graph: OnceCell::new(),
+            value_bytes: u64::from(value_bytes),
             uses_search: Cell::new(false),
-            uses_expand: Cell::new(false),
+            uses_graph: Cell::new(false),
             ranked: RefCell::new(Vec::new()),
             truncated: Cell::new(false),
             error: RefCell::new(None),
@@ -171,6 +329,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 rows: i64::try_from(self.model.rows.len()).unwrap_or(i64::MAX),
                 ..Default::default()
             },
+            "body" => estimate(1),
             "search" => {
                 self.uses_search.set(true);
                 let strategy = if self.node_ceiling == 0 {
@@ -213,8 +372,16 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     ..estimate(k.min(self.node_ceiling))
                 }
             }
+            _ if !FUNCTIONS
+                .iter()
+                .any(|(f, cols)| *f == name && cols.iter().any(|c| c.name == "max_depth")) =>
+            {
+                // A whole-graph function returns up to `cap` rows, a pair or node function one.
+                self.uses_graph.set(true);
+                estimate(bound("cap").map_or(1, |cap| cap.clamp(1, ceiling).min(self.node_ceiling)))
+            }
             _ => {
-                self.uses_expand.set(true);
+                self.uses_graph.set(true);
                 // The average out-degree (rounded up, at least 1) over every relation of the
                 // main graph stands in for the requested ones: the pin holds no per-relation
                 // counts. Reached nodes grow by that factor per hop until `cap` stops them.
@@ -240,7 +407,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 .set(text)
                 .map_err(|_| refused("search", "text was already loaded"))?;
         }
-        if self.uses_expand.get() {
+        if self.uses_graph.get() {
             let classes = match self.view {
                 ViewName::Main => graph_class::CLASSES,
                 ViewName::Code(_) => &[ExtentClass::CodeLayer, ExtentClass::CodeBase],
@@ -249,7 +416,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             let graph = graph_class::load_view(self.tx, self.pin, self.view, classes, budget)?;
             self.graph
                 .set(graph)
-                .map_err(|_| refused("expand", "graph was already loaded"))?;
+                .map_err(|_| refused("graph", "graph was already loaded"))?;
         }
         Ok(())
     }
@@ -283,76 +450,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     Data::Search { ranked, next }
                 }
             }
-            (
-                "expand",
-                [
-                    Value::Text(src),
-                    Value::Text(rels),
-                    Value::Integer(depth),
-                    Value::Integer(cap),
-                ],
-            ) => {
-                // The request's own bounds come first: no graph lookup can hide a bad one.
-                if *cap > i64::from(super::ROW_CEILING) {
-                    return Err(super::limit("cap", cap.unsigned_abs()));
-                }
-                let caps = Caps {
-                    depth: u8::try_from(*depth)
-                        .ok()
-                        .filter(|d| *d > 0)
-                        .ok_or_else(|| refused("depth", "expand depth must be 1 to 255"))?,
-                    rows: u32::try_from(*cap)
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| refused("cap", "expand cap must be at least 1"))?,
-                };
-                let graph = self
-                    .graph
-                    .get()
-                    .ok_or_else(|| refused("expand", "no pinned graph inputs"))?;
-                // At most one name per input byte, each held with its id.
-                super::charge(
-                    &mut storage,
-                    (rels.len() as u64).saturating_mul(1 + size_of::<(RelId, String)>() as u64),
-                )?;
-                let mut names = Vec::new();
-                for name in rels.split(',') {
-                    if *self.view == ViewName::Main && self.model.per_commit.contains(name) {
-                        return Err(refused(
-                            "rels",
-                            &format!("per_commit relation {name} is reached at a code@ view"),
-                        ));
-                    }
-                    let id = graph
-                        .rel_id(name)
-                        .ok_or_else(|| refused("rels", &format!("unknown relation {name}")))?;
-                    names.push((id, name.to_owned()));
-                }
-                let source =
-                    NodeId::parse(src).map_err(|_| refused("expand", "invalid source NodeId"))?;
-                match self.guard.id_lookup(|| graph.node_id_to_rid(&source))? {
-                    Some(source) => {
-                        let reached = kaban_index_graph::expand(
-                            &graph.view(budget)?,
-                            &[source],
-                            &RelSelection::only(names.iter().map(|(id, _)| *id).collect()),
-                            Direction::Out,
-                            caps,
-                            budget,
-                        )
-                        .map_err(graph_class::graph_error)?;
-                        if reached.truncated {
-                            self.truncated.set(true);
-                        }
-                        Data::Expand {
-                            reached,
-                            names,
-                            at: 0,
-                        }
-                    }
-                    None => Data::Empty,
-                }
-            }
+            ("body", [Value::Text(id)]) => Data::Body(self.body(id, budget)?),
+            (name, args) if on_graph(name) => self.graph(name, args, &mut storage, budget)?,
             _ => return Err(refused("arguments", "invalid table function arguments")),
         };
         Ok(Cursor {
@@ -491,41 +590,396 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             .map(|id| id.to_string())
             .ok_or_else(|| refused("expand", "missing public identity"))
     }
-    /// The next `expand` row: the reached nodes, then the edges met.
-    fn expand_row(
+    /// One graph function's scan: its arguments checked (bounds and relations before any node
+    /// lookup), the engine called at the pinned view and its result kept as rows of cells.
+    fn graph(
         &self,
-        reached: &Reached,
-        names: &[(RelId, String)],
-        at: usize,
-    ) -> Option<Result<Vec<Value>>> {
-        let text = |s: &str| Value::Text(s.into());
-        if let Some(&(n, depth)) = reached.nodes.get(at) {
-            return Some(self.public_graph_id(n).map(|id| {
-                let depth = Value::Integer(i64::from(depth));
-                vec![
-                    Value::Text(id),
-                    depth,
-                    text("node"),
-                    Value::Null,
-                    Value::Null,
-                ]
-            }));
-        }
-        let &(from, rel, to) = reached.edges.get(at - reached.nodes.len())?;
-        let rel = names
+        name: &str,
+        values: &[Value],
+        storage: &mut BudgetLease,
+        budget: &QueryBudget,
+    ) -> Result<Data> {
+        let columns = FUNCTIONS
             .iter()
-            .find(|(id, _)| *id == rel)
-            .map(|(_, name)| text(name))
-            .ok_or_else(|| refused("expand", "edge outside the selected relations"));
-        Some(rel.and_then(|rel| {
-            Ok(vec![
-                Value::Text(self.public_graph_id(to)?),
-                Value::Null,
-                text("edge"),
-                Value::Text(self.public_graph_id(from)?),
-                rel,
-            ])
-        }))
+            .find_map(|(f, cols)| (*f == name).then_some(*cols))
+            .ok_or_else(|| refused(name, "unknown function"))?;
+        let arguments: Vec<_> = columns
+            .iter()
+            .filter(|c| c.argument.is_some())
+            .map(|c| c.name)
+            .zip(values)
+            .collect();
+        let graph = self
+            .graph
+            .get()
+            .ok_or_else(|| refused(name, "no pinned graph inputs"))?;
+        let mut a = Args {
+            arguments,
+            caps: Caps { depth: 0, rows: 0 },
+            dir: Direction::Out,
+            window: (0, 0),
+            rels: RelSelection::All,
+            names: Vec::new(),
+        };
+        let mut rels = None;
+        for &(argument, value) in &a.arguments {
+            match (argument, value) {
+                ("cap", Value::Integer(cap)) => {
+                    // The request's own bounds come first: no graph lookup can hide a bad one.
+                    if *cap > i64::from(super::ROW_CEILING) {
+                        return Err(super::limit("cap", cap.unsigned_abs()));
+                    }
+                    a.caps.rows = u32::try_from(*cap)
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| refused("cap", "cap must be at least 1"))?;
+                }
+                ("max_depth", Value::Integer(depth)) => {
+                    a.caps.depth = u8::try_from(*depth)
+                        .ok()
+                        .filter(|d| *d > 0)
+                        .ok_or_else(|| refused("depth", "depth must be 1 to 255"))?;
+                }
+                ("since", Value::Integer(t)) => a.window.0 = *t,
+                ("until", Value::Integer(t)) => a.window.1 = *t,
+                ("dir", Value::Text(dir)) => {
+                    a.dir = match dir.as_str() {
+                        "out" => Direction::Out,
+                        "in" => Direction::In,
+                        "both" => Direction::Both,
+                        _ => return Err(refused("dir", "dir must be out, in or both")),
+                    };
+                }
+                ("rels", Value::Text(names)) => rels = Some(names),
+                // NodeId arguments, looked up when the function reads them.
+                (_, Value::Text(_)) => {}
+                (argument, _) => return Err(refused(argument, "wrong argument type")),
+            }
+        }
+        let rels = rels.ok_or_else(|| refused("rels", "relations required"))?;
+        // At most one name per input byte, each held with its id.
+        super::charge(
+            storage,
+            (rels.len() as u64).saturating_mul(1 + size_of::<(RelId, String)>() as u64),
+        )?;
+        for rel in rels.split(',') {
+            if *self.view == ViewName::Main && self.model.per_commit.contains(rel) {
+                return Err(refused(
+                    "rels",
+                    &format!("per_commit relation {rel} is reached at a code@ view"),
+                ));
+            }
+            let id = graph
+                .rel_id(rel)
+                .ok_or_else(|| refused("rels", &format!("unknown relation {rel}")))?;
+            a.names.push((id, rel.to_owned()));
+        }
+        a.rels = RelSelection::only(a.names.iter().map(|(id, _)| *id).collect());
+        let view = graph.view(budget)?;
+        let v = &view;
+        let fail = |e| self.graph_refusal(name, e);
+        let (rels, caps, cap) = (&a.rels, a.caps, RowCap(a.caps.rows));
+        let names = std::mem::take(&mut a.names);
+        let table = match name {
+            "expand" | "closure" | "reverse_closure" | "time_window_expand" => {
+                let src = self.nodes(graph, a.text("src")?, "src", budget)?;
+                let reached = match name {
+                    "expand" => g::expand(v, &src, rels, a.dir, caps, budget),
+                    "reverse_closure" => g::reverse_closure(v, &src, rels, caps, budget),
+                    "time_window_expand" => {
+                        g::time_window_expand(v, &src, rels, a.window, caps, budget)
+                    }
+                    _ => g::closure(v, &src, rels, caps, budget),
+                }
+                .map_err(fail)?;
+                let (r, hold) = reached.into_parts();
+                self.truncated.set(self.truncated.get() || r.truncated);
+                let nodes = r.nodes.iter().map(|&(n, depth)| {
+                    [
+                        Out::Node(n),
+                        Out::Integer(depth.into()),
+                        Out::Kind("node"),
+                        Out::Null,
+                        Out::Null,
+                    ]
+                });
+                let edges = r.edges.iter().map(|&(from, rel, to)| {
+                    [
+                        Out::Node(to),
+                        Out::Null,
+                        Out::Kind("edge"),
+                        Out::Node(from),
+                        Out::Rel(rel),
+                    ]
+                });
+                Table::new(
+                    r.nodes.len() + r.edges.len(),
+                    nodes.chain(edges),
+                    Some(hold),
+                    names,
+                    budget,
+                )?
+            }
+            "reachable" | "shortest_path" | "weighted_shortest_path" => {
+                let (Some(src), Some(dst)) = (
+                    self.node(graph, a.text("src")?, "src", budget)?,
+                    self.node(graph, a.text("dst")?, "dst", budget)?,
+                ) else {
+                    return Ok(Data::Empty);
+                };
+                match name {
+                    "reachable" => {
+                        let found = g::reachable(v, src, dst, rels, caps, budget).map_err(fail)?;
+                        Table::new(
+                            1,
+                            [[Out::Integer(found.into())]].into_iter(),
+                            None,
+                            names,
+                            budget,
+                        )?
+                    }
+                    "shortest_path" => {
+                        let Some(path) =
+                            g::shortest_path(v, src, dst, rels, caps, budget).map_err(fail)?
+                        else {
+                            return Ok(Data::Empty);
+                        };
+                        let (path, hold) = path.into_parts();
+                        Table::new(path.len(), steps(&path), Some(hold), names, budget)?
+                    }
+                    _ => {
+                        let order = self.guard.catalog(|| graph.stable_order(budget))?;
+                        let Some(path) =
+                            g::weighted_shortest_path(v, src, dst, rels, caps, &*order, budget)
+                                .map_err(fail)?
+                        else {
+                            return Ok(Data::Empty);
+                        };
+                        let ((cost, path), hold) = path.into_parts();
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "a cost in millionths, shown as the confidences it sums"
+                        )]
+                        let cost = cost as f64 / 1e6;
+                        let rows = steps(&path).map(|[n, step]| [n, step, Out::Real(cost)]);
+                        Table::new(path.len(), rows, Some(hold), names, budget)?
+                    }
+                }
+            }
+            "meet" | "common_neighbours" | "jaccard" | "adamic_adar" => {
+                let (Some(x), Some(y)) = (
+                    self.node(graph, a.text("a")?, "a", budget)?,
+                    self.node(graph, a.text("b")?, "b", budget)?,
+                ) else {
+                    return Ok(Data::Empty);
+                };
+                let score =
+                    |s: f64| Table::new(1, [[Out::Real(s)]].into_iter(), None, Vec::new(), budget);
+                match name {
+                    "jaccard" => score(g::jaccard(v, x, y, rels, budget).map_err(fail)?)?,
+                    "adamic_adar" => score(g::adamic_adar(v, x, y, rels, budget).map_err(fail)?)?,
+                    _ => {
+                        let found = if name == "meet" {
+                            g::meet(v, x, y, rels, caps, budget)
+                        } else {
+                            g::common_neighbours(v, x, y, rels, a.dir, budget)
+                        };
+                        let (ids, hold) = found.map_err(fail)?.into_parts();
+                        let rows = ids.iter().map(|&n| [Out::Node(n)]);
+                        Table::new(ids.len(), rows, Some(hold), names, budget)?
+                    }
+                }
+            }
+            "degree" | "clustering" => {
+                let Some(n) = self.node(graph, a.text("n")?, "n", budget)? else {
+                    return Ok(Data::Empty);
+                };
+                let cell = if name == "degree" {
+                    Out::Integer(g::degree(v, n, rels, a.dir, budget).map_err(fail)?.into())
+                } else {
+                    Out::Real(g::clustering(v, n, rels, budget).map_err(fail)?)
+                };
+                Table::new(1, [[cell]].into_iter(), None, names, budget)?
+            }
+            "topo_order" => {
+                let nodes = self.nodes(graph, a.text("nodes")?, "nodes", budget)?;
+                let (order, hold) = g::topo_order(v, &nodes, rels, caps, budget)
+                    .map_err(fail)?
+                    .into_parts();
+                Table::new(order.len(), steps(&order), Some(hold), names, budget)?
+            }
+            "wcc" => {
+                let (c, hold) = g::wcc(v, rels, cap, budget).map_err(fail)?.into_parts();
+                self.truncated.set(self.truncated.get() || c.truncated);
+                let rows = c
+                    .rows
+                    .iter()
+                    .map(|&(n, root)| [Out::Node(n), Out::Node(root)]);
+                Table::new(c.rows.len(), rows, Some(hold), names, budget)?
+            }
+            "pagerank" | "ppr" => {
+                let order = self.guard.catalog(|| graph.stable_order(budget))?;
+                let p = g::RankParams::default();
+                let ranked = if name == "ppr" {
+                    let seeds = self.nodes(graph, a.text("seeds")?, "seeds", budget)?;
+                    g::ppr(v, &seeds, rels, p, &*order, cap, budget)
+                } else {
+                    g::pagerank(v, rels, p, &*order, cap, budget)
+                };
+                let (r, hold) = ranked.map_err(fail)?.into_parts();
+                self.truncated.set(self.truncated.get() || r.truncated);
+                let rows = r
+                    .rows
+                    .iter()
+                    .map(|&(n, score)| [Out::Node(n), Out::Real(score)]);
+                Table::new(r.rows.len(), rows, Some(hold), names, budget)?
+            }
+            "triangle_count" => {
+                let count = g::triangle_count(v, rels, cap, budget).map_err(fail)?;
+                let count = i64::try_from(count).unwrap_or(i64::MAX);
+                Table::new(1, [[Out::Integer(count)]].into_iter(), None, names, budget)?
+            }
+            _ => return Err(refused(name, "unknown function")),
+        };
+        Ok(Data::Table(table))
+    }
+    /// The present nodes the comma-separated `NodeId`s of `argument` name; others are left out.
+    fn nodes(
+        &self,
+        graph: &graph_class::LoadedView<'_>,
+        ids: &str,
+        argument: &str,
+        budget: &QueryBudget,
+    ) -> Result<Vec<LocalId>> {
+        // At most one id per 36 input bytes, and one past them.
+        let mut lease = budget.reserve(0)?;
+        super::charge(
+            &mut lease,
+            (ids.len() as u64 / 36 + 1).saturating_mul(size_of::<LocalId>() as u64),
+        )?;
+        let mut out = Vec::new();
+        for id in ids.split(',') {
+            let id = NodeId::parse(id.trim()).map_err(|_| refused(argument, "invalid NodeId"))?;
+            if let Some(n) = self.guard.id_lookup(|| graph.node_id_to_rid(&id))? {
+                out.push(n);
+            }
+        }
+        Ok(out)
+    }
+    /// The present node `argument` names, which takes exactly one `NodeId`.
+    fn node(
+        &self,
+        graph: &graph_class::LoadedView<'_>,
+        id: &str,
+        argument: &str,
+        budget: &QueryBudget,
+    ) -> Result<Option<LocalId>> {
+        if id.contains(',') {
+            return Err(refused(argument, "takes one NodeId"));
+        }
+        Ok(self.nodes(graph, id, argument, budget)?.first().copied())
+    }
+    /// A graph refusal named by the argument or function it concerns; a local id never leaves.
+    fn graph_refusal(&self, function: &str, e: GraphError) -> StoreError {
+        match e {
+            GraphError::CapMissing { limit } | GraphError::CapExceeded { limit, .. } => {
+                let argument = match limit {
+                    "rows" => "cap",
+                    other => other,
+                };
+                refused(argument, &e.to_string())
+            }
+            GraphError::InvalidParam { name } => refused(name, &e.to_string()),
+            GraphError::Cycle { node } => {
+                let at = self.public_graph_id(node).unwrap_or_default();
+                refused(function, &format!("a cycle runs through {at}"))
+            }
+            GraphError::NegativeWeight { .. } => refused(function, "a negative edge weight"),
+            GraphError::NotPlanned { .. } => refused(function, "not planned"),
+            other => graph_class::graph_error(other),
+        }
+    }
+    /// The body of the present node `id`: its size checked against `value_bytes` and charged
+    /// before it is decoded, through a lookup that reads only the node's id, lifecycle and body.
+    fn body(&self, id: &str, budget: &QueryBudget) -> Result<Option<(String, BudgetLease)>> {
+        let mut body = None;
+        self.guard.body_lookup(|| {
+            self.tx
+                .query_row(
+                    "SELECT text FROM main.node WHERE id=?1 AND lifecycle <> 'purged'",
+                    [id],
+                    |row| {
+                        body = Some(self.decode_body(row.get_ref(0)?, budget));
+                        Ok(())
+                    },
+                )
+                .optional()
+                .sql()
+        })?;
+        body.transpose()
+    }
+    fn decode_body(
+        &self,
+        stored: ValueRef<'_>,
+        budget: &QueryBudget,
+    ) -> Result<(String, BudgetLease)> {
+        let corrupt = |e: body_codec::CodecError| match e {
+            body_codec::CodecError::ColdReference => StoreError::ColdTierAbsent,
+            other => StoreError::Backend {
+                source: BackendSource::new(other),
+            },
+        };
+        let size = match stored {
+            ValueRef::Text(text) => text.len() as u64,
+            // A header that gives no size is a cold reference or a corrupt body: decode names it.
+            ValueRef::Blob(blob) => match body_codec::decoded_len(blob) {
+                Some(size) => size,
+                None => {
+                    return Err(body_codec::decode(blob)
+                        .err()
+                        .map_or_else(|| refused("body", "unsized body"), corrupt));
+                }
+            },
+            _ => 0,
+        };
+        if size > self.value_bytes {
+            return Err(super::limit("value_bytes", size));
+        }
+        let mut lease = budget.reserve(0)?;
+        super::charge(&mut lease, size)?;
+        let plain = match stored {
+            ValueRef::Text(text) => text.to_vec(),
+            ValueRef::Blob(blob) => body_codec::decode(blob).map_err(corrupt)?,
+            _ => Vec::new(),
+        };
+        let body = String::from_utf8(plain).map_err(|_| refused("body", "invalid UTF-8"))?;
+        Ok((body, lease))
+    }
+    /// One row of a graph table as SQL values: `NodeId`s and relation names looked up.
+    fn table_row(&self, table: &Table, at: usize) -> Option<Result<Vec<Value>>> {
+        let cells = table.cells.get(at * table.width..(at + 1) * table.width)?;
+        Some(
+            cells
+                .iter()
+                .map(|cell| {
+                    Ok(match *cell {
+                        Out::Node(n) => Value::Text(self.public_graph_id(n)?),
+                        Out::Integer(n) => Value::Integer(n),
+                        Out::Real(x) => Value::Real(x),
+                        Out::Kind(kind) => Value::Text(kind.into()),
+                        Out::Rel(rel) => table
+                            .names
+                            .iter()
+                            .find(|(id, _)| *id == rel)
+                            .map(|(_, name)| Value::Text(name.clone()))
+                            .ok_or_else(|| {
+                                refused("rels", "edge outside the selected relations")
+                            })?,
+                        Out::Null => Value::Null,
+                    })
+                })
+                .collect(),
+        )
     }
     fn record(&self, error: StoreError) -> FnError {
         *self.error.borrow_mut() = Some(error);
@@ -552,11 +1006,83 @@ enum Data {
         ranked: Rc<Ranked>,
         next: Range<usize>,
     },
-    Expand {
-        reached: Charged<Reached>,
+    Body(Option<(String, BudgetLease)>),
+    Table(Table),
+}
+/// One graph scan's arguments by name, with the bounds, direction, window and relations read.
+struct Args<'s> {
+    arguments: Vec<(&'static str, &'s Value)>,
+    caps: Caps,
+    dir: Direction,
+    window: (i64, i64),
+    rels: RelSelection,
+    names: Vec<(RelId, String)>,
+}
+impl Args<'_> {
+    /// The text of the argument `name`.
+    fn text(&self, name: &str) -> Result<&str> {
+        self.arguments
+            .iter()
+            .find_map(|(argument, value)| match value {
+                Value::Text(text) if *argument == name => Some(text.as_str()),
+                _ => None,
+            })
+            .ok_or_else(|| refused(name, "NodeId text required"))
+    }
+}
+/// One value of a graph function's row; local ids and relation ids become public names only
+/// as the row is handed to SQLite.
+#[derive(Clone, Copy)]
+enum Out {
+    Node(LocalId),
+    Integer(i64),
+    Real(f64),
+    Kind(&'static str),
+    Rel(RelId),
+    Null,
+}
+/// A graph function's rows, `width` cells each, charged to the request; the engine's charge
+/// for its result is held until the rows are released (wave 2 item 2.1.2).
+struct Table {
+    width: usize,
+    cells: Vec<Out>,
+    at: usize,
+    names: Vec<(RelId, String)>,
+    _hold: Option<Hold>,
+    _charge: BudgetLease,
+}
+impl Table {
+    fn new<const W: usize>(
+        rows: usize,
+        cells: impl Iterator<Item = [Out; W]>,
+        hold: Option<Hold>,
         names: Vec<(RelId, String)>,
-        at: usize,
-    },
+        budget: &QueryBudget,
+    ) -> Result<Self> {
+        let mut charge = budget.reserve(0)?;
+        super::charge(
+            &mut charge,
+            (rows.saturating_mul(W) as u64).saturating_mul(size_of::<Out>() as u64),
+        )?;
+        let mut flat = Vec::with_capacity(rows * W);
+        for row in cells.take(rows) {
+            flat.extend(row);
+        }
+        Ok(Self {
+            width: W,
+            cells: flat,
+            at: 0,
+            names,
+            _hold: hold,
+            _charge: charge,
+        })
+    }
+}
+/// A node sequence as (node, position from 0) rows.
+fn steps(nodes: &[LocalId]) -> impl Iterator<Item = [Out; 2]> + '_ {
+    (0..)
+        .zip(nodes)
+        .map(|(i, &n)| [Out::Node(n), Out::Integer(i)])
 }
 impl ExecutionPayload for Payload<'_, '_> {
     type Cursor = Cursor;
@@ -591,9 +1117,13 @@ impl ExecutionPayload for Payload<'_, '_> {
                     Value::Integer(rowid),
                 ])
             }
-            Data::Expand { reached, names, at } => {
-                let row = self.expand_row(reached, names, *at)?;
-                *at += 1;
+            Data::Body(body) => {
+                let (body, _charge) = body.take()?;
+                Ok(vec![Value::Text(body)])
+            }
+            Data::Table(table) => {
+                let row = self.table_row(table, table.at)?;
+                table.at += 1;
                 row
             }
         };
