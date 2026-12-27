@@ -1742,7 +1742,7 @@
         "LICENSE-APACHE": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
         "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       },
-      "version": "0.2.17"
+      "version": "0.2.19"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2071,7 +2071,7 @@
         "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
         "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       },
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2080,7 +2080,7 @@
         "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
         "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       },
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2089,7 +2089,7 @@
         "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
         "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       },
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2107,7 +2107,7 @@
         "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
         "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
       },
-      "version": "1.0.151"
+      "version": "1.0.157"
     },
     {
       "license": "MIT OR Apache-2.0",
@@ -2984,7 +2984,7 @@
   ],
   "inputs": {
     ".cargo/config.toml": "f2e2fc8a56c1cf62697357291c53fe0321748664ac3abf68cce3f5c6970f06e5",
-    "Cargo.lock": "8141b7f0b69f1e96aaaffd2528f6fdb2f9c521017a9e733791a4b5884ec6abb8",
+    "Cargo.lock": "13dc3760d9ff2849238bd2fa5b24508dc032f90fc2d0d4ae830c60e370c4fdee",
     "Cargo.toml": "f6d1e684a2b5fe5f6148410c353d6fc84c1914f686bc2a88ebe6a821c07b41df",
     "crates/kaban-api/Cargo.toml": "73687fa5fa58015f7ec2c20901a3d4b95484ae0b5f2d38313182d196bf9d4d17",
     "crates/kaban-codegraph/Cargo.toml": "6c8d67acaf1146426d68cee04ae060d3f9caa26700115797b47b90adad770a99",
@@ -3033,19 +3033,19 @@
   "schema": 1,
   "targets": {
     "aarch64-apple-darwin": {
-      "bundle_sha256": "e3b9ecf4e84f553c8e922e9a4e2d92c4f9af1112373ef091f635daa9198b4f79",
+      "bundle_sha256": "c4daa88282fdf2ffe5b3e56647005e126df1181591f2a01ad1240ea2ab58b19a",
       "dependencies": 331
     },
     "aarch64-unknown-linux-gnu": {
-      "bundle_sha256": "977f92487d30c0273373d7f73e2439533a52aac3ddb80d4197c2cb229a2eb1f5",
+      "bundle_sha256": "6aa24d2456ac200ff4424d7cc38458dde21fbb46acc2becffcdbf03c3923e374",
       "dependencies": 328
     },
     "x86_64-unknown-linux-gnu": {
-      "bundle_sha256": "c4b23008a9db88747fb1235252302159e1f397c2c11d660111a7ef3b97044674",
+      "bundle_sha256": "34c472cd84728cf80b719668ae8424b57791757e661689a197caa3446185949b",
       "dependencies": 329
     },
     "x86_64-unknown-linux-musl": {
-      "bundle_sha256": "231e1d0dfe78ddc40b498301b3789e7df3982b97c2197bc84016da0e3efc9749",
+      "bundle_sha256": "47f36d02360006d33a65daead87c2206006a7b71105bdbaed84881551b193ec6",
       "dependencies": 329
     }
   }
