@@ -268,7 +268,9 @@ impl kaban_core::text_index::TextIndex for RepeatedSearch {
         let mut answer = TextIndex::search(&self.index, at, q, budget)?;
         assert!(matches!(&answer,Searched::Hits{hits,..} if hits.len()==1));
         self.entered.send(budget.clone()).unwrap();
-        for _ in 0..100_000 {
+        // Only the request's budget ends the loop; the bound keeps a broken check from hanging.
+        let start = Instant::now();
+        while start.elapsed() < WAIT * 3 {
             budget.check()?;
             answer = TextIndex::search(&self.index, at, q, budget)?;
         }
@@ -281,7 +283,7 @@ impl kaban_core::text_index::TextIndex for RepeatedSearch {
     clippy::print_stderr,
     reason = "record live per-request charges before and after the final store handle closes"
 )]
-fn cancelling_inside_a_one_row_rust_scan_releases_a_waiting_checkpoint() {
+fn stopping_a_one_row_rust_scan_by_any_limit_releases_a_waiting_checkpoint() {
     let scratch = Scratch::new("kaban-query", "cancel-checkpoint");
     let writer = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
     let target = created(&writer, "Fact", "orangelark").id;
@@ -302,6 +304,16 @@ fn cancelling_inside_a_one_row_rust_scan_releases_a_waiting_checkpoint() {
         time: WAIT * 2,
         ..Default::default()
     };
+    // QRY-06, C8: each way a request is stopped inside the Rust loop, the limit it names, the
+    // request's own deadline, and whether it stops within the waiting checkpoint's short tick.
+    // The deadline row leaves time to reach the checkpoint wait, so its tick gives up first;
+    // every row then needs a fresh checkpoint to drain the whole WAL.
+    let stops = [
+        ("cancelled", WAIT * 2, true),
+        ("time", WAIT / 2, false),
+        ("memory_bytes", WAIT * 2, true),
+        ("cancelled", WAIT * 2, true),
+    ];
     let neighbor = Statement {
         sql: "SELECT id FROM nodes WHERE id=?1".into(),
         params: vec![SqlValue::Text(target.clone())],
@@ -309,8 +321,8 @@ fn cancelling_inside_a_one_row_rust_scan_releases_a_waiting_checkpoint() {
     };
     let mut closed = Vec::new();
     let mut maximum_pending = None;
-    for _ in 0..4 {
-        let execution = kaban_core::QueryExecution::new(limits);
+    for (stop, time, prompt) in stops {
+        let execution = kaban_core::QueryExecution::new(QueryLimits { time, ..limits });
         let cancel = execution.budget().clone();
         std::thread::scope(|threads| {
             let read = threads.spawn(|| reader.query_with_execution(&sql, execution));
@@ -326,24 +338,34 @@ fn cancelling_inside_a_one_row_rust_scan_releases_a_waiting_checkpoint() {
                 std::thread::yield_now();
             }
             assert!(inside.live_bytes() > 0);
-            cancel.cancel();
+            match stop {
+                "cancelled" => cancel.cancel(),
+                // Any charge past the ceiling is the request's memory refusal.
+                "memory_bytes" => assert!(inside.reserve(u64::MAX).is_err()),
+                _ => {}
+            }
             let result = read.join().unwrap();
             let checkpoint = tick.join().unwrap();
             assert!(
                 matches!(
-                    result,
-                    Err(kaban_core::StoreError::QueryLimit {
-                        limit: "cancelled",
-                        ..
-                    })
+                    &result,
+                    Err(kaban_core::StoreError::QueryLimit { limit, .. }) if *limit == stop
                 ),
-                "{result:?}"
+                "{stop}: {result:?}"
             );
-            assert!(
-                checkpoint.drained && checkpoint.backfilled,
-                "{checkpoint:?}"
-            );
-            assert_eq!(checkpoint.checkpointed_frames, checkpoint.wal_frames);
+            let after = catalog_testing::checkpoint_tick(&writer).unwrap();
+            let checked = if prompt {
+                vec![checkpoint, after]
+            } else {
+                vec![after]
+            };
+            for checkpoint in checked {
+                assert!(
+                    checkpoint.drained && checkpoint.backfilled,
+                    "{stop}: {checkpoint:?}"
+                );
+                assert_eq!(checkpoint.checkpointed_frames, checkpoint.wal_frames);
+            }
             assert_eq!(inside.live_bytes(), cancel.live_bytes());
         });
         closed.push(cancel);
@@ -705,22 +727,27 @@ fn expand_refuses_bad_caps_depths_and_unknown_relations_before_graph_lookups() {
 }
 
 /// GRA-07, REC-02: `search` cuts its top k among tied scores by public `NodeId`, so two stores
-/// holding the same public records in different local orders return the same rows.
+/// holding the same public records in different local orders return the same rows, also when
+/// the ties run past the 1500-row ceiling (QRY-09).
 #[test]
 fn search_breaks_score_ties_by_public_node_id_whatever_the_local_order() {
-    let ids: Vec<NodeId> = (0..6).map(|_| NodeId::new()).collect();
-    let mut want: Vec<_> = ids.iter().map(ToString::to_string).collect();
-    want.sort();
-    want.truncate(3);
-    let want: Vec<_> = want
-        .into_iter()
-        .map(|id| vec![SqlValue::Text(id)])
-        .collect();
-    // New ids sort by creation, so the reverse insertion gives local ids the opposite order.
-    for (name, reversed) in [("ties-reverse", true), ("ties-forward", false)] {
+    for (name, reversed, matches, k) in [
+        ("ties-reverse", true, 6, 3),
+        ("ties-forward", false, 6, 3),
+        ("ties-ceiling", true, 1501, 1500),
+    ] {
+        let ids: Vec<NodeId> = (0..matches).map(|_| NodeId::new()).collect();
+        let mut want: Vec<_> = ids.iter().map(ToString::to_string).collect();
+        want.sort();
+        want.truncate(k);
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|id| vec![SqlValue::Text(id)])
+            .collect();
         let scratch = Scratch::new("kaban-query", name);
         let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
-        let mut order = ids.clone();
+        // New ids sort by creation, so the reverse insertion gives local ids the opposite order.
+        let mut order = ids;
         if reversed {
             order.reverse();
         }
@@ -738,9 +765,19 @@ fn search_breaks_score_ties_by_public_node_id_whatever_the_local_order() {
         store
             .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
             .unwrap();
-        let found = main_query(&store, "SELECT id FROM search('lanternfly', 3)", vec![]).unwrap();
+        let statement = Statement {
+            view: ViewName::Main,
+            sql: format!("SELECT id FROM search('lanternfly', {k})"),
+            params: vec![],
+        };
+        let limits = QueryLimits {
+            time: WAIT,
+            rows: 1500,
+            ..Default::default()
+        };
+        let found = store.query(&statement, &limits).unwrap();
         assert_eq!(found.rows, want, "{name}");
-        assert!(found.truncated, "{name}: six matches cut to three");
+        assert!(found.truncated, "{name}: {matches} matches cut to {k}");
     }
 }
 

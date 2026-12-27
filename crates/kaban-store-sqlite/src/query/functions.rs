@@ -9,11 +9,20 @@ use kaban_core::text_index::{MatchMode, Searched, SeedFilter, TextHit, TextQuery
 use kaban_core::{NodeId, Result, StoreError, ViewName};
 use kaban_index_graph::{Caps, Charged, Direction, LocalId, Reached, RelId, RelSelection};
 use kaban_vtab::{
-    Arg, ColumnDef, ColumnKind, ExecutionPayload, FnError, Plan, PlanInput, QueryConnection, Scan,
-    Value,
+    Arg, ColumnDef, ColumnKind, ConstraintOp, ExecutionPayload, FnError, Plan, PlanInput,
+    QueryConnection, Scan, Value,
 };
 use rusqlite::Transaction;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+
+/// The scan strategies a plan hands its scan ([`Plan::strategy`]).
+const FULL: i32 = 0;
+/// The pinned corpus holds no node: no index to open.
+const KNOWN_EMPTY: i32 = 1;
+/// `search` with its `id` bound: at most that one hit, with its score.
+const POINT_LOOKUP: i32 = 2;
 
 const fn column(name: &'static str, kind: ColumnKind, hidden: bool) -> ColumnDef {
     ColumnDef {
@@ -28,8 +37,9 @@ const fn column(name: &'static str, kind: ColumnKind, hidden: bool) -> ColumnDef
 }
 
 use ColumnKind::{Integer, Real, Text};
-/// `search(q, k)`: the top `k` matches by score, ties by public `NodeId`; a statement whose
-/// matches `k` cut reports `truncated`, as for its final row cap.
+/// `search(q, k)`: the top `k` (at most 1500) matches by score, ties by public `NodeId`, emitted
+/// in that order; a statement whose matches `k` cut reports `truncated`, as for its final row
+/// cap. With `id` bound it answers "is this id a hit, with what score" from the same ranking.
 const SEARCH: &[ColumnDef] = &[
     column("id", Text, false),
     column("score", Real, false),
@@ -76,6 +86,7 @@ pub(super) struct Payload<'a, 'conn> {
     pin: &'a Pin,
     view: &'a ViewName,
     node_ceiling: i64,
+    edge_ceiling: i64,
     store: &'a SqliteStore,
     guard: &'a Guard,
     model: &'a super::model::Model,
@@ -83,6 +94,8 @@ pub(super) struct Payload<'a, 'conn> {
     graph: OnceCell<graph_class::LoadedView<'a>>,
     uses_search: Cell<bool>,
     uses_expand: Cell<bool>,
+    /// Each `search(q, k)` ranking this statement computed, kept for its point lookups.
+    ranked: RefCell<Vec<(String, usize, Rc<Ranked>)>>,
     pub(super) truncated: Cell<bool>,
     pub(super) error: RefCell<Option<StoreError>>,
 }
@@ -111,18 +124,22 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 return Err(refused("view", "code view unavailable"));
             }
         }
-        // The INTEGER PRIMARY KEY's rightmost entry bounds the number of public node IDs.
-        // Capture this statistic in the pin's transaction before SQLite invokes xBestIndex.
-        let node_ceiling = tx
-            .query_row("SELECT coalesce(max(rid),0) FROM main.node", [], |row| {
-                row.get(0)
-            })
+        // The rightmost rowid entries bound the numbers of public node IDs and edges. Capture
+        // these statistics in the pin's transaction before SQLite invokes xBestIndex.
+        let (node_ceiling, edge_ceiling) = tx
+            .query_row(
+                "SELECT (SELECT coalesce(max(rid),0) FROM main.node), \
+                        (SELECT coalesce(max(rowid),0) FROM main.edge)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .sql()?;
         Ok(Self {
             tx,
             pin,
             view,
             node_ceiling,
+            edge_ceiling,
             store,
             guard,
             model,
@@ -130,38 +147,89 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             graph: OnceCell::new(),
             uses_search: Cell::new(false),
             uses_expand: Cell::new(false),
+            ranked: RefCell::new(Vec::new()),
             truncated: Cell::new(false),
             error: RefCell::new(None),
         })
     }
+    /// Costs from the arguments and the pin's statistics, never from SQL (wave 2 item 7.1).
     pub(super) fn plan(&self, name: &'static str, input: &PlanInput<'_>) -> Plan {
-        if name == "model" {
-            return Plan {
-                rows: i64::try_from(self.model.rows.len()).unwrap_or(i64::MAX),
-                ..Default::default()
-            };
-        }
-        let cap = if name == "search" {
-            self.uses_search.set(true);
-            "k"
-        } else {
-            self.uses_expand.set(true);
-            "cap"
-        };
-        let rows = input
-            .bound
-            .iter()
-            .find_map(|b| match (&b.value, b.name) {
-                (Some(Value::Integer(n)), key) if key == cap => Some((*n).max(1)),
+        let bound = |arg: &str| {
+            input.bound.iter().find_map(|b| match &b.value {
+                Some(Value::Integer(n)) if b.name == arg => Some(*n),
                 _ => None,
             })
-            .unwrap_or(50)
-            .min(self.node_ceiling);
-        Plan {
-            rows,
-            strategy: i32::from(name == "search" && self.node_ceiling == 0),
-            cost: 10.0 + f64::from(u32::try_from(rows).unwrap_or(u32::MAX)),
+        };
+        let estimate = |rows: i64| Plan {
+            rows: rows.max(1),
+            cost: 10.0 + f64::from(u32::try_from(rows.max(1)).unwrap_or(u32::MAX)),
             ..Default::default()
+        };
+        let ceiling = i64::from(super::ROW_CEILING);
+        match name {
+            "model" => Plan {
+                rows: i64::try_from(self.model.rows.len()).unwrap_or(i64::MAX),
+                ..Default::default()
+            },
+            "search" => {
+                self.uses_search.set(true);
+                let strategy = if self.node_ceiling == 0 {
+                    KNOWN_EMPTY
+                } else {
+                    FULL
+                };
+                // Rows come out by (score desc, id asc); a prefix of that order is satisfied.
+                let emitted = [("score", true), ("id", false)];
+                let consumes_order = input.order_by.len() <= emitted.len()
+                    && input
+                        .order_by
+                        .iter()
+                        .zip(emitted)
+                        .all(|(term, (name, desc))| term.name == name && term.desc == desc);
+                let lookup = input
+                    .constraints
+                    .iter()
+                    .position(|c| c.column == "id" && c.op == ConstraintOp::Eq);
+                if let Some(bit) = lookup {
+                    // One ranking per statement serves every lookup: each is a probe of it.
+                    return Plan {
+                        rows: 1,
+                        cost: 2.0,
+                        point_lookup: true,
+                        consumes: 1 << bit,
+                        consumes_order: true,
+                        strategy: if strategy == FULL {
+                            POINT_LOOKUP
+                        } else {
+                            strategy
+                        },
+                        ..Default::default()
+                    };
+                }
+                let k = bound("k").unwrap_or(50).clamp(1, ceiling);
+                Plan {
+                    strategy,
+                    consumes_order,
+                    ..estimate(k.min(self.node_ceiling))
+                }
+            }
+            _ => {
+                self.uses_expand.set(true);
+                // The average out-degree (rounded up, at least 1) over every relation of the
+                // main graph stands in for the requested ones: the pin holds no per-relation
+                // counts. Reached nodes grow by that factor per hop until `cap` stops them.
+                let nodes_seen = self.node_ceiling.max(1);
+                let degree = (self.edge_ceiling.max(1) + nodes_seen - 1) / nodes_seen;
+                let cap = bound("cap").unwrap_or(50).clamp(1, ceiling);
+                let depth = bound("max_depth").unwrap_or(1).clamp(1, 255);
+                let (mut nodes, mut ring) = (0_i64, 1_i64);
+                for _ in 0..depth {
+                    ring = ring.saturating_mul(degree);
+                    nodes = nodes.saturating_add(ring).min(cap);
+                }
+                // Each reached node is one row, and so is each edge met from it.
+                estimate(nodes.saturating_mul(1 + degree))
+            }
         }
     }
     /// Only the classes requested by the prepared statement, through its held transaction.
@@ -194,11 +262,25 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 Data::Model(0)
             }
             ("search", [Value::Text(q), Value::Integer(k)]) => {
-                let limit = usize::try_from(*k).map_err(|_| refused("search", "invalid k"))?;
-                if scan.strategy == 1 || limit == 0 {
+                // The request's own bound comes first: an empty corpus cannot hide a bad one.
+                if *k > i64::from(super::ROW_CEILING) {
+                    return Err(super::limit("k", k.unsigned_abs()));
+                }
+                let k = usize::try_from(*k).map_err(|_| refused("search", "invalid k"))?;
+                if scan.strategy == KNOWN_EMPTY || k == 0 {
                     Data::Empty
                 } else {
-                    Data::Search(self.top(q, limit, &mut storage, budget)?.into_iter())
+                    let ranked = self.ranked(q, k, budget)?;
+                    let next = match (scan.strategy, scan.bound) {
+                        (POINT_LOOKUP, [id]) => {
+                            let at = ranked.hits.iter().position(
+                                |(hit, _)| matches!(&id.value, Value::Text(id) if id == hit),
+                            );
+                            at.map_or(0..0, |at| at..at + 1)
+                        }
+                        _ => 0..ranked.hits.len(),
+                    };
+                    Data::Search { ranked, next }
                 }
             }
             (
@@ -278,9 +360,35 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             _storage: storage,
         })
     }
+    /// The ranking of `search(q, k)`, computed once per statement and shared by its scans.
+    fn ranked(&self, q: &str, k: usize, budget: &QueryBudget) -> Result<Rc<Ranked>> {
+        let known = self
+            .ranked
+            .borrow()
+            .iter()
+            .find_map(|(text, n, ranked)| (text == q && *n == k).then(|| Rc::clone(ranked)));
+        if let Some(ranked) = known {
+            return Ok(ranked);
+        }
+        let mut charge = budget.reserve(0)?;
+        super::charge(
+            &mut charge,
+            (q.len() + size_of::<(String, usize, Rc<Ranked>)>()) as u64,
+        )?;
+        let hits = self.top(q, k, &mut charge, budget)?;
+        let ranked = Rc::new(Ranked {
+            hits,
+            _charge: charge,
+        });
+        self.ranked
+            .borrow_mut()
+            .push((q.to_owned(), k, Rc::clone(&ranked)));
+        Ok(ranked)
+    }
     /// The top `k` matches of `q` by (score desc, public `NodeId` asc) as (id, score) (GRA-07,
-    /// REC-02). The reader breaks ties by local id, so its window grows until every match tied
-    /// with the k-th is in it; a cut of the matches sets `truncated`.
+    /// REC-02). The reader breaks ties by local id, so its pages are read until a score below
+    /// the k-th winner's, keeping at most `k` winners by the public key; a cut of the matches
+    /// sets `truncated`.
     fn top(
         &self,
         q: &str,
@@ -293,13 +401,16 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             .get()
             .ok_or_else(|| refused("search", "no pinned text inputs"))?;
         let index = &self.store.text_index;
-        // A hit, then its public id string and score.
-        let per_hit = (size_of::<TextHit>() + size_of::<(String, f64)>() + 36) as u64;
-        let mut window = k;
-        let mut charged = 0;
+        // One past k shows whether the k-th match is tied with the next.
+        let page = k + 1;
+        // The winners, each with its public id, and one page of hits.
+        let winner = (size_of::<(String, f64)>() + 36) as u64;
+        let hit = size_of::<TextHit>() as u64;
+        super::charge(storage, (k as u64 + 1) * winner + page as u64 * hit)?;
+        let mut winners: Vec<(String, f64)> = Vec::with_capacity(k + 1);
+        let mut skip = 0;
         loop {
-            super::charge(storage, (window - charged) as u64 * per_hit)?;
-            charged = window;
+            budget.check()?;
             let query = TextQuery {
                 text: q,
                 mode: MatchMode::Lexical,
@@ -309,9 +420,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     workspace_id: None,
                     code_ref: None,
                 },
-                limit: window,
+                limit: page,
                 sufficient: k,
-                skip: 0,
+                skip,
             };
             let Searched::Hits { hits, exhausted } =
                 inputs.with_reader(index, inputs.select(index), budget, |reader, snapshot| {
@@ -320,23 +431,34 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             else {
                 return Err(refused("search", "text index unavailable"));
             };
-            let kth = hits.get(k - 1).map(|h| h.score);
-            let last = hits.last().map(|h| h.score);
-            if !exhausted && kth.is_some() && last.map(f64::to_bits) == kth.map(f64::to_bits) {
-                window = window.saturating_mul(2);
-                continue;
+            for h in &hits {
+                let full = winners.len() == k;
+                if full
+                    && winners
+                        .last()
+                        .is_some_and(|w| h.score.total_cmp(&w.1).is_lt())
+                {
+                    // Every later match scores lower still.
+                    self.truncated.set(true);
+                    return Ok(winners);
+                }
+                let id = self.public_text_id(h.rid)?;
+                let at = winners.partition_point(|(other, score)| {
+                    score
+                        .total_cmp(&h.score)
+                        .then_with(|| id.cmp(other))
+                        .is_gt()
+                });
+                winners.insert(at, (id, h.score));
+                if winners.len() > k {
+                    winners.pop();
+                    self.truncated.set(true);
+                }
             }
-            if !exhausted || hits.len() > k {
-                self.truncated.set(true);
+            if exhausted || hits.is_empty() {
+                return Ok(winners);
             }
-            let mut ranked = hits
-                .into_iter()
-                .filter(|h| kth.is_none_or(|kth| h.score.total_cmp(&kth).is_ge()))
-                .map(|h| Ok((self.public_text_id(h.rid)?, h.score)))
-                .collect::<Result<Vec<_>>>()?;
-            ranked.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            ranked.truncate(k);
-            return Ok(ranked);
+            skip += hits.len();
         }
     }
     /// The public id of a text hit's node row.
@@ -411,10 +533,18 @@ pub(super) struct Cursor {
     data: Data,
     _storage: BudgetLease,
 }
+/// One statement's ranking of a `search(q, k)`, with its charge.
+struct Ranked {
+    hits: Vec<(String, f64)>,
+    _charge: BudgetLease,
+}
 enum Data {
     Model(usize),
     Empty,
-    Search(std::vec::IntoIter<(String, f64)>),
+    Search {
+        ranked: Rc<Ranked>,
+        next: Range<usize>,
+    },
     Expand {
         reached: Charged<Reached>,
         names: Vec<(RelId, String)>,
@@ -443,9 +573,9 @@ impl ExecutionPayload for Payload<'_, '_> {
                 *at += 1;
                 return Some(Ok(row.clone()));
             }
-            Data::Search(hits) => {
-                let (id, score) = hits.next()?;
-                Ok(vec![Value::Text(id), Value::Real(score)])
+            Data::Search { ranked, next } => {
+                let (id, score) = ranked.hits.get(next.next()?)?;
+                Ok(vec![Value::Text(id.clone()), Value::Real(*score)])
             }
             Data::Expand { reached, names, at } => {
                 let row = self.expand_row(reached, names, *at)?;
