@@ -156,3 +156,40 @@ fn the_s1_queries_return_the_rows_of_a_direct_store_pipeline() {
     assert_eq!((a.rows, a.truncated), (want_a, true), "query a");
     assert_eq!((c.rows, c.truncated), (want_c, false), "query c");
 }
+
+/// 25 equal-scoring hits, stored in descending `NodeId` order: the tie crosses twentieth
+/// place, so both sides must keep the 20 lowest public ids, not the first 20 stored.
+#[test]
+fn the_s1_search_agrees_with_the_direct_pipeline_at_a_tie_across_the_cut() {
+    let scratch = Scratch::new("kaban-query", "s1-tie");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let mut ids: Vec<NodeId> = (0..25).map(|_| NodeId::new()).collect();
+    ids.sort();
+    let ops = ids
+        .iter()
+        .rev()
+        .map(|id| Op::UpsertNode {
+            id: id.clone(),
+            node: NewNode {
+                kind: "Fact".into(),
+                text: s1::TERM.into(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
+        .unwrap();
+    let budget = QueryBudget::new(u64::MAX, Some(WAIT));
+    let want = direct_search_and_fetch(&store, &budget).unwrap();
+    let got = sql(&store, &search_and_fetch(), QueryLimits::default().rows);
+    let lowest: Vec<SqlValue> = ids[..20]
+        .iter()
+        .map(|id| SqlValue::Text(id.to_string()))
+        .collect();
+    assert_eq!(
+        want.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+        lowest
+    );
+    assert_eq!(got.rows, want);
+}

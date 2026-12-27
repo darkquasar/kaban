@@ -102,31 +102,43 @@ fn summary(store: &SqliteStore, id: &NodeId) -> Result<SqlValue> {
     Ok(node.summary.map_or(SqlValue::Null, SqlValue::Text))
 }
 
-/// The text search behind a and b, in search order. It takes the store's connection, so it runs
-/// before the graph snapshot that converts its row ids.
+/// The text search behind a and b, in search order, read through the tie group of the
+/// [`HITS`]th score (the reader orders a tie by local id, not by public id). It takes the
+/// store's connection, so it runs before the graph snapshot that converts its row ids.
 fn search(store: &SqliteStore) -> Result<Vec<TextHit>> {
-    let query = TextQuery {
-        text: TERM,
-        mode: MatchMode::Lexical,
-        filter: SeedFilter {
-            kinds: &[],
-            tags: &[],
-            workspace_id: None,
-            code_ref: None,
-        },
-        limit: HITS,
-        sufficient: HITS,
-        skip: 0,
-    };
-    let Searched::Hits { hits, .. } = store.search_text(&query)? else {
-        return Err(StoreError::TextIndexUnavailable);
-    };
-    Ok(hits)
+    let mut limit = HITS;
+    loop {
+        let query = TextQuery {
+            text: TERM,
+            mode: MatchMode::Lexical,
+            filter: SeedFilter {
+                kinds: &[],
+                tags: &[],
+                workspace_id: None,
+                code_ref: None,
+            },
+            limit,
+            sufficient: limit,
+            skip: 0,
+        };
+        let Searched::Hits { hits, .. } = store.search_text(&query)? else {
+            return Err(StoreError::TextIndexUnavailable);
+        };
+        let past_tie = match (hits.get(HITS - 1), hits.last()) {
+            (Some(cut), Some(last)) => last.score < cut.score,
+            _ => true,
+        };
+        if hits.len() < limit || past_tie {
+            return Ok(hits);
+        }
+        limit *= 2;
+    }
 }
 
-/// The hits' public ids and scores.
+/// The top [`HITS`] hits' public ids and scores, by score then public id.
 fn public(g: &MainGraph<'_>, hits: &[TextHit]) -> Result<Vec<(NodeId, f64)>> {
-    hits.iter()
+    let mut scored = hits
+        .iter()
         .map(|hit| {
             let local = u32::try_from(hit.rid)
                 .map(LocalId)
@@ -136,7 +148,10 @@ fn public(g: &MainGraph<'_>, hits: &[TextHit]) -> Result<Vec<(NodeId, f64)>> {
                 .ok_or_else(|| StoreError::NotFound(hit.rid.to_string()))?;
             Ok((id, hit.score))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    scored.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+    scored.truncate(HITS);
+    Ok(scored)
 }
 
 /// a by hand: text search, local-to-public conversion, then a row fetch per hit.
