@@ -403,14 +403,21 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         let index = &self.store.text_index;
         // One past k shows whether the k-th match is tied with the next.
         let page = k + 1;
-        // The winners, each with its public id, and one page of hits.
+        // The winners, each with its public id.
         let winner = (size_of::<(String, f64)>() + 36) as u64;
         let hit = size_of::<TextHit>() as u64;
-        super::charge(storage, (k as u64 + 1) * winner + page as u64 * hit)?;
+        super::charge(storage, (k as u64 + 1) * winner)?;
         let mut winners: Vec<(String, f64)> = Vec::with_capacity(k + 1);
         let mut skip = 0;
+        // The reader collects every hit up to the page's end on each pass (skip included), so
+        // its window grows with a tie group: charged pass by pass, released once collection ends.
+        let mut window = budget.reserve(0)?;
+        let mut charged = 0_u64;
         loop {
             budget.check()?;
+            let collected = ((skip + page + 1) as u64).saturating_mul(hit);
+            super::charge(&mut window, collected.saturating_sub(charged))?;
+            charged = charged.max(collected);
             let query = TextQuery {
                 text: q,
                 mode: MatchMode::Lexical,
