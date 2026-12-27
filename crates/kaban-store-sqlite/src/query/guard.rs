@@ -15,7 +15,8 @@ pub(super) struct Guard {
     phase: AtomicU8,
     private: String,
     model: OnceLock<super::model::Model>,
-    denied: Mutex<Option<&'static str>>,
+    /// The construct that refused the statement, and whether it is a table read.
+    denied: Mutex<Option<(bool, String)>>,
 }
 
 struct Restore<'a>(&'a AtomicU8, u8);
@@ -100,8 +101,8 @@ impl Guard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .unwrap_or("statement");
-        super::refused(name, "outside the declared read model or invalid SQL")
+            .map_or_else(|| "statement".into(), |(_, name)| name);
+        super::refused(&name, "outside the declared read model or invalid SQL")
     }
     fn authorize(&self, ctx: AuthContext<'_>) -> Authorization {
         let phase = self.phase.load(Ordering::Relaxed);
@@ -164,6 +165,9 @@ impl Guard {
                     (ID_LOOKUP, Some("main"), "node", None) => {
                         matches!(column_name, "id" | "rid" | "lifecycle")
                     }
+                    // SQLite's fake empty-column read of a CTE or subquery it takes no column
+                    // from: no schema, no value. Their own reads are authorized one by one.
+                    (USER, None, _, _) if column_name.is_empty() => true,
                     (USER, db, table, source) => self
                         .model
                         .get()
@@ -175,8 +179,9 @@ impl Guard {
                 }
                 match table_name {
                     "node" => "node",
-                    "cat_generation" => "cat_generation",
                     "sqlite_master" | "sqlite_schema" => "sqlite_schema",
+                    // Catalog tables and pragma functions are named as themselves.
+                    t if t.starts_with("cat_") || t.starts_with("pragma_") => t,
                     _ => "table or column",
                 }
             }
@@ -205,6 +210,8 @@ impl Guard {
                             | "upper"
                             | "abs"
                             | "like"
+                            // Bounded by SQLITE_LIMIT_LENGTH (value_bytes) and the budget.
+                            | "zeroblob"
                     ) =>
             {
                 return Authorization::Allow;
@@ -218,11 +225,35 @@ impl Guard {
             A::Function { .. } => "function",
             A::Update { .. } => "UPDATE",
             A::Delete { .. } => "DELETE",
+            // SQLite authorizes a CREATE as the insert of its schema row first.
+            A::Insert {
+                table_name: "sqlite_master" | "sqlite_temp_master",
+            }
+            | A::CreateIndex { .. }
+            | A::CreateTable { .. }
+            | A::CreateTempIndex { .. }
+            | A::CreateTempTable { .. }
+            | A::CreateTempTrigger { .. }
+            | A::CreateTempView { .. }
+            | A::CreateTrigger { .. }
+            | A::CreateView { .. }
+            | A::CreateVtable { .. } => "CREATE",
             A::Insert { .. } => "INSERT",
+            A::Recursive => "WITH RECURSIVE",
             A::Transaction { .. } => "transaction",
             _ => "statement",
         };
-        *self.denied.lock().unwrap_or_else(PoisonError::into_inner) = Some(deny);
+        // SQLite asks about the rest of a refused statement, and about the tables it reads
+        // before its writes or recursion: a statement class names the refusal over a table
+        // read, otherwise the first denial does.
+        let read = matches!(ctx.action, A::Read { .. });
+        let mut denied = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
+        if denied
+            .as_ref()
+            .is_none_or(|(was_read, _)| *was_read && !read)
+        {
+            *denied = Some((read, deny.to_owned()));
+        }
         Authorization::Deny
     }
 }

@@ -6,6 +6,7 @@ use kaban_core::{
     MemoryStore, QueryLimits, SchemaStore, SqlValue, Statement, StoreError, ViewName,
 };
 use kaban_store_sqlite::SqliteStore;
+use sha2::Digest as _;
 
 fn statement(sql: &str) -> Statement {
     Statement {
@@ -41,24 +42,63 @@ fn the_indexed_public_projection_is_readable_and_the_backing_tables_are_private(
             .rows,
         vec![vec![SqlValue::Integer(1)]]
     );
+    // A CTE read without naming a column reaches no stored value of its own.
+    assert_eq!(
+        store
+            .query(
+                &statement("WITH t AS (SELECT id FROM nodes) SELECT count(*) FROM t"),
+                &limits
+            )
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::Integer(1)]]
+    );
     select.sql.insert_str(0, "EXPLAIN QUERY PLAN ");
     let plan = store.query(&select, &limits).unwrap();
     assert!(plan.rows.iter().flatten().any(|v| matches!(v,SqlValue::Text(detail) if detail.contains("SEARCH") && detail.contains("id=?"))),"{plan:?}");
-    for (sql, name) in [
+    // QRY-04, PC-11: one row per refused class, each named by the construct it used.
+    let other = Scratch::new("query", "guard-other");
+    drop(SqliteStore::open(&other.db(), &other.keys()).unwrap());
+    let digest = || sha2::Sha256::digest(std::fs::read(other.db()).unwrap());
+    let before = digest();
+    let attach = format!("ATTACH '{}' AS o", other.db().display());
+    let wrong = [
         ("SELECT id FROM main.node", "node"),
+        ("SELECT * FROM node", "node"),
         ("SELECT * FROM main.rollup", "table or column"),
         ("SELECT rid FROM Fact", "statement"),
         ("SELECT * FROM cat_generation", "cat_generation"),
+        ("SELECT * FROM cat_extent", "cat_extent"),
+        ("SELECT * FROM sqlite_schema", "sqlite_schema"),
+        (
+            "SELECT * FROM pragma_table_info('node')",
+            "pragma_table_info",
+        ),
         ("PRAGMA user_version", "PRAGMA"),
+        (&attach, "ATTACH"),
+        ("SELECT load_extension('x')", "load_extension"),
         ("SELECT 1; SELECT 2", "statements"),
+        ("INSERT INTO main.node(id) VALUES ('x')", "INSERT"),
+        ("UPDATE main.node SET status = 'x'", "UPDATE"),
         ("DELETE FROM main.node", "DELETE"),
-    ] {
+        ("CREATE TABLE t(x)", "CREATE"),
+        (
+            "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3) \
+             SELECT count(*) FROM r",
+            "WITH RECURSIVE",
+        ),
+        ("SELECT * FROM GRAPH_TABLE (g MATCH (a))", "GRAPH_TABLE"),
+    ]
+    .into_iter()
+    .filter_map(|(sql, name)| {
         let result = store.query(&statement(sql), &limits);
-        assert!(
-            matches!(&result,Err(StoreError::QueryRefused{construct,..}) if construct==name),
-            "{name}: {result:?}"
-        );
-    }
+        let named =
+            matches!(&result,Err(StoreError::QueryRefused{construct,..}) if construct==name);
+        (!named).then(|| format!("{name}: {result:?}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(digest(), before, "ATTACH must not touch the other project");
     assert!(matches!(
         store.query(&statement("DELETE FROM nodes"), &limits),
         Err(StoreError::QueryRefused { .. })
@@ -113,11 +153,37 @@ fn the_final_result_reports_truncation_and_enforces_query_limits() {
     let set = store.query(&sql, &limits).unwrap();
     assert_eq!(set.rows, vec![vec![SqlValue::Integer(1)]]);
     assert!(set.truncated);
+    // QRY-09: 50 rows by default, 1500 admitted, 1501 refused by name.
+    let values = |n: i64| {
+        let rows: Vec<_> = (1..=n).map(|i| format!("({i})")).collect();
+        statement(&format!("VALUES {}", rows.join(",")))
+    };
+    let set = store.query(&values(51), &QueryLimits::default()).unwrap();
+    assert_eq!(set.rows.len(), 50);
+    assert!(set.truncated);
+    limits.rows = 1500;
+    let set = store.query(&values(1501), &limits).unwrap();
+    assert_eq!(set.rows.len(), 1500);
+    assert!(set.truncated);
     limits.rows = 1501;
     assert!(matches!(
         store.query(&sql, &limits),
         Err(StoreError::QueryLimit { limit: "rows", .. })
     ));
+    // A search's k is a row count like any other: 1501 is refused by name, even over an empty
+    // corpus. A value SQLite would build past value_bytes is refused by that name.
+    let wrong = [
+        ("SELECT id FROM search('seaglass', 1501)", "k"),
+        ("SELECT length(zeroblob(1000000000))", "value_bytes"),
+    ]
+    .into_iter()
+    .filter_map(|(sql, name)| {
+        let result = store.query(&statement(sql), &QueryLimits::default());
+        let named = matches!(&result, Err(StoreError::QueryLimit { limit, .. }) if *limit == name);
+        (!named).then(|| format!("{name}: {result:?}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(wrong.is_empty(), "{wrong:#?}");
     limits = QueryLimits {
         value_bytes: 16,
         ..Default::default()
@@ -195,5 +261,64 @@ fn earlier_format_14_relationships_have_row_views_without_a_per_commit_flag() {
     assert_eq!(
         writer.query(&select, &QueryLimits::default()).unwrap().rows,
         vec![vec![SqlValue::Text(id)]]
+    );
+}
+
+/// QRY-06, PC-17: SQLite's own sort and group storage is charged to the request. A grouping of
+/// every pair of nodes fails by name under a budget smaller than SQLite's in-memory sort area,
+/// and under one smaller than the sorted rows (which the default FILE temp store spills) it
+/// returns the exact count.
+#[test]
+fn a_grouping_beyond_the_memory_budget_is_refused_and_a_spilling_one_within_it_is_exact() {
+    const NODES: i64 = 400;
+    // MiB: the plain count fits in SMALL, the grouping does not; SPILL is under half the rows.
+    const SMALL: u64 = 2;
+    const SPILL: u64 = 6;
+    let scratch = Scratch::new("query", "spill");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let ops = (0..NODES)
+        .map(|i| kaban_core::Op::UpsertNode {
+            id: kaban_core::NodeId::new(),
+            node: kaban_core::NewNode {
+                kind: "Fact".into(),
+                text: format!("pair {i}"),
+                ..Default::default()
+            },
+        })
+        .collect();
+    kaban_core::IngestStore::apply_batch(
+        &store,
+        kaban_core::WriteBatch::new(kaban_core::WorkspaceId::default(), ops),
+        &common::ctx(),
+    )
+    .unwrap();
+    // 160,000 keys of 72 bytes: over 11 MiB of sorted rows held in memory.
+    let pairs = statement(
+        "SELECT count(*) FROM (SELECT a.id || b.id AS k FROM nodes a, nodes b GROUP BY k)",
+    );
+    let with = |mib: u64| QueryLimits {
+        memory_bytes: mib << 20,
+        time: std::time::Duration::from_secs(60),
+        ..Default::default()
+    };
+    let count = statement("SELECT count(*) FROM nodes");
+    assert_eq!(
+        store.query(&count, &with(SMALL)).unwrap().rows,
+        vec![vec![SqlValue::Integer(NODES)]]
+    );
+    let refused = store.query(&pairs, &with(SMALL));
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::QueryLimit {
+                limit: "memory_bytes",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        store.query(&pairs, &with(SPILL)).unwrap().rows,
+        vec![vec![SqlValue::Integer(NODES * NODES)]]
     );
 }

@@ -84,6 +84,10 @@ fn execute(
     if s.sql.as_bytes().contains(&0) {
         return Err(refused("statement", "embedded NUL"));
     }
+    // The pattern hook (T15 replaces this refusal with its rewrite).
+    if names_word(&s.sql, "graph_table") {
+        return Err(refused("GRAPH_TABLE", "patterns are not delivered yet"));
+    }
     functions::register(&conn).map_err(|_| refused("model", "cannot register functions"))?;
     let guard = Guard::install(&mut conn, &s.sql, budget)?;
     let result = store.catalog().with_snapshot(&conn, budget, |tx, pin| {
@@ -170,6 +174,18 @@ fn execute(
     result.map(|(rows, _storage)| rows)
 }
 
+/// Whether `sql` holds `word` (ASCII, any case) as a whole identifier-like token.
+fn names_word(sql: &str, word: &str) -> bool {
+    let (sql, word) = (sql.as_bytes(), word.as_bytes());
+    let part_of_name = |b: Option<&u8>| {
+        b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii())
+    };
+    sql.windows(word.len()).enumerate().any(|(at, part)| {
+        part.eq_ignore_ascii_case(word)
+            && !part_of_name(at.checked_sub(1).and_then(|before| sql.get(before)))
+            && !part_of_name(sql.get(at + word.len()))
+    })
+}
 fn check_size(v: ValueRef<'_>, limits: &QueryLimits) -> Result<usize> {
     let size = match v {
         ValueRef::Text(s) | ValueRef::Blob(s) => s.len(),
