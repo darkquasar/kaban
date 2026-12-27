@@ -11,13 +11,17 @@ use kaban_core::text_index::{MatchMode, Searched, SeedFilter, TextHit, TextQuery
 use kaban_core::{Ontology, stored_name};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Collector, SegmentCollector, TopDocs};
+use tantivy::query::Weight;
 use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery,
     EmptyQuery, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocAddress, DocId, Index, Score, Searcher, SegmentReader, Term};
+use tantivy::{
+    DocAddress, DocId, DocSet, Index, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED,
+    TantivyError, Term,
+};
 
 /// EN-F29 defaults for [`CONTENT`], as `recall.rs` has them.
 const DEFAULT_COLUMN_WEIGHTS: [f64; 4] = [1.0, 1.5, 1.0, CODE_BOOST as f64];
@@ -34,11 +38,17 @@ const MAX_FUZZY_TERMS: usize = 32;
 const MIN_FUZZY_CHARS: usize = 3;
 /// The dictionary terms [`expansions`] visits between two budget checks (PC-17).
 const TERM_BATCH: u32 = 1024;
+/// The matching documents [`Budgeted`] collects between two budget checks (C8, PC-17).
+const DOC_BATCH: u32 = 1024;
 
 #[cfg(test)]
 thread_local! {
     /// The dictionary terms [`expansions`] visited: the tests count them.
     pub(crate) static TERMS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The documents [`Budgeted`] collected: the tests count them.
+    pub(crate) static DOCS_COLLECTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`Budgeted`] cancels its budget once it has collected this many documents.
+    pub(crate) static CANCEL_AT_DOC: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// Effective `[text, summary, tags, ident_terms]` weights.
@@ -573,9 +583,16 @@ fn top(
         content: fields.content,
     };
     budget.check()?;
-    let collected: Vec<Collected> =
-        searcher.search_with_statistics_provider(query, &order, &statistics)?;
+    let collected = searcher.search_with_statistics_provider(
+        query,
+        &Budgeted {
+            inner: order,
+            budget,
+        },
+        &statistics,
+    );
     budget.check()?;
+    let collected: Vec<Collected> = collected?;
     for ((score, Reverse(rid)), _) in collected
         .into_iter()
         .filter(|(_, address)| hidden.binary_search(address).is_err())
@@ -585,6 +602,69 @@ fn top(
         page.push(hit(rid, score)?);
     }
     Ok(page)
+}
+
+/// `inner` collecting one document at a time and checking `budget` at each segment's start and
+/// every [`DOC_BATCH`] documents, so a cancelled or late query stops inside one large segment
+/// (C8, PC-17). Tantivy sees an internal error; [`top`] reports the budget's.
+struct Budgeted<'b, C> {
+    inner: C,
+    budget: &'b QueryBudget,
+}
+
+impl<C: Collector> Collector for Budgeted<'_, C> {
+    type Fruit = C::Fruit;
+    type Child = C::Child;
+
+    fn for_segment(
+        &self,
+        ord: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<C::Child> {
+        self.inner.for_segment(ord, segment)
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.inner.requires_scoring()
+    }
+
+    fn merge_fruits(
+        &self,
+        fruits: Vec<<C::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<C::Fruit> {
+        self.inner.merge_fruits(fruits)
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        ord: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<<C::Child as SegmentCollector>::Fruit> {
+        let mut child = self.for_segment(ord, segment)?;
+        let alive = segment.alive_bitset();
+        let mut scorer = weight.scorer(segment, 1.0)?;
+        let mut doc = scorer.doc();
+        let mut seen: u32 = 0;
+        while doc != TERMINATED {
+            if seen.is_multiple_of(DOC_BATCH) && self.budget.check().is_err() {
+                return Err(TantivyError::InternalError("query budget exceeded".into()));
+            }
+            seen = seen.wrapping_add(1);
+            #[cfg(test)]
+            {
+                DOCS_COLLECTED.set(DOCS_COLLECTED.get() + 1);
+                if DOCS_COLLECTED.get() == CANCEL_AT_DOC.get() {
+                    self.budget.cancel();
+                }
+            }
+            if alive.is_none_or(|a| a.is_alive(doc)) {
+                child.collect(doc, scorer.score());
+            }
+            doc = scorer.advance();
+        }
+        Ok(child.harvest())
+    }
 }
 
 /// One collected document: its sort key and its address.
@@ -978,6 +1058,61 @@ mod tests {
         assert!(
             visited <= u64::from(super::TERM_BATCH),
             "dictionary terms visited after the cancellation: {visited}"
+        );
+    }
+
+    /// C8 (T14 midpoint M3): collection checks the budget every batch of documents, so a query
+    /// cancelled while one large segment is collected stops within that batch.
+    #[test]
+    fn a_search_cancelled_during_collection_stops_within_one_batch_of_documents() {
+        // Arrange: 5,000 matches in one segment; the budget is cancelled at the tenth
+        let (index, fields, weights) = raw_index();
+        let mut writer = index.writer_with_num_threads(1, 32 << 20).unwrap();
+        for n in 0..5_000 {
+            writer
+                .add_document(doc(&fields, n, "default", "quokka"))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let budget = QueryBudget::new(u64::MAX, None);
+        super::DOCS_COLLECTED.set(0);
+        super::CANCEL_AT_DOC.set(10);
+
+        // Act
+        let outcome = run_hiding(
+            &fields,
+            &weights,
+            &searcher,
+            &TextQuery {
+                text: "quokka",
+                mode: MatchMode::Lexical,
+                filter: SeedFilter::of(&RecallQuery::default()),
+                limit: 10,
+                sufficient: 10,
+                skip: 0,
+            },
+            &[],
+            &budget,
+        );
+        super::CANCEL_AT_DOC.set(u64::MAX);
+
+        // Assert
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::Error::Budget(BudgetExceeded {
+                    limit: Limit::Cancelled,
+                    ..
+                }))
+            ),
+            "expected the budget's cancellation, got {outcome:?}"
+        );
+        let collected = super::DOCS_COLLECTED.get();
+        assert!(
+            collected <= u64::from(super::DOC_BATCH),
+            "documents collected after the cancellation: {collected}"
         );
     }
 }
