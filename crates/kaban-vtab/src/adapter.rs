@@ -26,6 +26,7 @@ use crate::{Runtime, allocator};
 /// (non-argument) column, in declaration order. A row may end with one extra
 /// [`Value::Integer`]: its rowid, which must name the same row in every scan of one statement
 /// (SQLite deduplicates the branches of an `OR` plan by rowid). Without it rows count from 1.
+/// A source either always or never supplies the trailing rowid within one scan.
 pub type Rows<'a> = Box<dyn Iterator<Item = Result<Vec<Value>, FnError>> + 'a>;
 
 /// A table-valued function, callable from SQL as `name(arg, ...)`.
@@ -730,7 +731,7 @@ impl FunctionCursor<'_> {
                         row.pop();
                         rowid
                     }
-                    _ => self.rowid + 1,
+                    _ => self.rowid.saturating_add(1),
                 };
                 self.current = Some(row);
                 Ok(())
