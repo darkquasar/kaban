@@ -267,6 +267,13 @@ fn the_request_selects_its_limits_within_the_project_ceilings() {
         })
         .unwrap_err()
         .to_string();
+    let huge = api
+        .query(QueryRequest {
+            params: vec![json!(u64::MAX)],
+            ..sql("SELECT ?1")
+        })
+        .unwrap_err()
+        .to_string();
 
     assert!(
         ordinary.contains("memory_bytes") && ordinary.contains("long_running"),
@@ -277,6 +284,7 @@ fn the_request_selects_its_limits_within_the_project_ceilings() {
     assert!(over.contains("rows") && over.contains("1500"), "{over}");
     assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert!(zero.contains("rows is 1 to 1500"), "{zero}");
+    assert!(huge.contains("9223372036854775807"), "{huge}");
 }
 
 /// The CLI and the MCP tool surface rows and refusals: exit 0 and 4, a reply and a tool error.

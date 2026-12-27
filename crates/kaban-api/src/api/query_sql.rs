@@ -53,6 +53,11 @@ impl KabanApi {
                 Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
                 Value::Number(n) => match n.as_i64() {
                     Some(i) => SqlValue::Integer(i),
+                    None if n.is_u64() => {
+                        return Err(ApiError::Invalid(
+                            "a query integer parameter is at most 9223372036854775807".into(),
+                        ));
+                    }
                     None => SqlValue::Real(n.as_f64().unwrap_or(f64::NAN)),
                 },
                 Value::String(s) => SqlValue::Text(self.gate(t, "params", s, &mut red)?),
