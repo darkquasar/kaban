@@ -65,6 +65,10 @@ fn the_indexed_public_projection_is_readable_and_the_backing_tables_are_private(
     let wrong = [
         ("SELECT id FROM main.node", "node"),
         ("SELECT * FROM node", "node"),
+        // An unqualified table read for no column is a private count, not a CTE.
+        ("SELECT count(*) FROM node", "node"),
+        ("SELECT 1 FROM cat_generation", "cat_generation"),
+        ("SELECT count(*) FROM sqlite_schema", "sqlite_schema"),
         ("SELECT * FROM main.rollup", "table or column"),
         ("SELECT rid FROM Fact", "statement"),
         ("SELECT * FROM cat_generation", "cat_generation"),

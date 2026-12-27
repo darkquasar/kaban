@@ -26,6 +26,8 @@ pub(super) struct Model {
     pub(super) max_row_bytes: u64,
     /// The stored names of the per-commit relations: no row view, reached at a `code@` view.
     pub(super) per_commit: BTreeSet<String>,
+    /// The lowercase names of `main`'s schema objects: a statement may not count their rows.
+    stored: BTreeSet<String>,
     storage: BudgetLease,
 }
 
@@ -111,8 +113,22 @@ impl Model {
             rows: vec![],
             max_row_bytes: 0,
             per_commit: BTreeSet::new(),
+            stored: BTreeSet::new(),
             storage,
         };
+        let mut names = tx
+            .prepare("SELECT lower(name) FROM main.sqlite_master")
+            .sql()?;
+        let mut names = names.query([]).sql()?;
+        while let Some(row) = names.next().sql()? {
+            budget.check()?;
+            let name: String = row.get(0).sql()?;
+            super::charge(
+                &mut model.storage,
+                (size_of::<String>() + name.len()) as u64,
+            )?;
+            model.stored.insert(name);
+        }
         let mut counts = BTreeMap::new();
         for d in defs.values() {
             if !d.per_commit {
@@ -466,6 +482,16 @@ impl Model {
             }
             _ => false,
         }
+    }
+    /// Whether a read of `table` that takes no column (SQLite's read of a CTE or subquery, or
+    /// of an unqualified table counted without a column) reaches no private rows: a public view
+    /// or a name that is no stored object.
+    pub(super) fn allows_unnamed(&self, table: &str, source: Option<&str>) -> bool {
+        let lower = table.to_ascii_lowercase();
+        self.allows_read(Some("temp"), table, "", source)
+            || !(self.stored.contains(&lower)
+                || lower.starts_with("sqlite_")
+                || lower.starts_with("pragma_"))
     }
     pub(super) fn allows_json(&self, source: Option<&str>) -> bool {
         source.is_some_and(|s| self.private.contains_key(s))

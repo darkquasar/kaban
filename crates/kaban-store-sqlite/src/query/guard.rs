@@ -114,12 +114,16 @@ impl Guard {
                     _,
                     A::Select
                     | A::Function {
-                        function_name: "max" | "json_extract" | "json_type",
+                        function_name: "max" | "json_extract" | "json_type" | "lower",
                     },
                 )
                 | (
                     Some("main"),
-                    A::Pragma {
+                    A::Read {
+                        table_name: "sqlite_master",
+                        column_name: "name",
+                    }
+                    | A::Pragma {
                         pragma_name: "table_info",
                         pragma_value: Some("schema_type"),
                     }
@@ -166,8 +170,12 @@ impl Guard {
                         matches!(column_name, "id" | "rid" | "lifecycle")
                     }
                     // SQLite's fake empty-column read of a CTE or subquery it takes no column
-                    // from: no schema, no value. Their own reads are authorized one by one.
-                    (USER, None, _, _) if column_name.is_empty() => true,
+                    // from: no schema, no value. Their own reads are authorized one by one. An
+                    // unqualified stored table reads the same way, so stored names are refused.
+                    (USER, None, table, source) if column_name.is_empty() => self
+                        .model
+                        .get()
+                        .is_some_and(|m| m.allows_unnamed(table, source)),
                     (USER, db, table, source) => self
                         .model
                         .get()
