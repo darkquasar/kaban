@@ -78,6 +78,7 @@ pub struct RowSet {
     pub columns: Vec<String>,
     /// Rows in the statement's result order.
     pub rows: Vec<Vec<SqlValue>>,
-    /// Whether the final row cap omitted additional results.
+    /// Whether the result is incomplete: the final row cap omitted rows, or a candidate cut
+    /// inside the statement (a `search` `k` or a graph function's `cap`) omitted matches.
     pub truncated: bool,
 }

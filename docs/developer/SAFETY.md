@@ -200,7 +200,8 @@ cursors, error and unwind cleanup, cancellation and release of the budget at clo
 - Owned by the function: the rows it produces and its working memory; it reserves through the
   `&QueryBudget` it receives.
 - Not charged, bounded by the declaration or by what SQLite already charged: the registration
-  snapshot (made once per `register`, outside any request), the `FunctionTable` and cursor boxes
+  snapshot (made once per `register`, which the statement executor calls inside the request
+  scope on that request's own connection, and fixed in size by the declaration), the `FunctionTable` and cursor boxes
   rusqlite allocates (fixed size), and the planner's bookkeeping vectors (one entry per declared
   argument or offered constraint, at most 31 and 32).
 
