@@ -16,7 +16,7 @@ use kaban_vtab::{
     Arg, ColumnDef, ColumnKind, ConstraintOp, ExecutionPayload, FnError, Plan, PlanInput,
     QueryConnection, Scan, Value,
 };
-use rusqlite::{OptionalExtension, Transaction, types::ValueRef};
+use rusqlite::{ErrorCode, OptionalExtension, Transaction, types::ValueRef};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -549,11 +549,11 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             }
             ("search", [Value::Text(q), Value::Integer(k)]) => {
                 // The request's own bound comes first: an empty corpus cannot hide a bad one.
-                if *k > i64::from(super::ROW_CEILING) {
+                if *k < 1 || *k > i64::from(super::ROW_CEILING) {
                     return Err(super::limit("k", k.unsigned_abs()));
                 }
                 let k = usize::try_from(*k).map_err(|_| refused("search", "invalid k"))?;
-                if scan.strategy == KNOWN_EMPTY || k == 0 {
+                if scan.strategy == KNOWN_EMPTY {
                     Data::Empty
                 } else {
                     let (slot, ranked) = self.ranked(q, k, budget)?;
@@ -786,6 +786,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             (rels.len() as u64).saturating_mul(1 + size_of::<(RelId, String)>() as u64),
         )?;
         for rel in rels.split(',') {
+            budget.check()?;
             if *self.view == ViewName::Main && self.model.per_commit.contains(rel) {
                 return Err(refused(
                     "rels",
@@ -1027,7 +1028,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
     fn body(&self, id: &str, budget: &QueryBudget) -> Result<Option<(String, BudgetLease)>> {
         let mut body = None;
         self.guard.body_lookup(|| {
-            self.tx
+            let found = self
+                .tx
                 .query_row(
                     "SELECT text FROM main.node WHERE id=?1 AND lifecycle IN ('active','archived')",
                     [id],
@@ -1036,8 +1038,15 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                         Ok(())
                     },
                 )
-                .optional()
-                .sql()
+                .optional();
+            match found {
+                // A stored value past the public length limit is that limit's refusal.
+                Err(e) if e.sqlite_error_code() == Some(ErrorCode::TooBig) => Err(super::limit(
+                    "value_bytes",
+                    self.value_bytes.saturating_add(1),
+                )),
+                other => other.sql(),
+            }
         })?;
         body.transpose()
     }

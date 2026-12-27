@@ -194,7 +194,7 @@ impl Model {
                 ("updated_at", "n.updated_at"),
                 ("workspace", "n.workspace_id"),
             ]),
-            "FROM main.node n WHERE n.lifecycle <> 'purged'",
+            "FROM main.node n WHERE n.lifecycle IN ('active','archived')",
             reads(&[(
                 "node",
                 &[
@@ -357,7 +357,7 @@ impl Model {
         }
         Ok(())
     }
-    const EDGE_FROM: &'static str = "FROM main.edge e JOIN main.node s ON s.rid=e.src JOIN main.node d ON d.rid=e.dst WHERE s.lifecycle <> 'purged' AND d.lifecycle <> 'purged'";
+    const EDGE_FROM: &'static str = "FROM main.edge e JOIN main.node s ON s.rid=e.src JOIN main.node d ON d.rid=e.dst WHERE s.lifecycle IN ('active','archived') AND d.lifecycle IN ('active','archived')";
     fn endpoints() -> Fields {
         fixed(&[("src", "s.id"), ("dst", "d.id")])
     }
@@ -391,7 +391,7 @@ impl Model {
         }
         let _ = write!(
             from,
-            " WHERE n.lifecycle <> 'purged' AND n.kind={}",
+            " WHERE n.lifecycle IN ('active','archived') AND n.kind={}",
             literal(&d.name)
         );
         self.view(tx, prefix, obj, fields, &from, allow)

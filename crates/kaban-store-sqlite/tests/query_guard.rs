@@ -356,28 +356,74 @@ fn a_body_reads_back_exactly_and_a_large_one_is_refused_by_value_bytes() {
         store.query(&unknown, &QueryLimits::default()).unwrap().rows,
         Vec::<Vec<SqlValue>>::new()
     );
-    // A forgotten node keeps its text in storage, but its body is no longer read back.
+    // A forgotten node keeps its text in storage, but neither its body nor its projection
+    // rows (`nodes`, its label view, `edges` at either endpoint) are read back.
+    let keeper = kaban_core::NodeId::parse(&created(&store, "Fact", "a keeper").id).unwrap();
     for mode in [ForgetMode::Tombstone, ForgetMode::Invalidate] {
         let gone = created(&store, "Fact", "a note left behind").id;
+        let gone_id = kaban_core::NodeId::parse(&gone).unwrap();
         store
-            .forget(&kaban_core::NodeId::parse(&gone).unwrap(), mode, &ctx())
+            .link(&keeper, &gone_id, "RELATES_TO", None, None, &ctx())
             .unwrap();
-        let mut forgotten = statement("SELECT body FROM body(?1)");
-        forgotten.params.push(SqlValue::Text(gone));
-        assert_eq!(
-            store
-                .query(&forgotten, &QueryLimits::default())
-                .unwrap()
-                .rows,
-            Vec::<Vec<SqlValue>>::new(),
-            "{mode:?}"
-        );
+        store
+            .link(&gone_id, &keeper, "RELATES_TO", None, None, &ctx())
+            .unwrap();
+        store.forget(&gone_id, mode, &ctx()).unwrap();
+        for sql in [
+            "SELECT body FROM body(?1)",
+            "SELECT summary, tags FROM nodes WHERE id = ?1",
+            "SELECT id FROM Fact WHERE id = ?1",
+            "SELECT src, dst FROM edges WHERE src = ?1 OR dst = ?1",
+        ] {
+            let mut forgotten = statement(sql);
+            forgotten.params.push(SqlValue::Text(gone.clone()));
+            assert_eq!(
+                store
+                    .query(&forgotten, &QueryLimits::default())
+                    .unwrap()
+                    .rows,
+                Vec::<Vec<SqlValue>>::new(),
+                "{mode:?} {sql}"
+            );
+        }
     }
     let small = QueryLimits {
         value_bytes: 100,
         ..Default::default()
     };
     let refused = store.query(&read, &small);
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::QueryLimit {
+                limit: "value_bytes",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    // An incompressible body is stored past the public length limit itself, and is refused by
+    // the same name rather than as a backend failure.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: String = (0..4000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                    [(state % 62) as usize],
+            )
+        })
+        .collect();
+    let mut wide = statement("SELECT body FROM body(?1)");
+    wide.params
+        .push(SqlValue::Text(created(&store, "Fact", &noise).id));
+    let small = QueryLimits {
+        value_bytes: 1000,
+        ..Default::default()
+    };
+    let refused = store.query(&wide, &small);
     assert!(
         matches!(
             refused,
@@ -522,5 +568,31 @@ fn pagerank_with_cap_one_is_refused_when_its_working_storage_does_not_fit() {
             .unwrap()
             .rows,
         vec![vec![SqlValue::Integer(1)]]
+    );
+}
+
+/// A zero `k` and a zero row limit are refused by name, never answered as an empty result
+/// that claims to be complete.
+#[test]
+fn a_zero_search_k_and_a_zero_row_limit_are_refused_by_name() {
+    let scratch = Scratch::new("query", "zero-limits");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    created(&store, "Fact", "a quiet harbor");
+    let search = store.query(
+        &statement("SELECT id FROM search('harbor', 0)"),
+        &QueryLimits::default(),
+    );
+    assert!(
+        matches!(search, Err(StoreError::QueryLimit { limit: "k", .. })),
+        "{search:?}"
+    );
+    let none = QueryLimits {
+        rows: 0,
+        ..Default::default()
+    };
+    let rows = store.query(&statement("SELECT id FROM nodes"), &none);
+    assert!(
+        matches!(rows, Err(StoreError::QueryLimit { limit: "rows", .. })),
+        "{rows:?}"
     );
 }

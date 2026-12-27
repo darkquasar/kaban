@@ -55,7 +55,7 @@ pub(crate) fn run(
 ) -> Result<RowSet> {
     let (limits, budget) = execution.into_parts();
     budget.check().map_err(exceeded)?;
-    if limits.rows > ROW_CEILING {
+    if limits.rows == 0 || limits.rows > ROW_CEILING {
         return Err(limit("rows", u64::from(limits.rows)));
     }
     let result = execute(store, path, statement, &limits, &budget);
