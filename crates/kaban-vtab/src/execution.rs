@@ -26,7 +26,8 @@ pub trait ExecutionPayload {
         budget: &QueryBudget,
     ) -> Result<Self::Cursor, FnError>;
 
-    /// Produce a row using this statement's payload. Returning `None` finishes the scan.
+    /// Produce a row using this statement's payload, with an optional trailing rowid as for
+    /// [`crate::Rows`]. Returning `None` finishes the scan.
     fn next(
         &self,
         cursor: &mut Self::Cursor,

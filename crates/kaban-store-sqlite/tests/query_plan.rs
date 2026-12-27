@@ -146,6 +146,24 @@ fn each_statement_shape_gets_the_loop_order_its_estimates_imply() {
     );
     assert_eq!(point.rows.len(), 1, "{point:?}");
     assert_eq!(point.rows, full.rows);
+    // Two point probes in one OR plan keep both hits: each row keeps its ranking's rowid.
+    let other = run(
+        &store,
+        "SELECT id FROM search('seaglass', 10) WHERE +id <> ?1",
+        vec![SqlValue::Text(hub.to_string())],
+    )
+    .rows
+    .swap_remove(0)
+    .swap_remove(0);
+    let either = run(
+        &store,
+        "SELECT id FROM search('seaglass', 10) \
+         WHERE (id = ?1 AND score > -1) OR (id = ?2 AND score < 1e9) ORDER BY id",
+        vec![SqlValue::Text(hub.to_string()), other.clone()],
+    );
+    let mut both = vec![vec![SqlValue::Text(hub.to_string())], vec![other]];
+    both.sort_by_key(|row| format!("{row:?}"));
+    assert_eq!(either.rows, both);
     // Only a byte comparison is answered by the lookup: NOCASE matches an uppercased id.
     let nocase = run(
         &store,

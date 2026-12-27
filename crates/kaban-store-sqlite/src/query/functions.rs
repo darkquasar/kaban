@@ -574,8 +574,15 @@ impl ExecutionPayload for Payload<'_, '_> {
                 return Some(Ok(row.clone()));
             }
             Data::Search { ranked, next } => {
-                let (id, score) = ranked.hits.get(next.next()?)?;
-                Ok(vec![Value::Text(id.clone()), Value::Real(*score)])
+                // Its rank is a hit's rowid in every scan, point lookups included.
+                let at = next.next()?;
+                let (id, score) = ranked.hits.get(at)?;
+                let rowid = i64::try_from(at + 1).unwrap_or(i64::MAX);
+                Ok(vec![
+                    Value::Text(id.clone()),
+                    Value::Real(*score),
+                    Value::Integer(rowid),
+                ])
             }
             Data::Expand { reached, names, at } => {
                 let row = self.expand_row(reached, names, *at)?;

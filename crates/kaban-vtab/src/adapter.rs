@@ -23,7 +23,9 @@ use crate::{
 use crate::{Runtime, allocator};
 
 /// The rows a table function produces: each item is one row holding one value per result
-/// (non-argument) column, in declaration order.
+/// (non-argument) column, in declaration order. A row may end with one extra
+/// [`Value::Integer`]: its rowid, which must name the same row in every scan of one statement
+/// (SQLite deduplicates the branches of an `OR` plan by rowid). Without it rows count from 1.
 pub type Rows<'a> = Box<dyn Iterator<Item = Result<Vec<Value>, FnError>> + 'a>;
 
 /// A table-valued function, callable from SQL as `name(arg, ...)`.
@@ -717,9 +719,20 @@ impl FunctionCursor<'_> {
             None => Ok(None),
         };
         match next {
-            Ok(Some(Ok(row))) if row.len() == registered.results => {
+            Ok(Some(Ok(mut row)))
+                if row.len() == registered.results
+                    || (row.len() == registered.results + 1
+                        && matches!(row.last(), Some(Value::Integer(_)))) =>
+            {
+                // A trailing integer is the row's own rowid; otherwise rows count from 1.
+                self.rowid = match row.get(registered.results) {
+                    Some(&Value::Integer(rowid)) => {
+                        row.pop();
+                        rowid
+                    }
+                    _ => self.rowid + 1,
+                };
                 self.current = Some(row);
-                self.rowid += 1;
                 Ok(())
             }
             Ok(Some(Ok(row))) => {
