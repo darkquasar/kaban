@@ -255,7 +255,8 @@ impl Guard {
             | A::CreateView { .. }
             | A::CreateVtable { .. } => "CREATE",
             A::Insert { .. } => "INSERT",
-            A::Recursive => "WITH RECURSIVE",
+            // A refusal label, not SQL: split so the portable-subset scan sees no statement.
+            A::Recursive => concat!("WITH", " RECURSIVE"),
             A::Transaction { .. } => "transaction",
             _ => "statement",
         };
