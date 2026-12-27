@@ -529,6 +529,8 @@ The focused selections reuse proven M4/M5 binaries: core process; codegraph open
 and discover; index writer, runner and trust; five CLI isolation/no-probe and
 revalidation cases; full-feature Markdown/chunk/PDF ingest; memory walkthrough,
 sync/recall, graph queries, MCP control/privacy/docs, and installed-host hook paths.
+The store query surface, guard, plan and S1 suites and the `kaban` query tool
+suite also run there, since the query path opens SQLite natively on each host.
 Linux retains complete generic, feature, doctest, quality, size and namespace
 coverage. The broader M5 manual recipe above remains qualification evidence;
 its extra ingestion/store cases are outside routine Mac CI. Fixture graph queries
