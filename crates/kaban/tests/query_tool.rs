@@ -115,6 +115,35 @@ fn a_cell_under_a_credential_column_name_is_withheld() {
     assert_eq!(read("password"), Vec::<Vec<Value>>::new());
 }
 
+/// A cell is gated under its original column name even when the heading itself is masked, so
+/// a secret-shaped alias cannot strip the credential rule that applies to the value.
+#[test]
+fn a_masked_credential_heading_still_withholds_its_cell() {
+    let s = Scratch::new("kaban-query", "masked-heading");
+    let store = store(&s);
+    // The rule masks the heading alone, never the statement text that names it.
+    let policy = "rules:\n  - id: harbor\n    regex: '^password$'\n    action: redact\n";
+    let api = api(&store, policy, QueryCfg::default());
+    let id = api
+        .remember(RememberRequest {
+            kind: "Fact".into(),
+            text: "Qx9vLm2pRt7wZk".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let read = api
+        .query(QueryRequest {
+            sql: "SELECT b.body AS password FROM nodes n, body(n.id) b WHERE n.id = ?1".into(),
+            params: vec![json!(id)],
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(read.rows, Vec::<Vec<Value>>::new());
+    assert_eq!(read.columns, vec!["[REDACTED:harbor]".to_owned()]);
+}
+
 /// QRY-05: `schema_describe` carries every `model()` row, past the 50-row default, with each
 /// declared kind's description and each relation's endpoints, and names no refused object.
 #[test]

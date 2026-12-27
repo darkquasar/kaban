@@ -93,12 +93,12 @@ impl KabanApi {
         self.project_rows(set)
     }
 
-    /// The rows of `set` as JSON, through the read gate: each cell is read under its column
-    /// name, a redact hit masks a string, a reject hit drops its row (a column name hit refuses
-    /// the result).
+    /// The rows of `set` as JSON, through the read gate: each cell is read under its original
+    /// column name (a masked heading cannot change the rule its value meets), a redact hit
+    /// masks a string, a reject hit drops its row (a column name hit refuses the result).
     pub(super) fn project_rows(&self, set: RowSet) -> Result<QueryResponse, ApiError> {
-        let columns = Value::Array(set.columns.into_iter().map(Value::String).collect());
-        let columns: Vec<String> = match self.project_row(columns) {
+        let headings = Value::Array(set.columns.iter().cloned().map(Value::String).collect());
+        let headings: Vec<String> = match self.project_row(headings) {
             Some(Value::Array(names)) => names
                 .into_iter()
                 .map(|n| match n {
@@ -116,7 +116,7 @@ impl KabanApi {
             .rows
             .into_iter()
             .filter_map(|row| {
-                columns
+                set.columns
                     .iter()
                     .zip(row)
                     .map(|(column, value)| self.project_cell(column, &cell(value)))
@@ -124,7 +124,7 @@ impl KabanApi {
             })
             .collect();
         Ok(QueryResponse {
-            columns,
+            columns: headings,
             rows,
             truncated: set.truncated,
         })
@@ -137,7 +137,8 @@ impl KabanApi {
             StoreError::QueryRefused { .. } => return ApiError::Invalid(e.to_string()),
             StoreError::QueryLimit { limit, .. } => match *limit {
                 "rows" => format!("rows is at most {ROW_CEILING}"),
-                "cap" | "k" => format!("{limit} is at most {ROW_CEILING}"),
+                "k" => format!("k is 1 to {ROW_CEILING}"),
+                "cap" => format!("cap is at most {ROW_CEILING}"),
                 "time" | "memory_bytes" if !long_running => {
                     let cfg = self.engine().query;
                     format!(
