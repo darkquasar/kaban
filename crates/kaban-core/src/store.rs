@@ -25,10 +25,7 @@ mod schema;
 mod session;
 mod types;
 
-pub use anchors::{
-    AnchorPredicates, AttachHandle, SNAPSHOT_SYMBOL_PAGE, SnapshotAttach, SnapshotSymbol,
-    SymbolPage,
-};
+pub use anchors::AnchorPredicates;
 pub use changelog::ChangeLogStore;
 pub use graph::GraphStore;
 pub use ingest::{DocumentIndexSummary, FailedDocumentRow, IngestStore, MaintenanceOutcome};

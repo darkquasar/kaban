@@ -7,9 +7,7 @@
 
 use super::KabanApi;
 use crate::producers::{BudgetRow, ProducerOutcome, ProducerRegistry, RunFlags, budgets};
-use crate::snapshot::{self, SnapshotOutcome};
-use kaban_codegraph::{CodeGraphReader, ReadError};
-use kaban_core::{DatabaseFileModes, MaintenanceOutcome, StoreError};
+use kaban_core::{CodeKind, DatabaseFileModes, MaintenanceOutcome, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -40,7 +38,7 @@ pub struct DoctorCheck {
     /// Fixed name: `allocator_adapter`, `db_modes`, `integrity`, `fts_integrity`, `claim_exhausted`,
     /// `stale_artifacts`, `schema_version`, `text_index` (`catalog`: searchable at commit, no lag),
     /// `ident_terms_version`, one `producer_<producer>` row per producer
-    /// (PC-16), `stale_anchors` (E3.11: `CodeRef`s whose symbol the current snapshot lacks),
+    /// (PC-16), `stale_anchors` (E3.11: `CodeRef`s whose symbol no `Symbol` row holds),
     /// `catalog_verify` and `catalog_budget` (spec 11 T6, when a catalog is wired), `vacuum`, `optimize` and
     /// `catalog_recover` when asked.
     pub name: String,
@@ -299,7 +297,7 @@ impl KabanApi {
             }
             Err(error) => report.push("producers", false, format!("not checked: {error}")),
         }
-        // engine-plan E3.11 Step 6 (EN-F17): anchors whose symbol the snapshot lost; facts, not damage
+        // engine-plan E3.11 Step 6 (EN-F17): anchors whose symbol no import holds; facts, not damage
         let (ok, detail) = self.stale_anchors();
         report.push("stale_anchors", ok, detail);
         if ctx.vacuum {
@@ -314,21 +312,20 @@ impl KabanApi {
         report
     }
 
-    /// The `CodeRef`s of the bound workspace and repository whose `symbol` the current
-    /// snapshot does not hold (`snapshot_mismatch`),
-    /// in id order: `n: <count>; snapshot: <commit>[; anchors: <id> code: snapshot_mismatch
-    /// symbol: <key>, ..]`. An ambiguous key is not stale. Without a resolved snapshot nothing
-    /// can be called renamed: the check cannot inspect and names no anchor. Reads only: the
-    /// lease is the provider's, nothing is attached to the store.
+    /// The `CodeRef`s of the bound workspace and repository whose `symbol` no `Symbol` row of
+    /// the workspace holds (`symbol_missing`; spec 11 T16: the imported rows replace the
+    /// snapshot), in id order: `n: <count>[; anchors: <id> code: symbol_missing symbol: <key>,
+    /// ..]`. Without any `Symbol` row (no code imported) nothing can be called renamed: the
+    /// check cannot inspect and names no anchor. Reads only.
     fn stale_anchors(&self) -> (bool, String) {
-        let resolved = match snapshot::resolve_for_card(self) {
-            SnapshotOutcome::Resolved(r) => r,
-            SnapshotOutcome::Absent => return (true, "cannot inspect: no snapshot".to_owned()),
-            SnapshotOutcome::TooNew => {
-                return (true, "cannot inspect: snapshot too new".to_owned());
-            }
-        };
         let (ws, repo) = (self.config.workspace.as_str(), self.config.repo.as_deref());
+        match self.store.list_nodes(CodeKind::Symbol.stored(), ws, 0, 1) {
+            Ok(rows) if rows.is_empty() => {
+                return (true, "cannot inspect: no code imported".to_owned());
+            }
+            Ok(_) => {}
+            Err(e) => return (false, format!("not checked: {e}")),
+        }
         let mut stale = Vec::new();
         let mut offset = 0usize;
         loop {
@@ -341,12 +338,15 @@ impl KabanApi {
                 let Some(key) = node.props.get("symbol").and_then(Value::as_str) else {
                     continue;
                 };
-                match resolved.snapshot.symbol_unique(key) {
-                    Ok(None) if !key.is_empty() => {
-                        stale.push(format!("{} code: snapshot_mismatch symbol: {key}", node.id));
+                match self.store.find_dup_key(ws, key) {
+                    Ok(rows)
+                        if !key.is_empty()
+                            && !rows.iter().any(|r| r.kind == CodeKind::Symbol.stored()) =>
+                    {
+                        stale.push(format!("{} code: symbol_missing symbol: {key}", node.id));
                     }
-                    Ok(_) | Err(ReadError::Ambiguous) => {}
-                    Err(_) => return (false, "not checked: snapshot read failure".to_owned()),
+                    Ok(_) => {}
+                    Err(e) => return (false, format!("not checked: {e}")),
                 }
             }
             if n < ANCHOR_PAGE {
@@ -354,15 +354,15 @@ impl KabanApi {
             }
             offset += n;
         }
-        let (n, commit) = (stale.len(), &resolved.r#ref.commit);
+        let n = stale.len();
         if n == 0 {
-            return (true, format!("n: 0; snapshot: {commit}"));
+            return (true, "n: 0".to_owned());
         }
         stale.truncate(ANCHORS_NAMED);
         if n > ANCHORS_NAMED {
             stale.push(format!("+{} more", n - ANCHORS_NAMED));
         }
-        let detail = format!("n: {n}; snapshot: {commit}; anchors: {}", stale.join(", "));
+        let detail = format!("n: {n}; anchors: {}", stale.join(", "));
         (true, detail)
     }
 }

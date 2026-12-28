@@ -1,27 +1,29 @@
-//! `doctor`'s `stale_anchors` check (engine-plan E3.11 Step 6; walkthrough-example Step 6): after
-//! a rename the resolved snapshot no longer holds a `CodeRef`'s `symbol`, and the report names
-//! that anchor with `code: snapshot_mismatch`. An intact symbol, a `CodeRef` of another
-//! workspace and one of another repository are not listed; without a snapshot the check says
-//! it cannot inspect and names nothing; the report writes no `changes` row.
+//! `doctor`'s `stale_anchors` check (engine-plan E3.11 Step 6; walkthrough-example Step 6; spec
+//! 11 T16): after a rename the imported `Symbol` rows no longer hold a `CodeRef`'s `symbol`,
+//! and the report names that anchor with `code: symbol_missing`. An intact symbol, a `CodeRef`
+//! of another workspace and one of another repository are not listed; without imported code
+//! the check says it cannot inspect and names nothing; the report writes no `changes` row.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
-#[path = "common/cg_fixture.rs"]
-mod cg_fixture;
 mod common;
 
-use cg_fixture::{AFERO_COMMIT, AFERO_KEY, AFERO_PATH, AFERO_RENAMED_KEY, REPO_ID, Variant};
 use common::Scratch;
 use kaban_api::{ApiConfig, DoctorCheck, DoctorContext, KabanApi, RememberRequest};
-use kaban_codegraph::SnapshotProvider;
-use kaban_codegraph::testing::FixedSnapshot;
-use kaban_core::{DatabaseFileModes, GraphStore};
+use kaban_core::{
+    Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, DatabaseFileModes, GraphStore,
+    IngestStore, WorkspaceId, WriteBatch, WriteCtx,
+};
 use kaban_policy::Policy;
 use kaban_store_sqlite::{LATEST_SCHEMA_VERSION, SqliteStore};
 use serde_json::json;
 use std::sync::Arc;
 
 const REPO: &str = "kaban";
+const COMMIT: &str = "1111111111111111111111111111111111111111";
+const PATH: &str = "memmap.go";
+const RENAMED_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#Create().";
+const INTACT_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#OpenFile().";
 
 fn context(s: &Scratch) -> DoctorContext {
     DoctorContext {
@@ -37,40 +39,71 @@ fn context(s: &Scratch) -> DoctorContext {
     }
 }
 
-/// The service over `store` bound to repository `repo` (head pinned, no git), with `provider`.
-fn api(
-    s: &Scratch,
-    store: &Arc<SqliteStore>,
-    repo: &str,
-    provider: Option<Arc<dyn SnapshotProvider>>,
-) -> KabanApi {
-    let api = KabanApi::with_config(
+/// The service over `store` bound to repository `repo`.
+fn api(store: &Arc<SqliteStore>, repo: &str) -> KabanApi {
+    KabanApi::with_config(
         Arc::clone(store) as Arc<dyn GraphStore>,
         Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap(),
         store.signer(),
         ApiConfig {
             repo: Some(repo.into()),
-            repo_root: Some(s.0.clone()),
             ..Default::default()
         },
     )
-    .with_pinned_head(AFERO_COMMIT);
-    match provider {
-        Some(p) => api.with_snapshot_provider(s.0.join("codegraph").join(REPO_ID), p),
-        None => api,
-    }
+}
+
+/// Import one commit of `PATH` holding the symbols `keys` into the default workspace.
+fn import(store: &SqliteStore, keys: &[&str]) {
+    let node = |key: &str, kind: CodeKind| CodeNode {
+        key: key.into(),
+        kind,
+        name: key
+            .rsplit(['#', '.'])
+            .find(|p| !p.is_empty())
+            .unwrap_or(key)
+            .into(),
+        label: "Method".into(),
+        path: Some(PATH.into()),
+        signature: None,
+        doc: None,
+        external: false,
+        file: (kind != CodeKind::File).then(|| PATH.to_owned()),
+        def: None,
+        enclosing: None,
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        raw: None,
+        language: None,
+        is_test: false,
+    };
+    let mut nodes = vec![node(PATH, CodeKind::File)];
+    nodes.extend(keys.iter().map(|k| node(k, CodeKind::Symbol)));
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: REPO.into(),
+        commit: CommitSha::parse(COMMIT).unwrap(),
+        parent: None,
+        committed_at_ms: 1_700_000_000_000,
+        nodes,
+        edges: Vec::new(),
+        meta: Vec::new(),
+    });
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
 }
 
 /// A `CodeRef` on `symbol` (`label` keeps the texts, and so the dedup keys, apart).
 fn coderef(api: &KabanApi, label: &str, symbol: &str, workspace: Option<&str>) -> String {
     api.remember(RememberRequest {
         kind: "CodeRef".into(),
-        text: format!("{label} {AFERO_PATH} {symbol}"),
+        text: format!("{label} {PATH} {symbol}"),
         workspace_id: workspace.map(str::to_owned),
         props: Some(json!({
-            "repo": REPO, "commit": AFERO_COMMIT, "tool": "fixture", "relative_path": AFERO_PATH,
+            "repo": REPO, "commit": COMMIT, "tool": "fixture", "relative_path": PATH,
             "name_path": "MemMapFs/Create", "kind": "Method", "line": 7, "symbol": symbol,
-            "snapshot_commit": AFERO_COMMIT,
+            "snapshot_commit": COMMIT,
         })),
         ..Default::default()
     })
@@ -98,39 +131,44 @@ fn write_counts(s: &Scratch) -> [i64; 1] {
 #[test]
 fn renamed_symbol_is_listed_stale_and_nothing_else_is() {
     let s = Scratch::new("doctor-snapshot", "renamed");
-    let built = cg_fixture::build(&s.0, Variant::AferoRenamed, AFERO_COMMIT);
-    let provider: Arc<dyn SnapshotProvider> = Arc::new(FixedSnapshot::new(&built.path));
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
-    let bound = api(&s, &store, REPO, Some(provider));
-    let renamed = coderef(&bound, "renamed", AFERO_KEY, None);
-    let intact = coderef(&bound, "intact", AFERO_RENAMED_KEY, None);
-    let foreign_ws = coderef(&bound, "foreign-ws", AFERO_KEY, Some("elsewhere"));
-    let other = api(&s, &store, "other-repo", None);
-    let foreign_repo = coderef(&other, "foreign-repo", AFERO_KEY, None);
-    let before = write_counts(&s);
+    let bound = api(&store, REPO);
+    let renamed = coderef(&bound, "renamed", RENAMED_KEY, None);
+    let intact = coderef(&bound, "intact", INTACT_KEY, None);
+    let foreign_ws = coderef(&bound, "foreign-ws", RENAMED_KEY, Some("elsewhere"));
+    let foreign_repo = coderef(
+        &api(&store, "other-repo"),
+        "foreign-repo",
+        RENAMED_KEY,
+        None,
+    );
 
+    // without imported code nothing is called renamed
+    let before = write_counts(&s);
     let check = stale_check(&bound, &s);
-    assert!(check.ok, "a stale anchor is a fact, not damage: {check:?}");
-    assert!(check.detail.starts_with("n: 1;"), "{check:?}");
-    assert!(
-        check.detail.contains(&format!(
-            "{renamed} code: snapshot_mismatch symbol: {AFERO_KEY}"
-        )),
+    assert!(check.ok, "{check:?}");
+    assert_eq!(
+        check.detail, "cannot inspect: no code imported",
         "{check:?}"
     );
-    assert!(check.detail.contains(AFERO_COMMIT), "{check:?}");
+    assert_eq!(write_counts(&s), before, "doctor writes nothing");
+
+    // the import after the rename holds the intact symbol only
+    import(&store, &[INTACT_KEY]);
+    let before = write_counts(&s);
+    let check = stale_check(&bound, &s);
+    assert!(check.ok, "a stale anchor is a fact, not damage: {check:?}");
+    assert_eq!(
+        check.detail,
+        format!("n: 1; anchors: {renamed} code: symbol_missing symbol: {RENAMED_KEY}"),
+        "{check:?}"
+    );
     for absent in [&intact, &foreign_ws, &foreign_repo] {
         assert!(
             !check.detail.contains(absent.as_str()),
             "{absent}: {check:?}"
         );
     }
-    assert_eq!(write_counts(&s), before, "doctor writes nothing");
-
-    // the same records without a resolved snapshot: nothing is called renamed
-    let check = stale_check(&api(&s, &store, REPO, None), &s);
-    assert!(check.ok, "{check:?}");
-    assert_eq!(check.detail, "cannot inspect: no snapshot", "{check:?}");
     assert_eq!(write_counts(&s), before, "doctor writes nothing");
 }
 

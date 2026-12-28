@@ -6,9 +6,7 @@
 //! again: a checkout between the two calls must not hand one sha the other's ancestry,
 //! RU3-5); both run through [`GitRunner`] (the only spawner); the provider then resolves the
 //! snapshot. [`HeadSource::head_input`] is the one head-fetch implementation: `code_*` tools
-//! through [`KabanApi::resolve_current`], `remember`'s ref steps through `snapshot_for_refs`,
-//! and E2.6's `snapshot.rs` builds its `SnapshotAttach` over `resolve_current` rather than
-//! fetching the head itself.
+//! through [`KabanApi::resolve_current`] and `remember`'s ref steps through `head_for_refs`.
 //!
 //! ```text
 //!   provider? repo_root?  --no-->  NoSnapshot (traced no_provider | no_repo)

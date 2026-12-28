@@ -371,7 +371,7 @@ fn gazetteer(rig: &Rig<'_>, db: &Path, samples: usize) -> Result<(Observed, Valu
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dictionary =
-        kaban_ingest::build_dictionary(store, &workspace, None, &policy, &api.engine().gazetteer)?;
+        kaban_ingest::build_dictionary(store, &workspace, &policy, &api.engine().gazetteer)?;
     let mut text = String::with_capacity(MATCH_CHUNK_CHARS + 256);
     for source in rig.fixtures.sources.iter().cycle() {
         if text.len() >= MATCH_CHUNK_CHARS {

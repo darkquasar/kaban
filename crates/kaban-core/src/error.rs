@@ -215,12 +215,6 @@ pub enum StoreError {
         "the database is held for exclusive maintenance by another kaban process; retry once it is released"
     )]
     ExclusiveMaintenance,
-    /// A snapshot read named a commit other than the attached snapshot's, or nothing is
-    /// attached (CG-JOIN v1 §7 `snapshot_symbols`; engine E2.6); or an admitted handle was
-    /// presented for a file that no longer has the generation it was admitted at, so nothing
-    /// was attached (spec 05 SS-25). The text is the fixed class: no commit, no path.
-    #[error("snapshot_mismatch")]
-    SnapshotMismatch,
     /// A lifecycle transition the spec does not allow (core-spec §4).
     #[error(transparent)]
     InvalidTransition(#[from] crate::lifecycle::InvalidTransition),
@@ -350,7 +344,6 @@ impl std::fmt::Debug for StoreError {
             }
             Self::SharedOpenUnsupported => f.write_str("SharedOpenUnsupported"),
             Self::ExclusiveMaintenance => f.write_str("ExclusiveMaintenance"),
-            Self::SnapshotMismatch => f.write_str("SnapshotMismatch"),
             Self::InvalidTransition(e) => f.debug_tuple("InvalidTransition").field(e).finish(),
             Self::InvalidId(e) => f.debug_tuple("InvalidId").field(e).finish(),
             Self::LeaseLost { name, fence } => f

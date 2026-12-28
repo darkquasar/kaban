@@ -265,7 +265,6 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                     workspace = %api.workspace(),
                     "kaban ready"
                 );
-                crate::codegraph::announce();
                 finish(
                     tokio::runtime::Builder::new_multi_thread()
                         .enable_all()

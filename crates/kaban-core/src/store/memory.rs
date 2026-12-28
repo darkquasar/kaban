@@ -1,6 +1,6 @@
 //! [`MemoryStore`]: the memory graph role trait.
 
-use super::anchors::{AnchorPredicates, SnapshotAttach, SnapshotSymbol, SymbolPage};
+use super::anchors::AnchorPredicates;
 use crate::audit::WriteCtx;
 use crate::error::Result;
 use crate::ids::NodeId;
@@ -150,28 +150,6 @@ pub trait MemoryStore: Send + Sync {
     /// # Errors
     /// Backend errors; an unknown owner has no pointers.
     fn linked_refs(&self, owners: &[NodeId], limit: usize) -> Result<Vec<Node>>;
-    /// Attach the admitted code-graph snapshot `attach` as the `cg` schema of the store's
-    /// dedicated read connection (CG-JOIN v1 §2, SO-4; engine-plan E2.6): opened lazily on the
-    /// first call, read-only, re-attached when `commit` or `generation` differs from the
-    /// current attachment, left attached across requests until [`Self::detach_snapshot`] or
-    /// the store closes. The main write connection never attaches anything. The argument is
-    /// the core-owned struct only: no path, no caller-typed string.
-    ///
-    /// ```compile_fail
-    /// # fn attach(store: &dyn kaban_core::MemoryStore) -> kaban_core::Result<()> {
-    /// store.attach_snapshot("file:/tmp/x.cg.db")
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    /// `Backend` for a store without a file (an in-memory store has no second connection to
-    /// open) or a driver failure; nothing is attached on error.
-    fn attach_snapshot(&self, attach: &SnapshotAttach) -> Result<()>;
-    /// Detach the current snapshot, if any, and close the read connection.
-    ///
-    /// # Errors
-    /// Backend errors.
-    fn detach_snapshot(&self) -> Result<()>;
     /// The active `CodeRef` nodes whose `symbol` anchor is byte-equal to `key` under the
     /// CG-JOIN v1 §3 predicates (`p`): the workspace filter, `repo = ApiConfig.repo`, and a
     /// `snapshot_scope` that is `NULL` or equal to the resolved commit (only `NULL` when no
@@ -181,19 +159,6 @@ pub trait MemoryStore: Send + Sync {
     /// # Errors
     /// Backend errors.
     fn coderefs_by_symbol(&self, p: &AnchorPredicates<'_>, key: &str) -> Result<Vec<Node>>;
-    /// One page of the attached snapshot's `kind = 'symbol' AND external = 0` rows joined with
-    /// their file path (CG-JOIN v1 §7, SO-10: the gazetteer's one symbol source), ordered by
-    /// id, `page.after_id` exclusive, at most `page.limit` rows; the second value is the next
-    /// `after_id` when the page was full. `commit` must equal the attached snapshot's commit.
-    ///
-    /// # Errors
-    /// `SnapshotMismatch` when nothing is attached or the attached commit differs (no rows);
-    /// backend errors.
-    fn snapshot_symbols(
-        &self,
-        commit: &str,
-        page: SymbolPage,
-    ) -> Result<(Vec<SnapshotSymbol>, Option<i64>)>;
     /// Counts by kind/rel inside `workspace_id` (`None` = every workspace; legacy NULL rows
     /// count as `default`) and the global database size, as JSON.
     ///

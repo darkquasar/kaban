@@ -134,8 +134,5 @@ pub use store::{
     JobFinishStateUpdate, JobId, JobLease, JobOpenRequest, JobStatus, JobSubmitContract,
     JobSubmitReceipt, JobSubmitRequest, JobSubmitStateUpdate, PendingJob,
 };
-// the CG-JOIN v1 attach and anchor types (engine-plan E2.6; cg-join-v1 §2, §7)
-pub use store::{
-    AnchorPredicates, AttachHandle, SNAPSHOT_SYMBOL_PAGE, SnapshotAttach, SnapshotSymbol,
-    SymbolPage,
-};
+// the CG-JOIN v1 anchor predicates (engine-plan E2.6; cg-join-v1 §3)
+pub use store::AnchorPredicates;

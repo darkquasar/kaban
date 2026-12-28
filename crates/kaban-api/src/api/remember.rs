@@ -7,7 +7,7 @@ use crate::control::ControlPath;
 use crate::error::ApiError;
 use crate::ontology::validate_kind_props;
 use crate::types::{CodeRefWire, RememberRequest, RememberResponse, RememberStatus};
-use kaban_codegraph::{CodeGraphReader, HeadInput, Resolved};
+use kaban_codegraph::HeadInput;
 use kaban_core::ontology::resolve::normalise_stored;
 use kaban_core::{CodeRef, LinkReq, NewNode, NodeId, RememberOutcome, StoreScope, WorkspaceId};
 use std::sync::Arc;
@@ -138,18 +138,16 @@ impl KabanApi {
         // refs: every wire field is gated (`info` included: scanned, then dropped), the symbol
         // grammar, the commit canonicalisation and the derivation run on the gated values
         // (G1-F9, G1-S4, SO-2), then the stored form is a CodeRef node whose text is its
-        // canonical fields (M3-2). The head and the snapshot are fetched once per call and only
-        // when a ref needs them.
-        let (head, resolved) = if p.refs.iter().any(needs_snapshot) {
-            self.snapshot_for_refs()
+        // canonical fields (M3-2). The head is fetched once per call and only when a ref needs it.
+        let head = if p.refs.iter().any(needs_head) {
+            self.head_for_refs()
         } else {
-            (None, None)
+            None
         };
         let mut refs: Vec<NewNode> = Vec::new();
         for w in &p.refs {
             let gated = self.gate_coderef(t, w, &mut red)?;
-            let gated =
-                self.verify_coderef(t, &mut red, gated, head.as_deref(), resolved.as_ref())?;
+            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref())?;
             let stored = CodeRef::try_from(gated)?;
             refs.push(NewNode {
                 kind: "CodeRef".into(),
@@ -327,12 +325,12 @@ impl KabanApi {
 
     /// The typed steps after the gate, on one gated ref (G1-F9, SO-2, §4.4): the `symbol`
     /// grammar (stored normalised), the 40-hex canonicalisation of `snapshot_commit`, the
-    /// derivation of `symbol` from `relative_path` and `name_path` through the resolved snapshot
-    /// (only for this process's repository, G1-S7; an explicit `symbol` is never looked up;
-    /// `snapshot_commit` is set to the resolved commit when derived and absent), and the
-    /// `observed_at` default. Without a snapshot the derivation is skipped and nothing fails.
+    /// derivation of `symbol` from `relative_path` and `name_path` through the workspace's
+    /// imported `Symbol` rows (only for this process's repository, G1-S7; an explicit `symbol`
+    /// is never looked up), and the `observed_at` default. Without readable rows the
+    /// derivation is skipped and nothing fails.
     ///
-    /// The derived key comes from a snapshot admitted under the policy of its index time, so it
+    /// The derived key comes from an import admitted under the policy of its index time, so it
     /// is gated under the live policy exactly as an explicit `refs.symbol` is (G1-S1, RU3-1): a
     /// hit is the gate's own error, and a redaction that would change a structural key is a
     /// refusal, never a rewrite. The derived key also passes the key-form check an explicit
@@ -344,35 +342,26 @@ impl KabanApi {
         red: &mut Vec<String>,
         mut w: CodeRefWire,
         head: Option<&HeadInput>,
-        resolved: Option<&Resolved>,
     ) -> Result<CodeRefWire, ApiError> {
         if let Some(s) = &w.symbol {
             w.symbol = Some(coderef::check_symbol(s)?);
         }
         if let Some(c) = &w.snapshot_commit {
-            w.snapshot_commit = Some(coderef::canonical_commit(c, resolved, head)?);
+            w.snapshot_commit = Some(coderef::canonical_commit(c, head)?);
         }
         if w.symbol.is_none()
             && let Some(name_path) = &w.name_path
-            && let Some(r) = resolved
             && w.repo == self.config.repo.as_deref().unwrap_or("")
         {
             let path = w.relative_path.replace('\\', "/");
-            match r.snapshot.nodes_in_file(&path) {
-                Ok(rows) => {
-                    let key = coderef::derive_symbol(&*r.snapshot, &rows, name_path)?;
-                    if self.gate(t, "refs.symbol", &key, red)? != key {
-                        return Err(coderef::symbol_invalid());
-                    }
-                    // the key-form rule of an explicit `symbol` (RU3-6), on the derived key too (RW1-3)
-                    coderef::check_derived_symbol(&key)?;
-                    w.symbol = Some(key);
-                    if w.snapshot_commit.is_none() {
-                        w.snapshot_commit = Some(r.r#ref.commit.clone());
-                    }
+            let ws = self.config.workspace.as_str();
+            if let Some(key) = coderef::derive_symbol(&*self.store, ws, &path, name_path)? {
+                if self.gate(t, "refs.symbol", &key, red)? != key {
+                    return Err(coderef::symbol_invalid());
                 }
-                // a snapshot that cannot be read verifies nothing: the ref is stored as given
-                Err(e) => tracing::debug!(error = ?e, "symbol derivation skipped"),
+                // the key-form rule of an explicit `symbol` (RU3-6), on the derived key too (RW1-3)
+                coderef::check_derived_symbol(&key)?;
+                w.symbol = Some(key);
             }
         }
         match &w.observed_at {
@@ -382,42 +371,26 @@ impl KabanApi {
         Ok(w)
     }
 
-    /// The head of `repo_root` and the snapshot the provider resolves for it (cg-join-v1 §4,
-    /// SD-5: `ApiConfig.repo` is the join identity, `""` when unset), fetched once per
-    /// `remember` through the code side's one head-fetch path (`HeadSource::head_input`, the
-    /// shared `HeadCache`; RU3-5). `None` for either when there is no provider, no repository,
-    /// no readable head or no snapshot; the ref steps then skip what needs them.
-    fn snapshot_for_refs(&self) -> (Option<Arc<HeadInput>>, Option<Resolved>) {
-        let Some(provider) = self.snapshot_provider.as_ref() else {
-            return (None, None);
-        };
-        let Some(root) = self.config.repo_root.as_deref() else {
-            return (None, None);
-        };
-        let head = match self.head.head_input(&self.git, root) {
-            Ok(head) => head,
+    /// The head of `repo_root` and its ancestors, fetched once per `remember` through the code
+    /// side's one head-fetch path (`HeadSource::head_input`, the shared `HeadCache`; RU3-5).
+    /// `None` without a repository or a readable head; the commit step then refuses a short
+    /// `snapshot_commit`.
+    fn head_for_refs(&self) -> Option<Arc<HeadInput>> {
+        let root = self.config.repo_root.as_deref()?;
+        match self.head.head_input(&self.git, root) {
+            Ok(head) => Some(head),
             Err(e) => {
                 tracing::debug!(
                     class = e.class(),
                     "head not fetched; refs stored unverified"
                 );
-                return (None, None);
-            }
-        };
-        let resolved = match provider.resolve(self.config.repo.as_deref().unwrap_or(""), &head) {
-            Ok(r) => Some(r),
-            Err(reason) => {
-                tracing::debug!(?reason, "no snapshot for the refs of this remember");
                 None
             }
-        };
-        (Some(head), resolved)
+        }
     }
 }
 
-/// Whether a ref needs the head and the snapshot: a `name_path` without `symbol` (derivation)
-/// or a `snapshot_commit` shorter than 40 hex (canonicalisation).
-fn needs_snapshot(w: &CodeRefWire) -> bool {
-    (w.name_path.is_some() && w.symbol.is_none())
-        || w.snapshot_commit.as_deref().is_some_and(|c| c.len() < 40)
+/// Whether a ref needs the head: a `snapshot_commit` shorter than 40 hex (canonicalisation).
+fn needs_head(w: &CodeRefWire) -> bool {
+    w.snapshot_commit.as_deref().is_some_and(|c| c.len() < 40)
 }

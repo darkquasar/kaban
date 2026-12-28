@@ -749,7 +749,6 @@ fn matcher_maps_unicode_offsets_and_rejects_partial_words() {
     let dictionary = kaban_ingest::build_dictionary(
         store.as_ref(),
         &WorkspaceId::default(),
-        None,
         &Policy::empty(),
         &kaban_core::config::Gazetteer::default(),
     )
@@ -774,7 +773,6 @@ fn matcher_keeps_ambiguity_candidate_only_and_excludes_short_stopwords() {
     let dictionary = kaban_ingest::build_dictionary(
         store.as_ref(),
         &WorkspaceId::default(),
-        None,
         &Policy::empty(),
         &kaban_core::config::Gazetteer {
             max_targets: 1,
@@ -949,7 +947,6 @@ fn dictionary_masks_title_and_alias_patterns_before_matching() {
     let dictionary = kaban_ingest::build_dictionary(
         store.as_ref(),
         &WorkspaceId::default(),
-        None,
         &policy,
         &kaban_core::config::Gazetteer::default(),
     )
@@ -986,7 +983,6 @@ fn document_frequency_excludes_lowercase_common_words_not_named_titles() {
     let dictionary = kaban_ingest::build_dictionary(
         store.as_ref(),
         &WorkspaceId::default(),
-        None,
         &Policy::empty(),
         &kaban_core::config::Gazetteer::default(),
     )

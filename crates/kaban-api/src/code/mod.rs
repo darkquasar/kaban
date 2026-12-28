@@ -857,7 +857,8 @@ impl KabanApi {
     /// The wire form of a resolved snapshot: `policy` compares the snapshot's policy version
     /// with the live one (cg-join-v1 §4; `off` when the scan was off at index time).
     fn snapshot_wire(&self, r#ref: &SnapshotRef) -> SnapshotRefWire {
-        let policy = crate::snapshot::policy_of(r#ref, &self.policy_version());
+        let policy =
+            kaban_codegraph::Policy::of(Some(&r#ref.policy_version), &self.policy_version());
         SnapshotRefWire {
             commit: r#ref.commit.clone(),
             exact: r#ref.exact,

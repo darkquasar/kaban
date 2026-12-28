@@ -23,7 +23,6 @@ pub mod producers;
 mod project;
 mod rescan;
 mod sanitize;
-mod snapshot; // the CG-JOIN v1 §2/§4 adapter: the one `SnapshotAttach` constructor (E2.6)
 mod types;
 
 pub use api::doctor::{DoctorCheck, DoctorContext, DoctorReport};

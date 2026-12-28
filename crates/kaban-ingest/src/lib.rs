@@ -71,9 +71,7 @@ pub use ids::{
     tag_id,
 };
 pub use ingestor::{IngestConfig, Ingestor, PoolMetrics, PrepareInput, Preparer};
-pub use mentions::{
-    DictSource, Dictionary, Mention, SnapshotSource, build_dictionary, find_mentions,
-};
+pub use mentions::{DictSource, Dictionary, Mention, build_dictionary, find_mentions};
 pub use model::{
     ChunkKind, ChunkNode, ChunkProps, DocStatus, DocumentNode, DocumentProps, Format, IngestError,
     IngestReport, PreparedGraph, SectionKind, SectionNode, SectionProps, SourceId, TOKEN_ESTIMATOR,

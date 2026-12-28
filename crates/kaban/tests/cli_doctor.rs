@@ -2,17 +2,13 @@
 //! a healthy database, a corrupted FTS shadow table (`ok: false`, exit 5), the plain FTS
 //! `integrity-check` form with archived and tombstoned rows in the index's content table, the
 //! file modes as `stat`ed before the open (never tightened), a database whose parent
-//! directory cannot take the WAL sidecars (exit 5), and a `CodeRef` whose symbol the current
-//! snapshot no longer holds (`stale_anchors`, E3.11 Step 6). Doctor never creates the database,
+//! directory cannot take the WAL sidecars (exit 5), and a `CodeRef` whose symbol the imported
+//! `Symbol` rows no longer hold (`stale_anchors`, E3.11 Step 6). Doctor never creates the database,
 //! the audit key or the codegraph key.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
-#[path = "../../kaban-api/tests/common/cg_fixture.rs"]
-mod cg_fixture;
 mod common;
-#[path = "common/mcp_client.rs"]
-mod mcp_client;
 
 use common::Scratch;
 use kaban_core::{
@@ -261,7 +257,7 @@ fn a_healthy_database_passes_and_a_corrupted_fts_shadow_table_fails_deterministi
             "producer_extractor",
             "producer_scip_import",
             "producer_git_history",
-            // engine-plan E3.11 Step 6: CodeRef anchors the current snapshot no longer holds
+            // engine-plan E3.11 Step 6: CodeRef anchors the imported Symbol rows no longer hold
             "stale_anchors"
         ]
     );
@@ -269,10 +265,10 @@ fn a_healthy_database_passes_and_a_corrupted_fts_shadow_table_fails_deterministi
         check(&healthy, "allocator_adapter")["detail"],
         "installed before main"
     );
-    // no codegraph key in this home: nothing to inspect, nothing called renamed or created
+    // no code imported in this home: nothing to inspect, nothing called renamed or created
     assert_eq!(
         check(&healthy, "stale_anchors")["detail"],
-        "cannot inspect: no snapshot"
+        "cannot inspect: no code imported"
     );
     assert!(!s.home().join("keys").join("codegraph.key").exists());
     assert!(!s.home().join("codegraph").exists());
@@ -502,15 +498,14 @@ fn write_counts(db: &Path) -> [i64; 1] {
     })
 }
 
-/// E3.11 Step 6 through the binary: the provider `kaban doctor` wires from the codegraph key
-/// and the enclosing repository resolves the snapshot at `HEAD`. Without the file the check
-/// cannot inspect; with the `afero` snapshot nothing is stale; after a republication without
-/// the symbol (`afero-renamed`) the renamed `CodeRef` is named with `code: snapshot_mismatch`
-/// and the one on the surviving key is not. Nothing is written to the database.
+/// E3.11 Step 6 through the binary (spec 11 T16): `kaban doctor` reads the bound workspace's
+/// imported `Symbol` rows. Without any the check cannot inspect; after an import that no
+/// longer holds the symbol the renamed `CodeRef` is named with `code: symbol_missing` and the
+/// one on the surviving key is not. Nothing is written to the database.
 #[test]
-fn a_symbol_renamed_away_in_the_current_snapshot_is_listed_stale() {
-    use cg_fixture::{AFERO_KEY, Variant};
-    // the struct row both variants hold
+fn a_symbol_renamed_away_in_the_imported_code_is_listed_stale() {
+    use kaban_core::{CodeKind, CodeLayerInput, CodeNode, CommitSha, WriteBatch};
+    const RENAMED: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#Create().";
     const INTACT: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#";
     let s = Scratch::new("kaban-doctor", "stale-anchor");
     let repo = s.0.join("repo");
@@ -531,8 +526,6 @@ fn a_symbol_renamed_away_in_the_current_snapshot_is_listed_stale() {
     .unwrap()
     .trim()
     .to_owned();
-    let key = mcp_client::write_codegraph_key(&s.home());
-    let dir = mcp_client::snapshot_dir(&s.home(), &key, &repo);
 
     // the bound workspace and repository identity are the root's name (M3-23)
     let store = SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
@@ -551,58 +544,60 @@ fn a_symbol_renamed_away_in_the_current_snapshot_is_listed_stale() {
         };
         created(store.remember(node, &[], &ctx).unwrap()).to_string()
     };
-    let renamed = coderef(AFERO_KEY);
+    let renamed = coderef(RENAMED);
     let intact = coderef(INTACT);
-    drop(store);
     let before = write_counts(&s.db());
     let stale = |v: &Value| check(v, "stale_anchors").clone();
 
     let none = stale(&doctor_in(&s, &repo));
-    assert_eq!(none["detail"], "cannot inspect: no snapshot", "{none}");
+    assert_eq!(none["detail"], "cannot inspect: no code imported", "{none}");
     assert_eq!(none["ok"], true, "{none}");
+    assert_eq!(write_counts(&s.db()), before, "doctor writes nothing");
 
-    // publish a variant as `<dir>/<HEAD>.cg.db` (built elsewhere, renamed into place)
-    let publish = |variant: Variant| {
-        let built = cg_fixture::build(&s.0.join("build"), variant, &head);
-        std::fs::rename(&built.path, dir.join(format!("{head}.cg.db"))).unwrap();
+    // the import after the rename holds the intact symbol only
+    let code_node = |key: &str, kind: CodeKind| CodeNode {
+        key: key.into(),
+        kind,
+        name: key.into(),
+        label: "Struct".into(),
+        path: Some("memmap.go".into()),
+        signature: None,
+        doc: None,
+        external: false,
+        file: (kind != CodeKind::File).then(|| "memmap.go".to_owned()),
+        def: None,
+        enclosing: None,
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        raw: None,
+        language: None,
+        is_test: false,
     };
-    publish(Variant::Afero);
-    let clean = stale(&doctor_in(&s, &repo));
-    assert_eq!(
-        clean["detail"],
-        format!("n: 0; snapshot: {head}"),
-        "{clean}"
-    );
+    let mut batch = WriteBatch::new(WorkspaceId::new("repo"), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: "repo".into(),
+        commit: CommitSha::parse(&head).unwrap(),
+        parent: None,
+        committed_at_ms: 1_700_000_000_000,
+        nodes: vec![
+            code_node("memmap.go", CodeKind::File),
+            code_node(INTACT, CodeKind::Symbol),
+        ],
+        edges: Vec::new(),
+        meta: Vec::new(),
+    });
+    store.apply_batch(batch, &ctx).unwrap();
+    drop(store);
+    let before = write_counts(&s.db());
 
-    publish(Variant::AferoRenamed);
     let listed = stale(&doctor_in(&s, &repo));
     assert_eq!(listed["ok"], true, "a stale anchor is a fact: {listed}");
     assert_eq!(
         listed["detail"],
-        format!(
-            "n: 1; snapshot: {head}; anchors: {renamed} code: snapshot_mismatch symbol: {AFERO_KEY}"
-        ),
+        format!("n: 1; anchors: {renamed} code: symbol_missing symbol: {RENAMED}"),
         "{listed}"
     );
     assert!(!listed["detail"].as_str().unwrap().contains(&intact));
     assert_eq!(write_counts(&s.db()), before, "doctor writes nothing");
-
-    // a loose codegraph key is admitted by nothing: the check fails naming the class, the
-    // snapshot is not read and the key is reported, never tightened
-    let key_path = s.home().join("keys").join("codegraph.key");
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kaban"))
-        .current_dir(&repo)
-        .env("KABAN_HOME", s.home())
-        .args(["--json", "--db", s.db().to_str().unwrap(), "doctor"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(5), "{out:?}");
-    let refused = stale(&report(&out));
-    assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(
-        refused["detail"], "not checked: codegraph key refused (mode)",
-        "{refused}"
-    );
-    assert_eq!(mode(&key_path), 0o644);
 }

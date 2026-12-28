@@ -1,18 +1,62 @@
 //! Gazetteer CLI control acceptance and rejection through the public binary.
 #![cfg(feature = "ingest")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "../../kaban-api/tests/common/cg_fixture.rs"]
-mod cg_fixture;
 mod common;
 
 use common::Scratch;
 use std::process::Command;
 
+/// Import one commit of `path` holding one non-external `Symbol` row (`key`, `name`, `label`)
+/// into the default workspace: the rows the gazetteer reads (spec 11 T16).
+fn import_symbol(
+    store: &kaban_store_sqlite::SqliteStore,
+    commit: &str,
+    (key, name, label, path): (&str, &str, &str, &str),
+) {
+    use kaban_core::{
+        Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, IngestStore, WorkspaceId, WriteBatch,
+        WriteCtx,
+    };
+    let node = |key: &str, kind: CodeKind, name: &str| CodeNode {
+        key: key.into(),
+        kind,
+        name: name.into(),
+        label: label.into(),
+        path: Some(path.into()),
+        signature: None,
+        doc: None,
+        external: false,
+        file: (kind != CodeKind::File).then(|| path.to_owned()),
+        def: None,
+        enclosing: None,
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        raw: None,
+        language: None,
+        is_test: false,
+    };
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: "fixture".into(),
+        commit: CommitSha::parse(commit).unwrap(),
+        parent: None,
+        committed_at_ms: 1_700_000_000_000,
+        nodes: vec![
+            node(path, CodeKind::File, path),
+            node(key, CodeKind::Symbol, name),
+        ],
+        edges: Vec::new(),
+        meta: Vec::new(),
+    });
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
+}
+
 #[test]
 fn admitted_symbol_source_drops_once_over_budget_and_forced_run_keeps_it() {
     use kaban_api::{ApiConfig, KabanApi};
-    use kaban_codegraph::write::{self, FileRow, SymbolRow};
-    use kaban_codegraph::{DiscoverProvider, FileId, NodeKind};
     use kaban_core::{
         Actor, MemoryStore, NewNode, RememberOutcome, TraverseQuery, WorkspaceId, WriteCtx,
     };
@@ -21,7 +65,6 @@ fn admitted_symbol_source_drops_once_over_budget_and_forced_run_keeps_it() {
     };
     use kaban_policy::Policy;
     use kaban_store_sqlite::SqliteStore;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -59,79 +102,10 @@ fn admitted_symbol_source_drops_once_over_budget_and_forced_run_keeps_it() {
         .output()
         .unwrap();
     let commit = String::from_utf8(head.stdout).unwrap().trim().to_owned();
-    let cg = scratch.0.join("codegraph");
-    let dir = cg.join("4d2a9f0c7b1e6a3d8c5f2e9b0a7d4c1f");
-    std::fs::create_dir_all(&dir).unwrap();
-    for path in [&cg, &dir] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let path = dir.join(format!("{commit}.cg.db"));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .unwrap();
-    drop(file);
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    write::begin(&conn).unwrap();
-    write::insert_files(
-        &conn,
-        &[FileRow {
-            id: FileId(1),
-            path: "budget.go".into(),
-            language: "go".into(),
-            is_test: false,
-            lines: 1,
-        }],
-    )
-    .unwrap();
     let key = "scip-go gomod example.com/budget . Public#BudgetSymbol().";
-    write::insert_symbols(
-        &conn,
-        &[SymbolRow {
-            id: kaban_codegraph::NodeId(1),
-            kind: NodeKind::Symbol,
-            r#ref: format!("scip:{key}"),
-            scip: Some(key.into()),
-            key: Some(key.into()),
-            label: "BudgetSymbol".into(),
-            name: "architecture".repeat(20_000),
-            file_id: Some(FileId(1)),
-            def: None,
-            enc: None,
-            signature: None,
-            doc: None,
-            external: false,
-            is_test: false,
-            ident_terms: "budget symbol".into(),
-        }],
-    )
-    .unwrap();
-    let schema = kaban_codegraph::SCHEMA_VERSION.to_string();
-    write::insert_meta(
-        &conn,
-        &[
-            ("caches", ""),
-            ("commit", &commit),
-            ("counts:files", "1"),
-            ("counts:symbols", "1"),
-            ("isolation", "none"),
-            ("isolation_detail", ""),
-            ("languages", "go"),
-            ("policy_version", "symbol-budget"),
-            ("repo_id", "4d2a9f0c7b1e6a3d8c5f2e9b0a7d4c1f"),
-            ("schema_version", &schema),
-            ("scip_range_form", "end_exclusive"),
-            ("symbols_fts_version", "1"),
-        ],
-    )
-    .unwrap();
-    write::rebuild_fts(&conn).unwrap();
-    write::finish(&conn).unwrap();
-    drop(conn);
     let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.home().join("keys")).unwrap());
+    let name = "architecture".repeat(20_000);
+    import_symbol(&store, &commit, (key, &name, "BudgetSymbol", "budget.go"));
     let ctx = WriteCtx::new(WorkspaceId::default(), Actor::Agent);
     let remembered = |node| match store.remember(node, &[], &ctx).unwrap() {
         RememberOutcome::Created(node) | RememberOutcome::Existing { node, .. } => {
@@ -152,29 +126,21 @@ fn admitted_symbol_source_drops_once_over_budget_and_forced_run_keeps_it() {
     let mut engine = kaban_core::config::EngineConfig::default();
     engine.link.default = "gazetteer".into();
     engine.gazetteer.max_automaton_mb = 1;
-    let api = Arc::new(
-        KabanApi::with_config(
-            store.clone(),
-            Policy::from_file(
-                Policy::parse(b"defaults: {max_field_chars: 1000000}\n").unwrap(),
-                "symbol-budget".into(),
-            )
-            .unwrap(),
-            store.signer(),
-            ApiConfig {
-                engine: Arc::new(engine),
-                repo: Some("fixture".into()),
-                repo_root: Some(root.clone()),
-                ..Default::default()
-            },
+    let api = Arc::new(KabanApi::with_config(
+        store.clone(),
+        Policy::from_file(
+            Policy::parse(b"defaults: {max_field_chars: 1000000}\n").unwrap(),
+            "symbol-budget".into(),
         )
-        .with_snapshot_provider(dir.clone(), Arc::new(DiscoverProvider::new(dir))),
-    );
-    api.with_current_snapshot(|resolved| {
-        assert_eq!(resolved, Some(commit.as_str()));
-        Ok::<_, kaban_core::StoreError>(())
-    })
-    .unwrap();
+        .unwrap(),
+        store.signer(),
+        ApiConfig {
+            engine: Arc::new(engine),
+            repo: Some("fixture".into()),
+            repo_root: Some(root.clone()),
+            ..Default::default()
+        },
+    ));
     std::fs::write(
         root.join("note.md"),
         "Public Cart Architecture uses BudgetSymbol.",
@@ -303,30 +269,21 @@ fn link_modes_are_accepted_and_invalid_mode_is_refused() {
 fn split_symbol_alias_requires_a_distinctive_part_in_the_document_corpus() {
     use kaban_core::config::Gazetteer;
     use kaban_core::{
-        Actor, MemoryStore, Method, NewNode, NodeId, RememberOutcome, SnapshotAttach, WorkspaceId,
-        WriteCtx,
+        Actor, MemoryStore, Method, NewNode, NodeId, RememberOutcome, WorkspaceId, WriteCtx,
     };
-    use kaban_ingest::{SnapshotSource, build_dictionary, find_mentions};
+    use kaban_ingest::{build_dictionary, find_mentions};
     use kaban_policy::Policy;
     use kaban_store_sqlite::SqliteStore;
     use serde_json::json;
+    const RENAMED_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#CreateFile().";
 
     let scratch = Scratch::new("symbol-gazetteer", "frequency");
     let store = SqliteStore::open(&scratch.db(), &scratch.home().join("keys")).unwrap();
-    let fixture = cg_fixture::build(
-        &scratch.0,
-        cg_fixture::Variant::AferoRenamed,
-        cg_fixture::AFERO_COMMIT,
+    import_symbol(
+        &store,
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        (RENAMED_KEY, "CreateFile", "Method", "memmap.go"),
     );
-    let uri = kaban_codegraph::validate_for_attach(&fixture.path).unwrap();
-    store
-        .attach_snapshot(&SnapshotAttach::from_admitted(
-            uri.as_sql_param().to_owned(),
-            fixture.commit.clone(),
-            uri.schema_version(),
-            format!("{:?}", uri.generation()),
-        ))
-        .unwrap();
     let workspace = WorkspaceId::default();
     let ctx = WriteCtx::new(workspace.clone(), Actor::Agent);
     let remember = |kind: &str, text: &str, props| {
@@ -354,20 +311,12 @@ fn split_symbol_alias_requires_a_distinctive_part_in_the_document_corpus() {
             json!({"status": "ok", "chunk_ids": [chunk.as_str()]}),
         );
     }
-    let symbol = remember(
-        "CodeRef",
-        "Source anchor",
-        json!({"symbol": cg_fixture::AFERO_RENAMED_KEY}),
-    );
+    let symbol = remember("CodeRef", "Source anchor", json!({"symbol": RENAMED_KEY}));
     let authored = remember("Fact", "Editor action", json!({"aliases": ["Create File"]}));
-    let snapshot = SnapshotSource {
-        commit: fixture.commit,
-    };
     let dictionary = |cutoff| {
         build_dictionary(
             &store,
             &workspace,
-            Some(&snapshot),
             &Policy::empty(),
             &Gazetteer {
                 corpus_freq_cutoff: cutoff,

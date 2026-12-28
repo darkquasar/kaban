@@ -1,10 +1,7 @@
 //! Policy-gated run-local gazetteer. Never reads SQL or writes ABOUT edges.
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use kaban_core::config::Gazetteer;
-use kaban_core::{
-    Fixed, GraphStore, Method, Node, NodeId, Op, Producer, SNAPSHOT_SYMBOL_PAGE, SymbolPage,
-    WorkspaceId, WriteBatch,
-};
+use kaban_core::{Fixed, GraphStore, Method, Node, NodeId, Op, Producer, WorkspaceId, WriteBatch};
 use kaban_policy::{Policy, norm_term, norm_with_offsets};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,17 +21,10 @@ pub enum DictSource {
     PathPrefixes,
     /// Code reference paths.
     CodeRefPaths,
-    /// Symbols paged from an admitted snapshot.
+    /// The imported `Symbol` rows of the anchored keys.
     V4Symbols,
     /// Explicit record identifiers.
     Ids,
-}
-
-/// An attached admitted snapshot. No URI or connection crosses into ingest.
-#[derive(Debug, Clone)]
-pub struct SnapshotSource {
-    /// Canonical snapshot commit.
-    pub commit: String,
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +157,6 @@ fn fields(node: &Node) -> Vec<(&str, Method, DictSource)> {
 pub fn build_dictionary(
     store: &dyn GraphStore,
     workspace: &WorkspaceId,
-    snapshot: Option<&SnapshotSource>,
     policy: &Policy,
     cfg: &Gazetteer,
 ) -> Result<Dictionary, crate::IngestError> {
@@ -202,7 +191,9 @@ pub fn build_dictionary(
     for kind in store
         .schema()?
         .into_iter()
-        .filter(|kind| kind.kind == "label")
+        // the imported code rows (`code:` kinds) are no memory titles: the symbol source below
+        // reads them for the anchored keys only (spec 11 T16)
+        .filter(|kind| kind.kind == "label" && !kind.name.starts_with("code:"))
     {
         let mut offset = 0;
         loop {
@@ -290,47 +281,39 @@ pub fn build_dictionary(
                 / f64::from(document_count)
                 > cfg.corpus_freq_cutoff
     };
-    if cfg.v4_symbols
-        && let Some(snapshot) = snapshot
-    {
-        let mut after_id = 0;
-        loop {
-            let (page, next) = store.snapshot_symbols(
-                &snapshot.commit,
-                SymbolPage {
-                    after_id,
-                    limit: SNAPSHOT_SYMBOL_PAGE,
-                },
-            )?;
-            for symbol in page {
-                if let Some(targets) = symbols.get(&symbol.key) {
-                    // A generated phrase needs at least one distinctive part. The
-                    // canonical name and other explicit aliases retain their usual policy.
-                    let split_name = admitted(policy, &symbol.name).and_then(|name| {
-                        let parts = kaban_core::ident::split_terms(&name);
-                        (parts.len() > 1
-                            && parts.iter().any(|part| !frequent(&norm_term(part, true))))
+    if cfg.v4_symbols {
+        // the imported `Symbol` row of each anchored key (spec 11 T16; TXT-04: the name's
+        // parts come from the one identifier splitter)
+        for (key, targets) in &symbols {
+            for symbol in store.find_dup_key(workspace.as_str(), key)? {
+                let text = |k: &str| symbol.props.get(k).and_then(serde_json::Value::as_str);
+                let external = symbol
+                    .props
+                    .get("external")
+                    .and_then(serde_json::Value::as_i64);
+                if symbol.kind != kaban_core::CodeKind::Symbol.stored() || external == Some(1) {
+                    continue;
+                }
+                let name = text("name").unwrap_or_default();
+                // A generated phrase needs at least one distinctive part. The
+                // canonical name and other explicit aliases retain their usual policy.
+                let split_name = admitted(policy, name).and_then(|name| {
+                    let parts = kaban_core::ident::split_terms(&name);
+                    (parts.len() > 1 && parts.iter().any(|part| !frequent(&norm_term(part, true))))
                         .then(|| parts.join(" "))
-                    });
-                    for target in targets {
-                        for raw in [
-                            &symbol.name,
-                            &symbol.label,
-                            &symbol.path,
-                            &symbol.ident_terms,
-                        ] {
-                            insert(raw, target, Method::Symbol, DictSource::V4Symbols);
-                        }
-                        if let Some(alias) = &split_name {
-                            insert(alias, target, Method::Symbol, DictSource::V4Symbols);
-                        }
+                });
+                for target in targets {
+                    for raw in [Some(name), text("label"), text("path")]
+                        .into_iter()
+                        .flatten()
+                    {
+                        insert(raw, target, Method::Symbol, DictSource::V4Symbols);
+                    }
+                    if let Some(alias) = &split_name {
+                        insert(alias, target, Method::Symbol, DictSource::V4Symbols);
                     }
                 }
             }
-            let Some(next) = next else {
-                break;
-            };
-            after_id = next;
         }
     }
     let patterns: Vec<Pattern> = patterns

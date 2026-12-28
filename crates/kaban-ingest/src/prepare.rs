@@ -655,15 +655,11 @@ impl Preparer for DocumentPreparer {
             });
         }
         let mut dropped = Vec::new();
-        let dictionary = self.api.with_current_snapshot(|commit| {
-            let snapshot = commit.map(|commit| crate::SnapshotSource {
-                commit: commit.to_owned(),
-            });
+        let dictionary = {
             let cfg = &self.api.engine().gazetteer;
             let mut dictionary = crate::build_dictionary(
                 self.store.as_ref(),
                 self.api.workspace(),
-                snapshot.as_ref(),
                 &self.policy(),
                 cfg,
             )?;
@@ -691,7 +687,6 @@ impl Preparer for DocumentPreparer {
                 dictionary = crate::build_dictionary(
                     self.store.as_ref(),
                     self.api.workspace(),
-                    snapshot.as_ref(),
                     &self.policy(),
                     &kaban_core::config::Gazetteer {
                         v4_symbols: false,
@@ -716,8 +711,8 @@ impl Preparer for DocumentPreparer {
                 .telemetry
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(telemetry);
-            Ok::<_, IngestError>((!skipped).then_some(dictionary))
-        })?;
+            (!skipped).then_some(dictionary)
+        };
         let digest = if dictionary.is_some() {
             "per-document"
         } else {

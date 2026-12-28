@@ -22,7 +22,7 @@ use crate::anchors;
 use crate::catalog::Catalog;
 use crate::catalog::class::ExtentClass;
 use crate::changelog;
-use crate::connection::{CgRead, LiveGuard, NoFileBacking, prepare_database_files};
+use crate::connection::{LiveGuard, prepare_database_files};
 use crate::connection::{database_file_modes, open_existing_as_is};
 use crate::doctor;
 use crate::edge_write::{self, EdgeWrite};
@@ -35,6 +35,7 @@ use crate::session;
 use crate::sql_error::SqlResultExt;
 use crate::tantivy::{Attached, SharedConnection};
 use crate::traverse;
+use kaban_core::AnchorPredicates;
 use kaban_core::config::CatalogCfg;
 use kaban_core::query_budget::QueryBudget;
 use kaban_core::text_index::{Searched, TextIndex, TextQuery, TextSnapshot};
@@ -46,7 +47,6 @@ use kaban_core::{
     SessionStore, StoreError, TraverseQuery, TraverseResult, TypeDef, WorkspaceId, WriteBatch,
     WriteCtx, new_id, now_iso,
 };
-use kaban_core::{AnchorPredicates, SnapshotAttach, SnapshotSymbol, SymbolPage};
 use kaban_core::{
     DatabaseFileModes, DocumentIndexSummary, FailedDocumentRow, MaintenanceOutcome,
     StoreCapabilities,
@@ -154,10 +154,6 @@ pub struct SqliteStore {
     rules: RwLock<Arc<RuleSet>>,
     /// The recall configuration this store ranks under.
     recall: kaban_core::config::Recall,
-    /// The dedicated read connection the code-graph snapshot is attached on (CG-JOIN v1 §2
-    /// SO-4; E2.6): opened lazily by the first `attach_snapshot`, closed by `detach_snapshot`
-    /// and at drop (declared before `_live`, so it closes before the registration goes).
-    cg_read: Mutex<Option<CgRead>>,
     /// The database file, `None` for an in-memory store (which has no second connection to
     /// open and refuses an attach).
     path: Option<std::path::PathBuf>,
@@ -270,56 +266,6 @@ impl SqliteStore {
         if let Some(index) = self.text_index.tantivy() {
             index.configure(self.ontology(), self.recall_config());
         }
-    }
-
-    pub(crate) fn cg_read(&self) -> std::sync::MutexGuard<'_, Option<CgRead>> {
-        self.cg_read
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The schema names of `PRAGMA database_list` on the main connection and on the dedicated
-    /// read connection (empty when it was never opened or was closed): the diagnostic behind
-    /// CG-JOIN v1 §11 `attach_is_read_only` ("the main connection has no `cg` schema") and
-    /// `why_symbol_too_new` ("nothing attached").
-    ///
-    /// # Errors
-    /// Backend errors.
-    pub fn attached_schemas(&self) -> Result<(Vec<String>, Vec<String>)> {
-        fn names(conn: &Connection) -> Result<Vec<String>> {
-            let mut st = conn.prepare("PRAGMA database_list").sql()?;
-            let rows = st
-                .query_map([], |r| r.get::<_, String>(1))
-                .sql()?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .sql()?;
-            Ok(rows)
-        }
-        let main = names(&self.lock())?;
-        let read = match self.cg_read().as_ref() {
-            Some(cg) => names(cg.conn())?,
-            None => Vec::new(),
-        };
-        Ok((main, read))
-    }
-
-    /// Conformance seam of CG-JOIN v1 §11 `attach_is_read_only`: run one statement on the
-    /// dedicated read connection and return its change count. The connection is read-only by
-    /// its open flags and the attached snapshot by its URI, so nothing can be written through
-    /// here whatever the statement; a store that never attached has no read connection and
-    /// refuses with the fixed `Backend` class.
-    ///
-    /// # Errors
-    /// Backend errors (a write attempt among them).
-    #[doc(hidden)]
-    pub fn cg_read_execute(&self, sql: &str) -> Result<usize> {
-        let slot = self.cg_read();
-        let Some(cg) = slot.as_ref() else {
-            return Err(StoreError::Backend {
-                source: kaban_core::BackendSource::new(NoFileBacking),
-            });
-        };
-        cg.conn().execute(sql, []).sql()
     }
 
     /// Stable database identity (`UUIDv7` in `index_meta`, created at first open); names the
@@ -882,7 +828,6 @@ impl SqliteStore {
             ontology,
             rules: RwLock::new(RuleSet::shipped()),
             recall,
-            cg_read: Mutex::new(None),
             path: path.map(Path::to_path_buf),
             _live: live,
         }
@@ -1304,41 +1249,8 @@ impl MemoryStore for SqliteStore {
         }
         Ok(out)
     }
-    // CG-JOIN v1 §2 and §7 (engine-plan E2.6): the attach lives on the dedicated read
-    // connection (`CgRead`), every `cg` statement in `anchors.rs`; `coderefs_by_symbol` reads
-    // `node_anchor` on the main connection (no `cg` in it).
-    fn attach_snapshot(&self, attach: &SnapshotAttach) -> Result<()> {
-        let mut slot = self.cg_read();
-        if let Some(cg) = slot.as_mut() {
-            return cg.ensure(attach);
-        }
-        let Some(path) = self.path.as_deref() else {
-            return Err(StoreError::Backend {
-                source: kaban_core::BackendSource::new(NoFileBacking),
-            });
-        };
-        slot.insert(CgRead::open(path)?).ensure(attach)
-    }
-    fn detach_snapshot(&self) -> Result<()> {
-        let mut slot = self.cg_read();
-        if let Some(mut cg) = slot.take() {
-            cg.detach()?;
-        }
-        Ok(())
-    }
     fn coderefs_by_symbol(&self, p: &AnchorPredicates<'_>, key: &str) -> Result<Vec<Node>> {
         anchors::coderefs_by_symbol(&self.lock(), p, key)
-    }
-    fn snapshot_symbols(
-        &self,
-        commit: &str,
-        page: SymbolPage,
-    ) -> Result<(Vec<SnapshotSymbol>, Option<i64>)> {
-        let slot = self.cg_read();
-        let Some(cg) = slot.as_ref() else {
-            return Err(StoreError::SnapshotMismatch);
-        };
-        anchors::snapshot_symbols(cg, commit, page)
     }
     fn stats(&self, workspace_id: Option<&str>) -> Result<Value> {
         let conn = self.lock();

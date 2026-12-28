@@ -20,12 +20,9 @@
 //! (`remove`): a hidden pointer must never join v4's snapshot; an archived record keeps its
 //! rows (reachable on request, as the backfill's `ANCHORED` set).
 
-use crate::connection::CgRead;
 use crate::rows::{NODE_COLS, row_node};
 use crate::sql_error::SqlResultExt;
-use kaban_core::{
-    AnchorPredicates, Node, Result, SnapshotSymbol, StoreError, SymbolPage, WorkspaceFilter,
-};
+use kaban_core::{AnchorPredicates, Node, Result, WorkspaceFilter};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -205,7 +202,7 @@ pub(crate) fn coderefs_by_symbol(
     // `node_anchor_key(anchor_kind, key, workspace_id)` (0004:111) and reaches each `node` row
     // by rowid. A plain `JOIN` on a store without `sqlite_stat1` (the store never runs
     // `ANALYZE`) was planned from `node_kind` and read every active `CodeRef` (G1-F10, the
-    // CG5.3 stop; E2.6c). Same rows, same order. `tests/attach.rs` `CODEREFS_BY_SYMBOL_SHAPE`
+    // CG5.3 stop; E2.6c). Same rows, same order. `tests/anchors.rs` `CODEREFS_BY_SYMBOL_SHAPE`
     // mirrors this statement after the `SELECT` list (the `commit: None`, `Only(ws)` case: no
     // scope clause) for `coderefs_by_symbol_uses_the_anchor_index`; a change here changes both.
     let sql = format!(
@@ -221,56 +218,6 @@ pub(crate) fn coderefs_by_symbol(
         .collect::<rusqlite::Result<Vec<Node>>>()
         .sql()?;
     Ok(rows)
-}
-
-/// `MemoryStore::snapshot_symbols` (CG-JOIN v1 §7, SO-10; E2.6) on the dedicated read
-/// connection: one page of `cg.symbols` (`kind = 'symbol' AND external = 0`) joined with
-/// `cg.files(path)`, by id after `page.after_id`; the next `after_id` when the page was full.
-/// Only the stable columns of §8 are read. The statement is prepared uncached so it is
-/// finalised before any later `DETACH`.
-pub(crate) fn snapshot_symbols(
-    cg: &CgRead,
-    commit: &str,
-    page: SymbolPage,
-) -> Result<(Vec<SnapshotSymbol>, Option<i64>)> {
-    if cg.attached_commit() != Some(commit) {
-        return Err(StoreError::SnapshotMismatch);
-    }
-    if page.limit == 0 {
-        return Ok((Vec::new(), None));
-    }
-    let mut st = cg
-        .conn()
-        .prepare(
-            "SELECT s.id, s.key, s.name, s.label, f.path, s.ident_terms \
-             FROM cg.symbols s JOIN cg.files f ON f.id = s.file_id \
-             WHERE s.kind = 'symbol' AND s.external = 0 AND s.id > ?1 \
-             ORDER BY s.id LIMIT ?2",
-        )
-        .sql()?;
-    let rows = st
-        .query_map(params![page.after_id, i64::from(page.limit)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                SnapshotSymbol {
-                    key: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    name: r.get(2)?,
-                    label: r.get(3)?,
-                    path: r.get(4)?,
-                    ident_terms: r.get(5)?,
-                },
-            ))
-        })
-        .sql()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .sql()?;
-    let full = rows.len() == page.limit as usize;
-    let next = if full {
-        rows.last().map(|(id, _)| *id)
-    } else {
-        None
-    };
-    Ok((rows.into_iter().map(|(_, s)| s).collect(), next))
 }
 
 #[cfg(test)]

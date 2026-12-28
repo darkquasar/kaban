@@ -323,7 +323,11 @@ pub(crate) fn decode_members(bytes: &[u8]) -> Result<impl Iterator<Item = LocalI
 /// A [`SYMBOL`] fact: the name's length, the name, the label.
 fn encode_symbol(name: &str, label: &str) -> Result<Vec<u8>> {
     let len = u32::try_from(name.len()).map_err(|_| CodeRefused::TooLarge)?;
-    let mut out = Vec::with_capacity(5 + name.len() + label.len());
+    let mut out = buffer(
+        5_u64
+            .checked_add(name.len() as u64)
+            .and_then(|n| n.checked_add(label.len() as u64)),
+    )?;
     out.push(FACT_VERSION);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(name.as_bytes());

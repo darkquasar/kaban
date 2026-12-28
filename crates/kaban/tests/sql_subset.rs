@@ -31,14 +31,16 @@ struct VirtualTable {
     table: &'static str,
 }
 
-/// The virtual tables that exist today, frozen (spec 05 SS-24): the SQLite adapter's
-/// `node_fts` in the three historical migrations that (re)create it (retired by 0011, spec 05
-/// SS-16, together with the runtime `node_fts_tri` no source creates any more), and
-/// `kaban-codegraph`'s `symbols_fts`. All are FTS5. A new virtual table is a new named line
-/// here, and only an FTS5 table of the SQLite adapter (its sources or its migrations) may be
-/// added. No `WITHOUT ROWID` and no production `WITH RECURSIVE` exist today, so those two
-/// rules have no allowance at all.
-const VIRTUAL_TABLES: [VirtualTable; 4] = [
+/// The virtual tables of the frozen historical migrations (spec 05 SS-24): the SQLite
+/// adapter's `node_fts` (retired by 0011, spec 05 SS-16, together with the runtime
+/// `node_fts_tri` no source creates any more). All are FTS5. `kaban-codegraph`'s
+/// `symbols_fts` went with the code DB snapshots (spec 11 T16): code reads are kaban-owned
+/// table functions at the statement's view, which supersede SS-24's virtual-table allowance
+/// for them, so no source outside the adapter may declare one. A new virtual table is a new
+/// named line here, and only an FTS5 table of the SQLite adapter (its sources or its
+/// migrations) may be added. No `WITHOUT ROWID` and no production `WITH RECURSIVE` exist
+/// today, so those two rules have no allowance at all.
+const VIRTUAL_TABLES: [VirtualTable; 3] = [
     VirtualTable {
         path: "crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql",
         table: "node_fts",
@@ -50,10 +52,6 @@ const VIRTUAL_TABLES: [VirtualTable; 4] = [
     VirtualTable {
         path: "crates/kaban-store-sqlite/migrations/0005_fts_kind.sql",
         table: "node_fts",
-    },
-    VirtualTable {
-        path: "crates/kaban-codegraph/src/schema.rs",
-        table: "symbols_fts",
     },
 ];
 
@@ -576,17 +574,6 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
         ],
         "two declarations on one line are two judgements; the module is the declaration's own"
     );
-    let codegraph = Path::new("crates/kaban-codegraph/src/schema.rs");
-    assert_eq!(
-        violations(
-            codegraph,
-            "\"CREATE VIRTUAL TABLE symbols_fts USING fts5(name, key);\"\n\"CREATE VIRTUAL TABLE symbols_tri USING fts5(name);\"\n"
-        ),
-        [
-            "crates/kaban-codegraph/src/schema.rs:2: VIRTUAL TABLE: \"CREATE VIRTUAL TABLE symbols_tri USING fts5(name);\""
-        ],
-        "codegraph keeps symbols_fts and gains nothing else"
-    );
     assert_eq!(
         violations(
             Path::new("crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql"),
@@ -595,11 +582,10 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
         Vec::<String>::new(),
         "a frozen historical migration keeps its node_fts"
     );
-    // the allowlist itself stays narrow: FTS5 in the adapter, plus codegraph's symbols_fts
+    // the allowlist itself stays narrow: FTS5 in the adapter only
     for a in &VIRTUAL_TABLES {
         assert!(
-            a.path.starts_with(ADAPTER)
-                || (a.path == "crates/kaban-codegraph/src/schema.rs" && a.table == "symbols_fts"),
+            a.path.starts_with(ADAPTER),
             "{} names a virtual table outside the SQLite adapter",
             a.path
         );
@@ -609,7 +595,6 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
     let files = sources(&root);
     for reached in [
         "crates/kaban-store-sqlite/schema.sql",
-        "crates/kaban-codegraph/src/schema.rs",
         "crates/kaban-store-sqlite/src/sqlite.rs",
     ] {
         assert!(

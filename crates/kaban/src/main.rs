@@ -5,7 +5,6 @@
 
 mod bench;
 mod cli;
-mod codegraph;
 mod lease_keeper;
 mod mcp;
 mod scrub;
@@ -375,25 +374,13 @@ enum OpenMode {
     Inspect,
 }
 
-/// Assemble the service: the code-graph provider (its key read, never
-/// created; a loose key is a config error before the store is opened), the store with its key
-/// and the bound workspace.
+/// Assemble the service: the store with its key and the bound workspace.
 fn open_api(
     cli: Cli,
     policy: kaban_policy::Policy,
     mode: OpenMode,
 ) -> Result<kaban_api::KabanApi, OpenError> {
     let home = kaban_home().map_err(OpenError::Other)?;
-    // the code side of the join (stage1-plan CG5.2, G1-F8, G1-S7): the only place a provider
-    // is built; hooks (`assemble_api` callers) never get one
-    let cwd = std::env::current_dir().map_err(|e| OpenError::Other(e.into()))?;
-    let codegraph = codegraph::wire(
-        &home,
-        repo_root(&cwd).as_deref(),
-        &policy,
-        &kaban_api::GitRunner::default(),
-    )
-    .map_err(|e| OpenError::Config(e.into()))?;
     let keys_dir = home.join("keys");
     // the one engine configuration, loaded before the store so its `[er]` section reaches the
     // store's startup seam (E2.10 boundary review BR-7): an invalid section is a config error
@@ -412,10 +399,6 @@ fn open_api(
     let store = Arc::new(store);
     let catalog = Arc::new(cli::compact::StoreCatalog(Arc::clone(&store)));
     let api = assemble_api_with(cli, policy, store, engine)?.with_catalog(catalog);
-    let api = match codegraph {
-        Some(wiring) => api.with_snapshot_provider(wiring.dir, wiring.provider),
-        None => api,
-    };
     // the startup ontology load (engine-spec EN-F2): `.kaban/ontology/*.yaml` of the enclosing
     // repository in sorted path order; hooks (`assemble_api` callers) skip it, as they never
     // create or migrate anything either
