@@ -92,7 +92,8 @@ allowlist, the scratch quotas, the deadline and the output caps still apply.
 ### Inputs the runs are given
 
 There is no cache flag. What a run may read beyond the checkout is admitted by its
-language and recorded in the snapshot's `resources` meta row (`status` prints it):
+language and recorded in the snapshot's `resources` meta row (the `index` report's
+`resources` key shows it):
 
 - `toolchain`: the admitted toolchain root (Go, Node, the Rust sysroot), read-only.
 - `modcache`: the Go module cache (`GOMODCACHE`, else `$HOME/go/pkg/mod`),

@@ -20,9 +20,9 @@
 - `kaban compact` retention always keeps the code layers of commits a ref or worktree
   points at. When the repository's refs cannot be read, retention is skipped for that
   pass and the report's `retention_skipped` key says why.
-- A code import reserves its whole memory need up front against
-  `catalog.maintenance_memory_mib` (default 1 GiB, at most half the physical memory) and
-  imports nothing when it does not fit. Larger repositories (about 500,000 lines of Go) need a larger value.
+- A code import reserves memory against `catalog.maintenance_memory_mib` (default 1 GiB,
+  at most half the physical memory) by row lifetime and imports nothing when a reservation
+  does not fit. Larger repositories (about 500,000 lines of Go) need a larger value.
 - A code import runs under its own deadline, `catalog.code_import_deadline_ms` (default
   five minutes), separate from `catalog.maintenance_deadline_ms`; `kaban-index` prints
   the import's size and that limit before it starts, and a refusal names the key.
