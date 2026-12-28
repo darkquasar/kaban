@@ -657,11 +657,12 @@ impl Preparer for DocumentPreparer {
         let mut dropped = Vec::new();
         let dictionary = {
             let cfg = &self.api.engine().gazetteer;
-            let mut dictionary = crate::build_dictionary(
+            let mut dictionary = crate::build_dictionary_at(
                 self.store.as_ref(),
                 self.api.workspace(),
                 &self.policy(),
                 cfg,
+                Some(&self.api),
             )?;
             let budget = kaban_api::producers::budgets(
                 self.api.engine(),
