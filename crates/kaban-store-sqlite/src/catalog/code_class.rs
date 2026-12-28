@@ -1273,8 +1273,10 @@ fn row(node: &CodeNode, first_seen: &str) -> NewNode {
     put("path", node.path.as_deref());
     put("first_seen", Some(first_seen));
     put("name", Some(&node.name));
-    if node.kind == CodeKind::Symbol {
+    if node.kind != CodeKind::File {
         put("label", Some(&node.label));
+    }
+    if node.kind == CodeKind::Symbol {
         put("signature", node.signature.as_deref());
         put("doc", node.doc.as_deref());
         props.insert("external".into(), i64::from(node.external).into());
