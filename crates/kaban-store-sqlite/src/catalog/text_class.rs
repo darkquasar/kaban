@@ -174,10 +174,13 @@ impl IndexClass for TextClass {
     fn purge(
         &self,
         pin: &Pin,
-        extent: &ExtentRef,
+        extents: &[ExtentRef],
         rids: &[i64],
         budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
+        let [extent] = extents else {
+            return Ok(None);
+        };
         let (tier, _tier) = read_tiers(pin, &[extent], budget)?;
         kaban_index_tantivy::merge(&tier, rids, None, budget)
     }

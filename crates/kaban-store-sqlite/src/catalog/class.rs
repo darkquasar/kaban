@@ -121,15 +121,16 @@ pub(crate) trait IndexClass: Send + Sync {
         extents: &[ExtentRef],
         budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>>;
-    /// Rewrite the pinned extent `extent` without the records of `rids` (explicit omission,
-    /// spec 11 7.8); `None` when it holds none of them.
+    /// Rewrite the pinned run `extents` (oldest first) as one extent without the records of
+    /// `rids` (explicit omission, spec 11 7.8): one extent, or a code view's whole run from its
+    /// base (its extents are shared at other depths); `None` when it holds none of them.
     ///
     /// # Errors
     /// The budget's refusal; read or encode failures.
     fn purge(
         &self,
         pin: &Pin,
-        extent: &ExtentRef,
+        extents: &[ExtentRef],
         rids: &[i64],
         budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>>;

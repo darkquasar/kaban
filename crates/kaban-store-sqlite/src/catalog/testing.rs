@@ -809,10 +809,13 @@ impl IndexClass for EdgeSediment {
     fn purge(
         &self,
         pin: &Pin,
-        extent: &ExtentRef,
+        extents: &[ExtentRef],
         rids: &[i64],
         budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
+        let [extent] = extents else {
+            return Ok(None);
+        };
         let bytes = pin.bytes(extent)?;
         let _held = budget
             .reserve(bytes.len() as u64)

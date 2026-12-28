@@ -674,7 +674,9 @@ impl Catalog {
     /// Purge `rids` from every class (spec 11 7.8: explicit omission): claim every live extent
     /// of the class in any view, ask the class to rewrite each one without them, publish the
     /// rewrites in place of the old extents in every chain that holds them (one switch per
-    /// class), retire the old ones, then reclaim. A class whose claim or switch is refused, or
+    /// class), retire the old ones, then reclaim. A code view's run from its base is rewritten
+    /// as one and switches alone, as its fold does (`fold_view`): its extents are shared at
+    /// other depths, and a replaced one dies once no view holds it. A class whose claim or switch is refused, or
     /// whose rewrite its budget refuses, is reported skipped: the caller purges again.
     ///
     /// The purge first waits for every compaction pass in flight, in any process
@@ -692,9 +694,34 @@ impl Catalog {
             let budget = self.maintenance_budget();
             let pinned = self.pin_every_view(&step(conn), budget)?;
             for class in self.classes() {
+                // each run to rewrite, whether it is a code view's from its base, and the views
+                // that switch it
+                let mut runs: Vec<(Vec<ExtentRef>, bool, Vec<usize>)> = Vec::new();
+                for (at, v) in pinned.views.iter().enumerate() {
+                    let own: Vec<ExtentRef> = v
+                        .chain()
+                        .iter()
+                        .filter(|e| class.classes().contains(&e.class))
+                        .cloned()
+                        .collect();
+                    let from_base = own
+                        .first()
+                        .is_some_and(|e| e.class == ExtentClass::CodeBase);
+                    let split = if from_base {
+                        vec![own]
+                    } else {
+                        own.into_iter().map(|e| vec![e]).collect()
+                    };
+                    for run in split {
+                        match runs.iter_mut().find(|(r, ..)| *r == run) {
+                            Some((.., views)) => views.push(at),
+                            None => runs.push((run, from_base, vec![at])),
+                        }
+                    }
+                }
                 let mut extents: Vec<ExtentRef> = Vec::new();
-                for e in pinned.views.iter().flat_map(|v| v.chain()) {
-                    if class.classes().contains(&e.class) && !extents.contains(e) {
+                for e in runs.iter().flat_map(|(run, ..)| run) {
+                    if !extents.contains(e) {
                         extents.push(e.clone());
                     }
                 }
@@ -714,23 +741,27 @@ impl Catalog {
                     let mut retired = Vec::new();
                     // each output stays charged while the pass holds it
                     let mut held = Vec::new();
-                    for e in &unit.extents {
-                        let Some(bytes) = class.purge(&pinned.pin, e, rids, work)? else {
+                    for (run, from_base, holders) in &runs {
+                        let Some(bytes) = class.purge(&pinned.pin, run, rids, work)? else {
                             continue;
                         };
                         held.push(
                             work.reserve(bytes.len() as u64)
                                 .map_err(StoreError::BudgetExceeded)?,
                         );
-                        for view in pinned.views.iter().filter(|v| v.chain().contains(e)) {
+                        let replaced: Vec<ExtentId> = run.iter().map(|e| e.id).collect();
+                        for &at in holders {
                             views.push(ViewSwitch {
-                                view: view_name(view)?,
-                                replaced: vec![e.id],
+                                view: view_name(&pinned.views[at])?,
+                                replaced: replaced.clone(),
                                 added: vec![added.len()],
                             });
                         }
-                        added.push((e.class, bytes));
-                        retired.push(e.id);
+                        // the rewrite takes the class of its oldest input (a base stays a base)
+                        added.push((run[0].class, bytes));
+                        if !from_base {
+                            retired.extend(replaced);
+                        }
                     }
                     Ok((!added.is_empty()).then_some(Planned {
                         added,

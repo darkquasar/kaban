@@ -66,7 +66,7 @@ const ENGINE_BYTES_PER_RECORD: u64 = 300;
 
 /// Reserve the engine's working set for `records` on `budget`, before the engine runs: a fold
 /// or build that does not fit is refused by the budget instead of outgrowing it.
-fn reserve_engine(budget: &QueryBudget, records: u64) -> Result<BudgetLease> {
+pub(crate) fn reserve_engine(budget: &QueryBudget, records: u64) -> Result<BudgetLease> {
     budget
         .reserve(records.saturating_mul(ENGINE_BYTES_PER_RECORD))
         .map_err(budget_exceeded)
@@ -390,10 +390,13 @@ impl IndexClass for GraphClass {
     fn purge(
         &self,
         pin: &Pin,
-        extent: &ExtentRef,
+        extents: &[ExtentRef],
         rids: &[i64],
         budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
+        let [extent] = extents else {
+            return Ok(None);
+        };
         let chain = read::main_chain(pin)?;
         let Some(at) = chain.iter().position(|e| e == extent) else {
             return Ok(None);

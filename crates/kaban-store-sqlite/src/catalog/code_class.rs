@@ -39,16 +39,17 @@ use kaban_core::{
     Result, StoreError, ViewName,
 };
 use kaban_index_graph::{
-    Attr, Direction, EdgeOp, FactOp, LocalId, NodeOp, OpKind, Records, RelId, RelSelection, View,
-    build_base, seal,
+    Attr, Base, Direction, EdgeOp, FactOp, Layer, LocalId, NodeOp, OpKind, PreparedSediment,
+    Records, RelId, RelSelection, View, build_base, fold, seal,
 };
 use rusqlite::{Connection, OptionalExtension};
+use tantivy::directory::OwnedBytes;
 
 use super::Catalog;
 use super::capture::BatchChanges;
 use super::class::{ExtentClass, IndexClass};
 use super::commit::{Stage, Txn};
-use super::graph_class::{fold_run, graph_error, load_view};
+use super::graph_class::{fold_run, graph_error, load_view, reserve_engine};
 use super::pin::Pin;
 use super::pins::MaintenanceHold;
 use super::tables::{ExtentId, ExtentRef, SedimentRow, uint};
@@ -1412,6 +1413,85 @@ fn diff(
     Ok(r)
 }
 
+/// The fact rewrites that scrub the purged nodes `omit` (sorted) from the kept nodes of `view`
+/// (Q10): each [`OCCURRENCES`] and [`MEMBERS`] fact that names one, rewritten by
+/// [`scrub_fact`], its bytes held on `budget` (the leases) until the fold has run.
+fn scrub(
+    view: &View<'_>,
+    omit: &[LocalId],
+    budget: &QueryBudget,
+) -> Result<(Records, Vec<BudgetLease>)> {
+    let mut records = Records::default();
+    let mut held = Vec::new();
+    for n in view.nodes(budget) {
+        let n = n.map_err(graph_error)?;
+        if omit.binary_search(&n).is_ok() {
+            continue;
+        }
+        for key in [OCCURRENCES, MEMBERS] {
+            let Some(fact) = view.fact(n, key) else {
+                continue;
+            };
+            if let Some(payload) = scrub_fact(key, fact, omit)? {
+                held.push(budget.reserve(payload.len() as u64)?);
+                records.facts.push(FactOp {
+                    node: n,
+                    key,
+                    kind: OpKind::Add,
+                    payload,
+                });
+            }
+        }
+    }
+    Ok((records, held))
+}
+
+/// `fact`, an [`OCCURRENCES`] or a [`MEMBERS`] fact, without the purged nodes `omit` (sorted):
+/// an occurrence in a purged file is dropped and one a purged node encloses loses its
+/// enclosing node; a purged member is dropped. `None` when it names none of them.
+///
+/// # Errors
+/// [`CodeRefused::FactFormat`] for a fact of another version or length.
+fn scrub_fact(key: u8, fact: &[u8], omit: &[LocalId]) -> Result<Option<Vec<u8>>> {
+    // the fact validated: its version, its count, then `width` bytes an entry
+    let (width, enclosing) = if key == OCCURRENCES {
+        let _valid = Occurrence::decode_all(fact)?;
+        (Occurrence::BYTES, Some(24))
+    } else {
+        let _valid = decode_members(fact)?;
+        (4, None)
+    };
+    let entries = fact.get(5..).unwrap_or_default().chunks_exact(width);
+    let gone = |entry: &[u8], at: usize| omit.binary_search(&LocalId(word(entry, at))).is_ok();
+    if !entries
+        .clone()
+        .any(|e| gone(e, 0) || enclosing.is_some_and(|at| gone(e, at)))
+    {
+        return Ok(None);
+    }
+    let mut out = buffer(Some(fact.len() as u64))?;
+    out.push(FACT_VERSION);
+    out.extend_from_slice(&[0; 4]);
+    let mut count = 0_u32;
+    for e in entries {
+        if gone(e, 0) {
+            continue;
+        }
+        let start = out.len();
+        out.extend_from_slice(e);
+        if let Some(at) = enclosing.filter(|&at| gone(e, at))
+            && let Some(slot) = out.get_mut(start + at..start + at + 4)
+        {
+            slot.fill(0);
+        }
+        count += 1;
+    }
+    if let Some(slot) = out.get_mut(1..5) {
+        slot.copy_from_slice(&count.to_le_bytes());
+    }
+    Ok(Some(out))
+}
+
 /// The chain of `view` at the pin, as extent ids in order, charged on `lease` before the copy.
 fn chain_ids(
     pin: &Pin,
@@ -1484,15 +1564,65 @@ impl IndexClass for CodeClass {
         }
         fold_run(pin, extents, budget).map(Some)
     }
-    /// Purges nothing yet (the purge work folds the views holding a purged rid).
+    /// A code view's run from its base folded into one base with `omit` = the purged `rids`
+    /// (wave 2 2.3.2), its kept nodes' occurrences and members scrubbed of them first (Q10);
+    /// `None` for a run that is not a view's from its base or names none of them.
     fn purge(
         &self,
-        _pin: &Pin,
-        _extent: &ExtentRef,
-        _rids: &[i64],
-        _budget: &QueryBudget,
+        pin: &Pin,
+        extents: &[ExtentRef],
+        rids: &[i64],
+        budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        let Some((first, rest)) = extents.split_first() else {
+            return Ok(None);
+        };
+        if first.class != ExtentClass::CodeBase {
+            return Ok(None);
+        }
+        let mut omit: Vec<LocalId> = rids
+            .iter()
+            .filter_map(|&r| u32::try_from(r).ok().map(LocalId))
+            .collect();
+        omit.sort_unstable();
+        let mut bytes = 0_u64;
+        let mut open = |e: &ExtentRef| {
+            let b = pin.bytes(e)?;
+            bytes = bytes.saturating_add(b.len() as u64);
+            Ok::<_, StoreError>(b)
+        };
+        let base = Base::open(open(first)?, budget).map_err(graph_error)?;
+        let mut layers = rest
+            .iter()
+            .map(|e| Layer::open(open(e)?, budget).map_err(graph_error))
+            .collect::<Result<Vec<_>>>()?;
+        if !omit
+            .iter()
+            .any(|&n| base.mentions(n) || layers.iter().any(|l| l.mentions(n)))
+        {
+            return Ok(None);
+        }
+        let records = base.records() + layers.iter().map(Layer::records).sum::<u64>();
+        let _engine = reserve_engine(budget, records)?;
+        let _payload = budget.reserve(bytes.saturating_mul(3))?;
+        let empty = PreparedSediment::empty();
+        let scrubbed = {
+            let view = View::new(Some(&base), &layers, &empty, budget).map_err(graph_error)?;
+            let (scrubs, _scrubbed) = scrub(&view, &omit, budget)?;
+            if scrubs.facts.is_empty() {
+                None
+            } else {
+                Some(seal(&view, &scrubs, budget).map_err(graph_error)?)
+            }
+        };
+        if let Some(layer) = scrubbed {
+            layers.push(Layer::open(OwnedBytes::new(layer), budget).map_err(graph_error)?);
+        }
+        let view = View::new(Some(&base), &layers, &empty, budget).map_err(graph_error)?;
+        budget.check()?;
+        let folded = fold(&view, &omit, Some(budget)).map_err(graph_error)?;
+        budget.check()?;
+        Ok(Some(folded))
     }
     /// Drops every live code view ([`drop_views`], PC-6): the rows hold no code facts, so each
     /// view is marked `needs_reimport` and its extents retire.

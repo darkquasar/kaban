@@ -338,7 +338,7 @@ impl IndexClass for Scripted {
     fn purge(
         &self,
         _pin: &Pin,
-        _extent: &super::tables::ExtentRef,
+        _extents: &[super::tables::ExtentRef],
         _rids: &[i64],
         _budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
