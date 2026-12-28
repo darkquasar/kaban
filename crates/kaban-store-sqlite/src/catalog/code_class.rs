@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use kaban_core::query_budget::{BudgetLease, GrowError, QueryBudget};
+use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{
     BackendSource, CodeKind, CodeLayerInput, CodeNode, CodeRange, NewNode, NodeId, Result,
     StoreError, ViewName,
@@ -49,6 +49,7 @@ use super::graph_class::{fold_run, graph_error, load_view};
 use super::pin::Pin;
 use super::pins::MaintenanceHold;
 use super::tables::{ExtentId, ExtentRef, SedimentRow, uint};
+use crate::query::charge;
 use crate::sql_error::SqlResultExt;
 
 /// The classes of the code graph's extents, layer first (`IndexClass::classes`).
@@ -405,7 +406,7 @@ impl CodeClass {
                     };
                     // charged before the copies
                     let named_len = named.map_or(0, |(n, l)| n.len() + l.len());
-                    grow(lease, kind.len() + key.len() + named_len)?;
+                    charge(lease, (kind.len() + key.len() + named_len) as u64)?;
                     Ok(Some(Prior {
                         kind: kind.to_owned(),
                         key: key.to_owned(),
@@ -443,7 +444,7 @@ impl CodeClass {
         }
         // the producer's keys never collide with the report's (`import:` is refused above)
         let pairs = input.meta.len() + report.len();
-        grow(&mut lease, pairs * size_of::<(&str, &str)>() * 2)?;
+        charge(&mut lease, (pairs * size_of::<(&str, &str)>() * 2) as u64)?;
         let meta: BTreeMap<&str, &str> = input
             .meta
             .iter()
@@ -535,7 +536,7 @@ fn report<'a>(
     let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
     let mut lease = budget.reserve(0)?;
     let Some(records) = records else {
-        grow(&mut lease, input.nodes.len() * size_of::<&str>())?;
+        charge(&mut lease, (input.nodes.len() * size_of::<&str>()) as u64)?;
         let keys: Vec<&str> = input
             .nodes
             .iter()
@@ -555,9 +556,9 @@ fn report<'a>(
         return Ok((report, lease));
     };
     // the node map, the two groupings and the key lists: a bound per node and per op
-    grow(
+    charge(
         &mut lease,
-        input.nodes.len() * 32 + records.nodes.len() * NODE_OP_REPORT_BYTES,
+        (input.nodes.len() * 32 + records.nodes.len() * NODE_OP_REPORT_BYTES) as u64,
     )?;
     let by_rid: HashMap<LocalId, &CodeNode> = input
         .nodes
@@ -569,7 +570,7 @@ fn report<'a>(
         .iter()
         .filter(|op| op.kind == OpKind::Remove)
         .count();
-    grow(&mut lease, removals * size_of::<Prior>())?;
+    charge(&mut lease, (removals * size_of::<Prior>()) as u64)?;
     let mut gone = Vec::with_capacity(removals);
     for op in records.nodes.iter().filter(|op| op.kind == OpKind::Remove) {
         budget.check()?;
@@ -627,17 +628,6 @@ fn report<'a>(
 /// (key triple, key list) and in a key list.
 const NODE_OP_REPORT_BYTES: usize = 160;
 
-/// Charge `bytes` on `lease` before the allocation they pay for.
-fn grow(lease: &mut BudgetLease, bytes: usize) -> Result<()> {
-    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-    lease
-        .grow_with(bytes, || Ok::<_, std::convert::Infallible>(()))
-        .map_err(|e| match e {
-            GrowError::Budget(e) => e.into(),
-            GrowError::Alloc(never) => match never {},
-        })
-}
-
 /// The length of `s` as JSON string content: `serde_json`'s escapes (`\"`, `\\`, the short
 /// control escapes, `\u00XX` for the other control characters) counted.
 fn escaped(s: &str) -> usize {
@@ -657,12 +647,12 @@ fn json(
     lease: &mut BudgetLease,
     write: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
 ) -> Result<String> {
-    grow(lease, estimate)?;
+    charge(lease, estimate as u64)?;
     let mut out = Vec::with_capacity(estimate);
     write(&mut out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
     })?;
-    grow(lease, out.capacity().saturating_sub(estimate))?;
+    charge(lease, (out.capacity().saturating_sub(estimate)) as u64)?;
     // serde_json writes UTF-8
     String::from_utf8(out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),

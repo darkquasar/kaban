@@ -37,7 +37,8 @@ fn exceeded(e: BudgetExceeded) -> StoreError {
         e.value,
     )
 }
-fn charge(lease: &mut BudgetLease, bytes: u64) -> Result<()> {
+/// Charge `bytes`, rounded up to an allocation, on `lease` before the allocation they pay for.
+pub(crate) fn charge(lease: &mut BudgetLease, bytes: u64) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
