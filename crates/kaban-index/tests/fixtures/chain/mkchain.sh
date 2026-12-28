@@ -33,9 +33,11 @@ PIN="0.2.7"
 version="$("$SCIP_GO" --version)"
 [ "$version" = "$PIN" ] || { echo "scip-go $version, pin $PIN" >&2; exit 4; }
 
-# Fixed scratch path: scip-go embeds project_root and argv in the index metadata.
+# Fixed scratch path: scip-go embeds project_root and argv in the index metadata, so a per-run
+# directory would change the bytes. A run claims it with an exclusive mkdir and never removes
+# another run's directory; a leftover of a killed run is removed by hand.
 scratch="/tmp/kaban-fixture-go-drivers-chain"
-rm -rf "$scratch"; mkdir -p "$scratch"
+mkdir "$scratch" || { echo "$scratch exists: another run holds it, or remove a stale one" >&2; exit 1; }
 trap 'rm -rf "$scratch"' EXIT
 repo="$scratch/go-drivers"
 cp -R "$src" "$repo"
@@ -45,6 +47,13 @@ export GIT_AUTHOR_NAME="kaban fixture" GIT_AUTHOR_EMAIL="fixture@kaban.invalid"
 export GIT_COMMITTER_NAME="kaban fixture" GIT_COMMITTER_EMAIL="fixture@kaban.invalid"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 tab="$(printf '\t')"
+# a newline in a sed replacement, as POSIX spells it (GNU and BSD sed alike)
+nl='\
+'
+edit() { # <file> <sed script>: in place without `sed -i`, whose form differs on BSD sed
+  sed "$2" "$1" > "$1.edit"
+  mv "$1.edit" "$1"
+}
 commit() { # <date> <message>
   git add -A
   GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1" git commit -q -m "$2"
@@ -55,16 +64,16 @@ git init -q -b main
 c1="$(commit 2026-10-26T08:16:02Z "C1: drivers fixture")"
 
 git mv drivers/mem.go drivers/memory.go
-sed -i "s|^${tab}_ = marker\$|${tab}_ = marker\n${tab}_ = dsn|" drivers/postgres.go
+edit drivers/postgres.go "s|^${tab}_ = marker\$|${tab}_ = marker${nl}${tab}_ = dsn|"
 grep -q "^${tab}_ = dsn\$" drivers/postgres.go
 c2="$(commit 2026-10-26T09:04:36Z "C2: rename mem.go, extend PostgresDriver.Open")"
 
-sed -i 's/MemDriver/MemoryDriver/g' drivers/memory.go
+edit drivers/memory.go 's/MemDriver/MemoryDriver/g'
 grep -q MemoryDriver drivers/memory.go
 c3="$(commit 2026-10-26T09:53:10Z "C3: rename MemDriver to MemoryDriver")"
 
 git rm -q drivers/wrapped.go
-sed -i 's|^func (d \*Driver) Open(dsn string) (drivers.Conn, error) { return &conn{}, nil }$|func (d *Driver) Open(dsn string) (drivers.Conn, error) {\n\t_ = dsn\n\treturn \&conn{}, nil\n}|' sqlite/sqlite.go
+edit sqlite/sqlite.go 's|^func (d \*Driver) Open(dsn string) (drivers.Conn, error) { return &conn{}, nil }$|func (d *Driver) Open(dsn string) (drivers.Conn, error) {'"$nl$tab"'_ = dsn'"$nl$tab"'return \&conn{}, nil'"$nl"'}|'
 grep -q "^${tab}_ = dsn\$" sqlite/sqlite.go
 c4="$(commit 2026-10-26T10:41:27Z "C4: remove Wrapped, extend sqlite Driver.Open")"
 
@@ -114,10 +123,10 @@ func NewMemoryPool() *Pool { return &Pool{Driver: MemoryDriver{}} }
 EOF
 c5="$(commit 2026-10-26T11:20:05Z "C5: add mysql driver and Pool")"
 
-sed -i 's|^func (h \*HttpDriver) Open(dsn string) (http.Handler, error) { return nil, nil }$|func (h *HttpDriver) Open(dsn string) (Conn, error) { return nil, nil }\n\n// Handler returns the HTTP handler.\nfunc (h *HttpDriver) Handler() http.Handler { return nil }|' drivers/http.go
-sed -i 's|^// HttpDriver has the method names but not the signatures of DatabaseDriver.$|// HttpDriver implements DatabaseDriver since C6.|; s|^// Open returns a handler, so HttpDriver does not implement DatabaseDriver.$|// Open returns a connection.|' drivers/http.go
+edit drivers/http.go 's|^func (h \*HttpDriver) Open(dsn string) (http.Handler, error) { return nil, nil }$|func (h *HttpDriver) Open(dsn string) (Conn, error) { return nil, nil }'"$nl$nl"'// Handler returns the HTTP handler.'"$nl"'func (h *HttpDriver) Handler() http.Handler { return nil }|'
+edit drivers/http.go 's|^// HttpDriver has the method names but not the signatures of DatabaseDriver.$|// HttpDriver implements DatabaseDriver since C6.|; s|^// Open returns a handler, so HttpDriver does not implement DatabaseDriver.$|// Open returns a connection.|'
 grep -q "Handler() http.Handler" drivers/http.go
-sed -i 's|^func TestPostgresOpen(t \*testing.T) { (&PostgresDriver{}).Open("x") }$|func TestPostgresOpenClose(t *testing.T) {\n\td := \&PostgresDriver{}\n\td.Open("x")\n\td.Close()\n}|' drivers/postgres_test.go
+edit drivers/postgres_test.go 's|^func TestPostgresOpen(t \*testing.T) { (&PostgresDriver{}).Open("x") }$|func TestPostgresOpenClose(t *testing.T) {'"$nl$tab"'d := \&PostgresDriver{}'"$nl$tab"'d.Open("x")'"$nl$tab"'d.Close()'"$nl"'}|'
 grep -q TestPostgresOpenClose drivers/postgres_test.go
 cat > drivers/memory_test.go <<'EOF'
 package drivers
