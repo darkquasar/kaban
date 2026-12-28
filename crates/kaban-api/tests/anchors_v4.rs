@@ -25,8 +25,6 @@ use kaban_store_sqlite::SqliteStore;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
-/// The imported code layer's commit (40 hex).
-const IMPORTED: &str = "abababababababababababababababababababab";
 /// The join's repository identity (`ApiConfig.repo`).
 const REPO: &str = "kaban";
 /// Keys of the fixture (stage1-spec §4.2 normalised form).
@@ -46,7 +44,7 @@ type AnchorRow = (String, String, Option<String>, Option<String>);
 /// `CLOSE_KEY`, `Flush` with the nonconforming `VERSIONED_KEY` and `Drain` with the
 /// nonconforming `LOCAL_KEY`) and `src/other.go` (a second `Close`, under its own key: a key
 /// is one row of its workspace, so two files never share one).
-fn import_code(store: &SqliteStore) {
+fn import_code(store: &SqliteStore, commit: &str) {
     const STORE: &str = "src/store.go";
     let file = |path: &str| CodeNode {
         key: path.into(),
@@ -72,6 +70,7 @@ fn import_code(store: &SqliteStore) {
         kind: CodeKind::Symbol,
         name: name.into(),
         file: Some(path.into()),
+        raw: Some(key.into()),
         ..file(path)
     };
     let nodes = vec![
@@ -87,7 +86,7 @@ fn import_code(store: &SqliteStore) {
     let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
     batch.code_layer = Some(CodeLayerInput {
         repo: REPO.into(),
-        commit: CommitSha::parse(IMPORTED).unwrap(),
+        commit: CommitSha::parse(commit).unwrap(),
         parent: None,
         committed_at_ms: 1_700_000_000_000,
         nodes,
@@ -134,8 +133,9 @@ fn service(s: &Scratch, code: bool) -> (Arc<SqliteStore>, KabanApi, Option<Strin
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
     let policy = Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap();
     let repo = code.then(|| repo_with_commit(&s.0));
-    if code {
-        import_code(&store);
+    // the rows are the head's code view, the one `remember` derives a key at
+    if let Some((_, head)) = &repo {
+        import_code(&store, head);
     }
     let api = KabanApi::with_config(
         store.clone(),
