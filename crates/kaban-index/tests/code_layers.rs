@@ -1229,20 +1229,33 @@ fn the_go_drivers_commit_imported_alone_answers_its_goldens() {
             _ => r[3].clone(),
         };
         let file = if r[1] == "file" { "NULL".into() } else { file };
-        symbols.insert(format!("{key}\t{file}\t{}\t{}", r[7..15].join("\t"), r[16]));
+        // a Symbol exposes its name, label and external flag; a file or a local its name
+        let (label, external) = if r[1] == "symbol" {
+            (r[4].as_str(), r[15].as_str())
+        } else {
+            ("NULL", "NULL")
+        };
+        symbols.insert(format!(
+            "{key}\t{file}\t{}\t{}\t{}\t{}\t{label}\t{external}",
+            r[7..15].join("\t"),
+            r[16],
+            r[1],
+            r[5]
+        ));
         key_of.insert(r[2].clone(), key);
     }
     let edges: BTreeSet<String> = golden("edges")
         .into_iter()
         .map(|r| format!("{}\tcode:{}\t{}", key_of[&r[0]], r[1], key_of[&r[2]]))
         .collect();
-    let occurrences: BTreeSet<String> = golden("occurrences")
+    let mut occurrences: Vec<String> = golden("occurrences")
         .into_iter()
         .map(|r| {
             let at = r[..5].join("\t");
             format!("{at}\t{}\t{}\t{}", key_of[&r[5]], r[6], key_of[&r[7]])
         })
         .collect();
+    occurrences.sort();
     let keys: BTreeSet<String> = input.nodes.iter().map(|n| n.key.clone()).collect();
     let (to_id, to_key) = ids_of(&q, &keys);
     let key = |v: &SqlValue| match v {
@@ -1250,12 +1263,43 @@ fn the_go_drivers_commit_imported_alone_answers_its_goldens() {
         other => cell(other),
     };
     let view = ViewName::Code(input.commit.clone());
+    // the key's row in its code class: kind, then the class's exposed columns
+    let exposed = |k: &str| {
+        let classes = [
+            (
+                "symbol",
+                "SELECT name, label, external FROM \"code:Symbol\" WHERE key = ?1",
+            ),
+            ("file", "SELECT name FROM \"code:CodeFile\" WHERE key = ?1"),
+            (
+                "local",
+                "SELECT name FROM \"code:CodeLocal\" WHERE key = ?1",
+            ),
+        ];
+        let found: Vec<String> = classes
+            .iter()
+            .flat_map(|&(kind, sql)| {
+                query(&q, &view, sql, &[k]).into_iter().map(move |r| {
+                    let mut cells: Vec<String> = r.iter().map(cell).collect();
+                    cells.resize(3, "NULL".into());
+                    format!("{kind}\t{}", cells.join("\t"))
+                })
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "one code row for {k}: {found:?}");
+        found[0].clone()
+    };
     let (mut seen_symbols, mut seen_edges, mut seen_occurrences) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for (k, id) in &to_id {
         let row = &query(&q, &view, "SELECT * FROM code_node(?1)", &[id])[0];
         let facts: Vec<String> = row[1..10].iter().map(key).collect();
-        seen_symbols.insert(format!("{k}\t{}\t{}", facts.join("\t"), cell(&row[13])));
+        seen_symbols.insert(format!(
+            "{k}\t{}\t{}\t{}",
+            facts.join("\t"),
+            cell(&row[13]),
+            exposed(k)
+        ));
         for r in query(
             &q,
             &view,
@@ -1269,12 +1313,14 @@ fn the_go_drivers_commit_imported_alone_answers_its_goldens() {
         for r in query(&q, &view, "SELECT * FROM code_occurrences(?1)", &[id]) {
             let at: Vec<String> = r[..5].iter().map(key).collect();
             let line = format!("{}\t{k}\t{}\t{}", at.join("\t"), cell(&r[5]), key(&r[6]));
-            seen_occurrences.insert(line);
+            seen_occurrences.push(line);
         }
     }
     same("symbols", &symbols, &seen_symbols);
     same("edges", &edges, &seen_edges);
-    same("occurrences", &occurrences, &seen_occurrences);
+    // occurrences with their multiplicity: a duplicated row is a defect
+    seen_occurrences.sort();
+    assert_eq!(seen_occurrences, occurrences, "occurrences");
 }
 
 #[test]

@@ -3061,6 +3061,9 @@ fn go_module_cache_is_an_input_on_every_tier() {
     }
     let out = kaban_index(&home, &["purge-derived", "--repo", repo.to_str().unwrap()]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
+    // the namespaces run imports into a fresh database: its rows, not the none tier's
+    drop_db(&home);
+    assert!(!imported(&home, &c1), "the none tier's rows are gone");
     let out = kaban_index_env(&home, &args("required"), &env);
     let log = fs::read_to_string(repo_dir(&home, &repo_id).join(format!("{c1}.go.a.log")))
         .unwrap_or_default();
@@ -3075,6 +3078,11 @@ fn go_module_cache_is_an_input_on_every_tier() {
     assert_eq!(
         report["counts"], off_counts,
         "the namespaces run publishes the counts of the none run"
+    );
+    assert_eq!(
+        meta_of(&home, &c1)["isolation"],
+        "namespaces",
+        "the view read below is the namespaces run's"
     );
     let externals = external_symbol_refs(&home, &c1);
     assert!(

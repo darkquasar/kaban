@@ -186,9 +186,16 @@ fn rust_actual_producer_runner_publication_query() {
                 .dst;
             assert_eq!(into(member, EdgeType::ImplementsMember).len(), 2);
             let production = nodes.iter().find(|node| node.name == "production").unwrap();
-            assert!(rows.occurrences().iter().any(
-                |o| o.symbol_id == production.id && o.roles & kaban_core::ROLE_DEFINITION == 0
-            ));
+            // a production reference: not in a test file, a test scope or with the Test role
+            let file_is_test = |id| rows.files().iter().any(|f| f.id == id && f.is_test);
+            let is_test = |id| rows.symbols().iter().any(|s| s.id == id && s.is_test);
+            assert!(rows.occurrences().iter().any(|o| {
+                o.symbol_id == production.id
+                    && o.roles & kaban_core::ROLE_DEFINITION == 0
+                    && !file_is_test(o.file_id)
+                    && !o.enclosing_id.is_some_and(is_test)
+                    && o.roles & kaban_core::ROLE_TEST == 0
+            }));
         }
         if fixture == "workspace" {
             assert!(nodes.iter().any(|node| node.name == "generated_value"));
