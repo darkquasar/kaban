@@ -2,8 +2,9 @@
 //! currency goldens, DEL-08): a git that hangs with a grandchild holding its stdout pipe is
 //! answered `GitError::Timeout` within the slice budget, and the process-group kill reaches
 //! the grandchild. Compaction's retention keeps the git-live commits (Q7): ref tips, annotated
-//! tags peeled to their commit and worktree heads; refs it cannot read skip retention, with the
-//! reason in the report. Invented data.
+//! tags peeled to their commit and worktree heads; refs it cannot read, or a database whose code
+//! was imported from another repository, skip retention, with the reason in the report.
+//! Invented data.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
@@ -14,6 +15,7 @@ use kaban_api::{
     GitRunner, KabanApi,
 };
 use kaban_core::{CommitSha, StoreError};
+use kaban_index::identity_cli;
 use kaban_store_sqlite::SqliteStore;
 use std::path::Path;
 use std::process::Command;
@@ -72,14 +74,25 @@ fn a_hanging_git_with_a_grandchild_holding_the_pipe_times_out_within_the_budget(
     assert!(!alive(&pid), "grandchild {pid} survived the group kill");
 }
 
-/// A catalog port that records the git-live set of each compaction.
+/// A catalog port that records the git-live set of each compaction, holding the code of the
+/// repository its second field names.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Option<Vec<CommitSha>>>>);
+struct Recorder(Mutex<Vec<Option<Vec<CommitSha>>>>, Option<String>);
+
+impl Recorder {
+    /// A catalog holding the code of the repository `repo_id`.
+    fn of(repo_id: String) -> Arc<Self> {
+        Arc::new(Self(Mutex::default(), Some(repo_id)))
+    }
+}
 
 impl CatalogMaintenance for Recorder {
     fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError> {
         self.0.lock().unwrap().push(git_live.map(<[_]>::to_vec));
         Ok(CompactReport::default())
+    }
+    fn code_repository_is(&self, repo_id: &str) -> Result<Option<bool>, StoreError> {
+        Ok(self.1.as_ref().map(|held| held == repo_id))
     }
     fn recover(&self) -> Result<String, StoreError> {
         Ok(String::new())
@@ -96,6 +109,19 @@ impl CatalogMaintenance for Recorder {
     fn reindex_graph(&self) -> Result<(), StoreError> {
         Ok(())
     }
+}
+
+/// The id `kaban-index` imports the code of the git common directory `common_dir` under, with
+/// the key of `<home>/keys`.
+fn repo_id(home: &Path, common_dir: &Path) -> String {
+    let key = identity_cli::open_key(home).unwrap();
+    let common = std::fs::canonicalize(common_dir).unwrap();
+    identity_cli::repo_id_gated(
+        &kaban_policy::Policy::empty(),
+        &key,
+        common.to_str().unwrap(),
+    )
+    .unwrap()
 }
 
 /// `git <args>` in `root` under a fixed identity and no user or system config; its stdout.
@@ -165,9 +191,9 @@ fn compaction_keeps_the_git_live_commits_and_skips_retention_when_the_refs_canno
     let tag_object = git(&repo, &["rev-parse", "v1"]);
     assert_ne!(tag_object, c1, "v1 is an annotated tag object");
 
-    let catalog = Arc::new(Recorder::default());
+    let catalog = Recorder::of(repo_id(&scratch.0, &repo.join(".git")));
     let report = service(Arc::clone(&catalog), Some(&repo))
-        .compact()
+        .compact(&scratch.keys())
         .unwrap();
     assert_eq!(report.retention_skipped, None, "{report:?}");
     let mut expected: Vec<CommitSha> = [c1, c2, c3].iter().map(|c| c.parse().unwrap()).collect();
@@ -178,7 +204,9 @@ fn compaction_keeps_the_git_live_commits_and_skips_retention_when_the_refs_canno
     let plain = scratch.0.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     for root in [Some(plain.as_path()), None] {
-        let report = service(Arc::clone(&catalog), root).compact().unwrap();
+        let report = service(Arc::clone(&catalog), root)
+            .compact(&scratch.keys())
+            .unwrap();
         assert!(report.retention_skipped.is_some(), "{root:?}: {report:?}");
         assert_eq!(catalog.0.lock().unwrap().pop(), Some(None), "{root:?}");
     }
@@ -201,7 +229,7 @@ fn an_incomplete_worktree_enumeration_skips_retention() {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\ncase \"$6\" in\n  for-each-ref) echo '{sha} ' ;;\n  worktree) printf '{listing}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"$6\" in\n  rev-parse) echo . ;;\n  for-each-ref) echo '{sha} ' ;;\n  worktree) printf '{listing}' ;;\nesac\n"
             ),
         )
         .unwrap();
@@ -214,9 +242,10 @@ fn an_incomplete_worktree_enumeration_skips_retention() {
             program: wrapper,
             timeout: Duration::from_secs(10),
         };
-        let catalog = Arc::new(Recorder::default());
+        // the catalog holds this repository's code: only the listing can skip retention
+        let catalog = Recorder::of(repo_id(&scratch.0, &scratch.0));
         let report = service_with(Arc::clone(&catalog), Some(&scratch.0), git)
-            .compact()
+            .compact(&scratch.keys())
             .unwrap();
         assert!(
             report.retention_skipped.is_some(),
@@ -224,4 +253,39 @@ fn an_incomplete_worktree_enumeration_skips_retention() {
         );
         assert_eq!(catalog.0.lock().unwrap().pop(), Some(None), "{listing:?}");
     }
+}
+
+#[test]
+fn compaction_keeps_the_refs_of_the_repository_its_code_came_from_only() {
+    // `kaban --db <A>/kaban.db compact` run inside B must not keep B's refs for A
+    let scratch = common::Scratch::new("kaban-git-live", "foreign");
+    let repo = |name: &str| {
+        let root = scratch.0.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", name]);
+        root
+    };
+    let (a, b) = (repo("a"), repo("b"));
+    let catalog = Recorder::of(repo_id(&scratch.0, &a.join(".git")));
+
+    let report = service(Arc::clone(&catalog), Some(&b))
+        .compact(&scratch.keys())
+        .unwrap();
+    assert!(report.retention_skipped.is_some(), "{report:?}");
+    assert_eq!(catalog.0.lock().unwrap().pop(), Some(None));
+
+    // the same database compacted inside A keeps A's refs
+    let report = service(Arc::clone(&catalog), Some(&a))
+        .compact(&scratch.keys())
+        .unwrap();
+    assert_eq!(report.retention_skipped, None, "{report:?}");
+    let head: CommitSha = git(&a, &["rev-parse", "HEAD"]).parse().unwrap();
+    assert_eq!(catalog.0.lock().unwrap().pop(), Some(Some(vec![head])));
+
+    // a database without code keeps nothing live
+    let report = service(Arc::new(Recorder::default()), Some(&a))
+        .compact(&scratch.keys())
+        .unwrap();
+    assert!(report.retention_skipped.is_some(), "{report:?}");
 }

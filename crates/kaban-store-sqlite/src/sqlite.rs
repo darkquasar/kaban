@@ -351,13 +351,22 @@ impl SqliteStore {
     /// pages a bounded step and tick the checkpoint when its interval elapsed. The connection
     /// is locked per step, so the store's writes and reads proceed while a merge runs.
     ///
-    /// No view is git-live: a caller without a repository (benches, tests). The service
-    /// compacts through [`Self::compact_protecting`].
+    /// Which commits are git-live is unknown here (benches, tests), so retention is skipped.
+    /// The service compacts through [`Self::compact_protecting`].
     ///
     /// # Errors
     /// SQLite, container and storage errors; a unit refused by its budget is a skip.
     pub fn compact(&self) -> Result<crate::CompactReport> {
-        self.compact_protecting(Some(&[]))
+        self.compact_protecting(None)
+    }
+
+    /// Whether the project's code was imported from the repository `repo_id` (the id
+    /// `kaban-index` derives); `None` before the first code import.
+    ///
+    /// # Errors
+    /// SQLite errors.
+    pub fn code_repository_is(&self, repo_id: &str) -> Result<Option<bool>> {
+        crate::catalog::code_class::repository_is(&self.lock(), repo_id)
     }
 
     /// [`Self::compact`] whose retention keeps `git_live` (the views of the commits the

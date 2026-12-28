@@ -1148,24 +1148,29 @@ fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
 /// copied out: SQLite compares it only when its byte length (read without the value) equals
 /// the input's, which the import's reservation holds.
 fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
-    let repo = format!("repo:{repo}");
     conn.execute(
         "INSERT INTO cat_meta(key, value) VALUES ('code_repo', ?1) ON CONFLICT(key) DO NOTHING",
-        [&repo],
+        [format!("repo:{repo}")],
     )
     .sql()?;
-    let bound: bool = conn
-        .query_row(
-            "SELECT CASE WHEN octet_length(value) = ?2 THEN value = ?1 ELSE 0 END
-             FROM cat_meta WHERE key = 'code_repo'",
-            rusqlite::params![repo, i64::try_from(repo.len()).unwrap_or(i64::MAX)],
-            |r| r.get(0),
-        )
-        .sql()?;
-    if !bound {
+    if repository_is(conn, repo)? != Some(true) {
         return Err(CodeRefused::ForeignRepository.into());
     }
     Ok(())
+}
+
+/// Whether the project's repository (`cat_meta` `code_repo`) is `repo`; `None` before its first
+/// code import. Compared in SQLite as [`bind_repository`] does, never copied out.
+pub(crate) fn repository_is(conn: &Connection, repo: &str) -> Result<Option<bool>> {
+    let repo = format!("repo:{repo}");
+    conn.query_row(
+        "SELECT CASE WHEN octet_length(value) = ?2 THEN value = ?1 ELSE 0 END
+         FROM cat_meta WHERE key = 'code_repo'",
+        rusqlite::params![repo, i64::try_from(repo.len()).unwrap_or(i64::MAX)],
+        |r| r.get(0),
+    )
+    .optional()
+    .sql()
 }
 
 /// Upsert every node's row: an existing row of the same kind and stable key keeps its id and

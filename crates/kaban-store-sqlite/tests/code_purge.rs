@@ -224,7 +224,10 @@ fn meta(store: &SqliteStore, i: u8) -> String {
         sql: catalog_testing::CODE_META.into(),
         params: Vec::new(),
     };
-    let rows = store.query(&statement, &QueryLimits::default()).unwrap().rows;
+    let rows = store
+        .query(&statement, &QueryLimits::default())
+        .unwrap()
+        .rows;
     match rows.first().and_then(|r| r.first()) {
         Some(SqlValue::Text(meta)) => meta.clone(),
         other => panic!("no meta at c{i}: {other:?}"),
@@ -330,7 +333,10 @@ fn a_purged_symbol_leaves_no_trace_at_any_code_view_and_its_bytes_return_once_pi
             "c{i}: keep still names doomed: {kept:?}"
         );
         let report = meta(&store, i);
-        assert!(!report.contains("doomed"), "c{i} still reports doomed: {report}");
+        assert!(
+            !report.contains("doomed"),
+            "c{i} still reports doomed: {report}"
+        );
     }
     // read beside the store once its queries are done
     let side =
@@ -365,7 +371,10 @@ fn defining_file(store: &SqliteStore, i: u8, id: &str) -> String {
         sql: "SELECT * FROM code_node(?1)".into(),
         params: vec![SqlValue::Text(id.to_owned())],
     };
-    let rows = store.query(&statement, &QueryLimits::default()).unwrap().rows;
+    let rows = store
+        .query(&statement, &QueryLimits::default())
+        .unwrap()
+        .rows;
     match rows.first().and_then(|r| r.get(1)) {
         Some(SqlValue::Text(file)) => file.clone(),
         other => panic!("no file for {id} at c{i}: {other:?}"),
@@ -383,7 +392,9 @@ fn a_purged_file_leaves_its_symbols_answering_without_it_before_and_after_compac
     let file = defining_file(&store, 1, &keep);
 
     // Act: purge the file
-    store.forget(&nid(&file), ForgetMode::Purge, &ctx()).unwrap();
+    store
+        .forget(&nid(&file), ForgetMode::Purge, &ctx())
+        .unwrap();
 
     // Assert: keep answers and names no file, at once and once compaction ran
     let check = |when: &str| {

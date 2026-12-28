@@ -20,6 +20,9 @@ use std::sync::Arc;
 pub(crate) struct StoreCatalog(pub(crate) Arc<SqliteStore>);
 
 impl CatalogMaintenance for StoreCatalog {
+    fn code_repository_is(&self, repo_id: &str) -> Result<Option<bool>, StoreError> {
+        self.0.code_repository_is(repo_id)
+    }
     fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError> {
         let git_live: Option<Vec<ViewName>> =
             git_live.map(|commits| commits.iter().cloned().map(ViewName::Code).collect());
@@ -167,8 +170,12 @@ fn indexes(classes: &[ClassExtents]) -> Vec<CatalogIndexStatus> {
 
 /// Run one compaction through the seam and print its report.
 pub(crate) fn run(api: &KabanApi, format: Format) -> ExitCode {
+    let keys = match super::keys_dir() {
+        Ok(keys) => keys,
+        Err(code) => return code,
+    };
     seam::run_tool::<Value, CompactReport, _>(api, "compact", json!({}), format, |api, _| {
-        api.compact()
+        api.compact(&keys)
     })
 }
 

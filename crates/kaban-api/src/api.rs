@@ -61,6 +61,15 @@ pub trait CatalogMaintenance: Send + Sync {
     /// # Errors
     /// Store errors (a unit its budget refuses is a skip, not an error).
     fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError>;
+    /// Whether the store's code was imported from the repository `repo_id` (the id
+    /// `kaban-index` derives); `None` when it holds no code, as a catalog without one does.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn code_repository_is(&self, repo_id: &str) -> Result<Option<bool>, StoreError> {
+        let _ = repo_id;
+        Ok(None)
+    }
     /// Clear what a crashed process left (stale claims, unpublished ranges); a one-line
     /// summary of what it did.
     ///
@@ -205,27 +214,55 @@ impl KabanApi {
     }
 
     /// Compact the catalog (`kaban compact`, PC-7). Retention keeps the git-live commits of
-    /// the repository this process runs in ([`crate::GitRunner::live_commits`], Q7); without a
-    /// repository, or when its refs cannot be read, retention is skipped for the pass and
-    /// `retention_skipped` says why.
+    /// the repository this process runs in ([`crate::GitRunner::live_commits`], Q7), and only
+    /// when the store's code was imported from that repository: its id is derived as
+    /// `kaban-index` derives it, under the key in `keys`. Without a repository, when the store
+    /// holds no code or another repository's, or when the refs cannot be read, retention is
+    /// skipped for the pass and `retention_skipped` says why.
     ///
     /// # Errors
     /// `ApiError::Invalid` when no catalog is wired; store errors.
-    pub fn compact(&self) -> Result<CompactReport, ApiError> {
+    pub fn compact(&self, keys: &Path) -> Result<CompactReport, ApiError> {
         let catalog = self
             .catalog
             .as_ref()
             .ok_or_else(|| ApiError::Invalid("compact needs the store's catalog".into()))?;
         let git_live = match self.config.repo_root.as_deref() {
-            None => Err("no git repository: retention skipped".to_owned()),
-            Some(root) => self
-                .git
-                .live_commits(root)
-                .map_err(|e| format!("the git refs could not be read ({e}): retention skipped")),
+            None => Err("no git repository".to_owned()),
+            Some(root) => match self.repo_id(root, keys) {
+                Err(why) => Err(why),
+                Ok(id) => match catalog.code_repository_is(&id)? {
+                    None => Err("no code imported".to_owned()),
+                    Some(false) => Err("the code was imported from another repository".to_owned()),
+                    Some(true) => self
+                        .git
+                        .live_commits(root)
+                        .map_err(|e| format!("the git refs could not be read ({e})")),
+                },
+            },
         };
         let mut report = catalog.compact(git_live.as_deref().ok())?;
-        report.retention_skipped = git_live.err();
+        report.retention_skipped = git_live
+            .err()
+            .map(|why| format!("{why}: retention skipped"));
         Ok(report)
+    }
+
+    /// The id `kaban-index` keys the repository at `root` by: its canonical git common
+    /// directory under the `codegraph` key in `keys`; otherwise why it could not be derived.
+    fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, String> {
+        use kaban_codegraph::identity;
+        let unknown = |e: &dyn std::fmt::Display| format!("the repository is unknown ({e})");
+        let common = self
+            .git
+            .run(root, &["rev-parse", "--git-common-dir"])
+            .map_err(|e| unknown(&e))?;
+        let (_, common) = identity::resolve_common_dir(root, &common).map_err(|e| unknown(&e))?;
+        let common = common
+            .to_str()
+            .ok_or_else(|| unknown(&"a non-UTF-8 path"))?;
+        let key = kaban_policy::open_or_create_key(keys, "codegraph").map_err(|e| unknown(&e))?;
+        Ok(identity::repo_id(&identity::RepoIdKey::new(*key), common))
     }
 
     /// Rebuild the derived indexes `which` names from the canonical rows (`kaban reindex`,

@@ -17,9 +17,11 @@
   lists them.
 - A purge removes the record from every code view that holds it; compaction never
   restores it.
-- `kaban compact` retention always keeps the code layers of commits a ref or worktree
-  points at. When the repository's refs cannot be read, retention is skipped for that
-  pass and the report's `retention_skipped` key says why.
+- `kaban compact` retention keeps the code layers of commits a ref or worktree of the
+  current repository points at, and runs only when the database's code was imported
+  from that repository. Outside a repository, when the database holds no code or another
+  repository's, or when the refs cannot be read, retention is skipped for that pass and
+  the report's `retention_skipped` key says why.
 - A code import reserves memory against `catalog.maintenance_memory_mib` (default 1 GiB,
   at most half the physical memory) by row lifetime and imports nothing when a reservation
   does not fit. Larger repositories (about 500,000 lines of Go) need a larger value.
