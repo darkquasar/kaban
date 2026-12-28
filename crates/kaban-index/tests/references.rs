@@ -103,7 +103,10 @@ fn tests_for_reference_form() {
         vec![format!("{GO}TestPostgresOpen().")]
     );
     // a symbol no test references has no reference-form link
-    assert!(tested_by(&snap, &format!("{GO}HttpDriver#Open().")).is_empty());
+    assert_eq!(
+        tested_by(&snap, &format!("{GO}HttpDriver#Open().")),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -113,7 +116,10 @@ fn tests_for_naming_form() {
         tested_by(&snap, "file:drivers/postgres.go"),
         vec!["file:drivers/postgres_test.go".to_owned()]
     );
-    assert!(tested_by(&snap, "file:drivers/http.go").is_empty());
+    assert_eq!(
+        tested_by(&snap, "file:drivers/http.go"),
+        Vec::<String>::new()
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

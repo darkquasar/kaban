@@ -284,23 +284,20 @@ pub fn references(rows: &Rows, r: &str) -> std::collections::BTreeSet<(String, u
         if o.symbol_id != target || o.roles & kaban_core::ROLE_DEFINITION != 0 {
             continue;
         }
-        let enclosing = match o.enclosing_id {
-            Some(id) => {
-                let s = rows
-                    .symbols()
-                    .iter()
-                    .find(|s| s.id == id)
-                    .expect("encloser");
-                s.r#ref.clone()
-            }
-            None => {
-                let f = rows
-                    .files()
-                    .iter()
-                    .find(|f| f.id == o.file_id)
-                    .expect("file");
-                format!("file:{}", f.path)
-            }
+        let enclosing = if let Some(id) = o.enclosing_id {
+            let s = rows
+                .symbols()
+                .iter()
+                .find(|s| s.id == id)
+                .expect("encloser");
+            s.r#ref.clone()
+        } else {
+            let f = rows
+                .files()
+                .iter()
+                .find(|f| f.id == o.file_id)
+                .expect("file");
+            format!("file:{}", f.path)
         };
         *groups.entry(enclosing).or_default() += 1;
     }

@@ -91,7 +91,7 @@ fn derive_edge_type_table() {
 
 use kaban_index::admit_index;
 use kaban_index::derive::{self, ProjectRoot, check_project_root};
-use kaban_index::writer::Rows;
+use kaban_index::writer::{Rows, SnippetRow, SymbolRow};
 
 fn go_bytes() -> (Vec<u8>, Vec<u8>) {
     (
@@ -157,7 +157,7 @@ fn determinism_index_twice_go_drivers() {
     assert_eq!(meta["languages"], "go");
     assert!(meta["indexer:go"].starts_with("scip-go 0.2.7 index"));
     assert!(!meta.contains_key("container_image_digest"));
-    assert!(r1.snippets().is_empty());
+    assert_eq!(r1.snippets(), &[] as &[SnippetRow]);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn writer_grammar_failure_skips_row() {
         !format!("{rows:?}").contains("unterminated"),
         "nothing of the malformed value is in the rows"
     );
-    assert!(named(&rows, "Bad").is_empty());
+    assert_eq!(named(&rows, "Bad"), Vec::<&SymbolRow>::new());
     assert_eq!(
         rows.occurrences().len(),
         1,
