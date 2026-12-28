@@ -50,6 +50,7 @@ use crate::control::ControlPath;
 use crate::enrich::FollowUp;
 use crate::error::ApiError;
 use kaban_codegraph::{CodeGraphReader, ReadError, Resolved, SnapshotRef};
+use kaban_core::StoreError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -675,7 +676,13 @@ pub enum CodeError {
         /// Every matched row, counted.
         total: usize,
     },
-    /// The reader failed (a driver error, a malformed column); the class only, never a value.
+    /// The request reaches past a reader bound (a one-step walk wider than one page, a depth
+    /// above its maximum); the bound's fixed name, never a value.
+    OutOfRange {
+        /// The exceeded bound's name (`rows`, `depth`).
+        argument: &'static str,
+    },
+    /// The reader failed (a store refusal, a malformed column); the class only, never a value.
     Read {
         /// The reader's failure class.
         class: &'static str,
@@ -713,6 +720,9 @@ impl std::fmt::Display for CodeError {
                     write!(f, "\ncandidates_total: {total}")?;
                 }
                 Ok(())
+            }
+            Self::OutOfRange { argument } => {
+                write!(f, "out_of_range: the request exceeds the {argument} bound; narrow it")
             }
             Self::Read { class } => write!(f, "code graph read failed ({class})"),
         }
@@ -806,8 +816,10 @@ impl KabanApi {
 }
 
 impl From<ReadError> for CodeError {
-    /// `Ambiguous` is the `ambiguous_symbol` class (cg-join-v1 §6); everything else is a read
-    /// failure named by class.
+    /// `Ambiguous` is the `ambiguous_symbol` class (cg-join-v1 §6) and `OutOfRange` keeps the
+    /// bound's name; everything else is a read failure named by class: a store refusal by its
+    /// own name (`parent_needs_reimport` apart from a malformed `fact_format`), an exceeded
+    /// limit by the limit's.
     fn from(e: ReadError) -> Self {
         match e {
             ReadError::Ambiguous => Self::AmbiguousSymbol {
@@ -815,12 +827,11 @@ impl From<ReadError> for CodeError {
                 total: 0,
             },
             ReadError::Malformed { .. } => Self::Read { class: "malformed" },
-            ReadError::OutOfRange { .. } => Self::Read {
-                class: "out_of_range",
-            },
-            ReadError::Sql(_) => Self::Read { class: "sqlite" },
+            ReadError::OutOfRange { argument } => Self::OutOfRange { argument },
             ReadError::Unavailable => Self::NoSnapshot,
             ReadError::TooNew => Self::SnapshotTooNew,
+            ReadError::Store(StoreError::CodeRefused(class)) => Self::Read { class },
+            ReadError::Store(StoreError::QueryLimit { limit, .. }) => Self::Read { class: limit },
             ReadError::Store(_) => Self::Read { class: "store" },
             _ => Self::Read { class: "unknown" },
         }

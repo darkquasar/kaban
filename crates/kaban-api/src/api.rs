@@ -239,7 +239,7 @@ impl KabanApi {
 
     /// The id `kaban-index` keys the repository at `root` by: its canonical git common
     /// directory under the `codegraph` key in `keys`; otherwise why it could not be derived.
-    fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, String> {
+    pub(crate) fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, String> {
         use kaban_codegraph::identity;
         let unknown = |e: &dyn std::fmt::Display| format!("the repository is unknown ({e})");
         let common = self
@@ -279,12 +279,22 @@ impl KabanApi {
     }
 
     /// The same service with its code-side head pinned to `commit` (40 lowercase hex, no
-    /// ancestors): `resolve_current` hands the provider this head and never runs git
+    /// ancestors): `resolve_current` reads this head's code view and never runs git
     /// (stage1-plan CG7.3: a bench or test with no repository; `kaban serve` never pins).
-    /// Set before the service is cloned, like the provider.
+    /// Set before the service is cloned.
     #[must_use]
     pub fn with_pinned_head(mut self, commit: &str) -> Self {
         self.head = Arc::new(crate::code::HeadSource::pinned(commit));
+        self
+    }
+
+    /// The same service resolving code only when the store's code was imported from its
+    /// repository: the id `kaban-index` derives under the `codegraph` key in `keys`, checked
+    /// through the catalog (another clone at the same commit has another id). Replaces a
+    /// pinned head; a service without it (a test or bench store) skips the check.
+    #[must_use]
+    pub fn with_code_binding(mut self, keys: &Path) -> Self {
+        self.head = Arc::new(crate::code::HeadSource::bound(keys));
         self
     }
 

@@ -14,13 +14,16 @@
 //!   pinned head? (KabanApi::with_pinned_head, the bench harness; CG7.3)  --yes-->  that head, no git
 //!   git rev-parse HEAD  (every call; not 40 hex => NoSnapshot, traced by class)
 //!     ==> HeadCache::get_or_refresh(sha, ancestors)   ancestors: rev-list <sha> (head excluded), once per sha
-//!     ==> any code row at main?  --no-->  NoSnapshot
-//!     ==> SqliteCodeReader::at(code@<head>), then each ancestor's; the first live one answers
-//!         (exact for the head); a newer schema only => SnapshotTooNew, else NoSnapshot
+//!     ==> bound (KabanApi::with_code_binding)?  the store's code imported from this
+//!         repository (its id derived under the key)?  --no-->  NoSnapshot
+//!     ==> SqliteCodeReader::at(code@<head>), then each ancestor's, probing each view itself:
+//!         the first live one answers (exact for the head); a live view it cannot admit keeps
+//!         its named failure (no ancestor fallback); a newer schema only => SnapshotTooNew,
+//!         else NoSnapshot
 //! ```
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use kaban_codegraph::{HeadCache, HeadInput, ReadError, Resolved, SqliteCodeReader};
 use kaban_core::{CommitSha, ViewName};
@@ -42,6 +45,12 @@ pub(crate) struct HeadSource {
     /// CG7.3: a bench or test with no repository and no git); returned before git is
     /// consulted. `kaban serve` never pins.
     pinned: Option<Arc<HeadInput>>,
+    /// The key directory the repository id derives under (`KabanApi::with_code_binding`):
+    /// when set, a view answers only if the store's code was imported from this repository
+    /// (another clone at the same commit has another id).
+    keys: Option<PathBuf>,
+    /// That id, derived once (the root and the key do not change), or why it could not be.
+    repo_id: OnceLock<Result<String, String>>,
 }
 
 /// Why the head fetch produced nothing usable (traced by class, never returned as text).
@@ -81,11 +90,20 @@ impl HeadSource {
     /// spawning anything.
     pub(crate) fn pinned(commit: &str) -> Self {
         Self {
-            cache: HeadCache::default(),
             pinned: Some(Arc::new(HeadInput {
                 commit: commit.to_owned(),
                 ancestors: Vec::new(),
             })),
+            ..Self::default()
+        }
+    }
+
+    /// A source that resolves only the code imported from the repository whose id derives
+    /// under the key in `keys`.
+    pub(crate) fn bound(keys: &Path) -> Self {
+        Self {
+            keys: Some(keys.to_path_buf()),
+            ..Self::default()
         }
     }
 
@@ -140,12 +158,15 @@ impl HeadSource {
 impl KabanApi {
     /// The code view of the current `HEAD`: its own `code@<sha>` when live (`exact`), else the
     /// nearest ancestor's in the 200-commit window, as a reader over the project database
-    /// (cg-join-v1 §4, §6; spec 11 T17).
+    /// (cg-join-v1 §4, §6; spec 11 T17). A bound service (`with_code_binding`) first checks
+    /// that the store's code was imported from this repository.
     ///
     /// # Errors
-    /// [`CodeError::NoSnapshot`] without a repository root, when git cannot name the head, or
-    /// when no candidate view is live and readable; [`CodeError::SnapshotTooNew`] when a
-    /// candidate's meta names a newer schema and none other resolved.
+    /// [`CodeError::NoSnapshot`] without a repository root, when git cannot name the head or
+    /// the repository, when the store's code is another repository's or none, or when no
+    /// candidate view is live; [`CodeError::SnapshotTooNew`] when a candidate's meta names a
+    /// newer schema and none other resolved; the reader's named failure for the first live
+    /// view it cannot admit (an oversized or malformed meta, a format the store refuses).
     pub fn resolve_current(&self) -> Result<Resolved, CodeError> {
         let Some(root) = self.config.repo_root.as_deref() else {
             tracing::debug!(class = "no_repo", "code graph not resolved");
@@ -155,14 +176,7 @@ impl KabanApi {
             tracing::debug!(class = e.class(), "head not fetched; no snapshot");
             CodeError::NoSnapshot
         })?;
-        match SqliteCodeReader::any_code(self.store.as_ref()) {
-            Ok(true) => {}
-            Ok(false) => return Err(CodeError::NoSnapshot),
-            Err(e) => {
-                tracing::debug!(error = %e, "code rows not read; no snapshot");
-                return Err(CodeError::NoSnapshot);
-            }
-        }
+        self.check_code_binding(root)?;
         let mut too_new = false;
         let candidates = std::iter::once(&head.commit).chain(&head.ancestors);
         for (i, commit) in candidates.enumerate() {
@@ -178,7 +192,7 @@ impl KabanApi {
                 }
                 Err(ReadError::Unavailable) => {}
                 Err(ReadError::TooNew) => too_new = true,
-                Err(e) => tracing::debug!(error = %e, "code view skipped"),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(if too_new {
@@ -186,5 +200,33 @@ impl KabanApi {
         } else {
             CodeError::NoSnapshot
         })
+    }
+
+    /// For a bound service, whether the store's code was imported from the repository at
+    /// `root`; an unbound one (a test or bench store) skips the check.
+    ///
+    /// # Errors
+    /// [`CodeError::NoSnapshot`] when the id cannot be derived, no catalog is wired, or the
+    /// store holds no code or another repository's; a `store` read failure by class.
+    fn check_code_binding(&self, root: &Path) -> Result<(), CodeError> {
+        let Some(keys) = self.head.keys.as_deref() else {
+            return Ok(());
+        };
+        let id = self.head.repo_id.get_or_init(|| self.repo_id(root, keys));
+        let (Ok(id), Some(catalog)) = (id, &self.catalog) else {
+            tracing::debug!(class = "unbound", "repository not identified; no snapshot");
+            return Err(CodeError::NoSnapshot);
+        };
+        match catalog.code_repository_is(id) {
+            Ok(Some(true)) => Ok(()),
+            Ok(bound) => {
+                tracing::debug!(other = bound.is_some(), "code not of this repository");
+                Err(CodeError::NoSnapshot)
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "repository binding not read");
+                Err(CodeError::Read { class: "store" })
+            }
+        }
     }
 }
