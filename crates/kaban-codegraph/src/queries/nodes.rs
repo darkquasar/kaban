@@ -78,6 +78,10 @@ pub const NODES_ENCLOSING_FILE_LINES: &str = node_rows!(
 /// The view's import meta: one row, its JSON object as text.
 pub const META: &str = "SELECT meta FROM code_meta()";
 
+/// A constant one-row statement that reads nothing: the fixed cost of one statement at the
+/// store's call boundary, measured beside a lookup.
+pub const CONSTANT: &str = "SELECT 1";
+
 /// Whether the project holds any code file row at all (a statement at `main`): without one
 /// no code view can resolve.
 pub const ANY_CODE: &str = "SELECT 1 FROM \"code:CodeFile\" LIMIT 1";

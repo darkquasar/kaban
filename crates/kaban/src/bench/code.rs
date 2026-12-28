@@ -14,10 +14,11 @@
 //!   per depth k, P and Q_k at code@C_k, every id read back as its stable key:
 //!     gate : present nodes, the code_node facts of each, the outgoing edges of each
 //!            (expand, depth 1: every node is a neighbour probe, a batch of keys per statement,
-//!            a cut batch read again node by node, a cut node again one expand per rel; a node
-//!            with one rel still cut is incomplete: listed by key, never compared, never a
-//!            pass), occurrences per file, snippets equal; the rows P holds and C_k does not
-//!            are absent from Q_k; each neighbour mismatch listed with its differing edges
+//!            a cut batch read again node by node, a cut node (a hub) again in full through
+//!            `code_edges`, paged; a node a bound inside that read still cuts is incomplete:
+//!            listed by key, never compared, and the gate fails), occurrences per file,
+//!            snippets equal; the rows P holds and C_k does not are absent from Q_k; each
+//!            neighbour mismatch listed with its differing edges
 //!     read : code_node + expand on up to 1,000 symbols, P / Q_k p50 (<= 2x, informational)
 //!     rekey: code_meta's `import:rekeyed_keys` / present non-local nodes (< 0.2%)
 //!   ==> one stderr line per phase; one JSONL line per depth, then the summary line (also
@@ -26,9 +27,9 @@
 //!
 //! `--case exact-lookup` (T17 Step 5, REC-04) imports the checkout's HEAD alone and records the
 //! warm `code_definition` exact-name lookup (its by-name statement, `name = ?`) per `--name`
-//! against 2x of 2.9 µs (informational), beside the same call boundary's near-fixed cost (the
-//! view's meta read), with the statement's `EXPLAIN QUERY PLAN`; it exits 1 when the plan does
-//! not search a `name` index or materializes a label.
+//! against 2x of 2.9 µs (informational), beside the same call boundary's fixed cost (a constant
+//! one-row statement that reads nothing), with the statement's `EXPLAIN QUERY PLAN`; it exits 1
+//! when the plan does not search the `Symbol` label's `name` index or materializes a label.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -150,11 +151,13 @@ mod imp {
             Some(path) => path.clone(),
             None => std::env::current_exe()?.with_file_name("kaban-index"),
         };
+        // relative to the caller's directory: each case clones it from the scratch directory
+        let repo = std::path::absolute(&args.repo)?;
         let dir = std::env::temp_dir().join(format!("kaban-code-{}", NodeId::new()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let result = match args.case {
-            Case::Chain => measure(args, &tool, &dir),
-            Case::ExactLookup => lookup(args, &tool, &dir),
+            Case::Chain => measure(args, &repo, &tool, &dir),
+            Case::ExactLookup => lookup(args, &repo, &tool, &dir),
         };
         fs::remove_dir_all(&dir)?;
         let (lines, valid) = result?;
@@ -168,7 +171,10 @@ mod imp {
         ensure!(
             valid,
             match args.case {
-                Case::Chain => "a chained code view disagrees with its commit imported alone",
+                Case::Chain => {
+                    "a chained code view disagrees with its commit imported alone, or a \
+                     neighbour probe is incomplete"
+                }
                 Case::ExactLookup => "the exact-name lookup is not an index lookup",
             }
         );
@@ -269,7 +275,7 @@ mod imp {
         }
     }
 
-    fn measure(args: &Args, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
+    fn measure(args: &Args, repo: &Path, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
         let started = Instant::now();
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
@@ -290,8 +296,6 @@ mod imp {
             checkout: dir.join("checkout"),
             args,
         };
-        // relative to the caller's directory: `git clone` runs from the scratch directory
-        let repo = std::path::absolute(&args.repo)?;
         let repo = repo.as_os_str().to_string_lossy();
         let checkout = children.checkout.to_string_lossy();
         children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
@@ -413,11 +417,12 @@ mod imp {
     }
 
     /// `--case exact-lookup`: the checkout's HEAD imported alone; per `--name` one warm
-    /// `code_definition` by-name statement (`name = ?` over the code labels) and one view meta
-    /// read (the call boundary's near-fixed cost), after one warm-up pass, with the by-name
-    /// statement's plan. Valid when the plan searches a `name` index and materializes no label.
-    fn lookup(args: &Args, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
-        use kaban_codegraph::queries::nodes::BY_NAME;
+    /// `code_definition` by-name statement (`name = ?` over the code labels) and one constant
+    /// statement (the call boundary's fixed cost), after one warm-up pass, with the by-name
+    /// statement's plan. Valid when the plan searches the `Symbol` label's `name` index and
+    /// materializes no label.
+    fn lookup(args: &Args, repo: &Path, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
+        use kaban_codegraph::queries::nodes::{BY_NAME, CONSTANT};
         ensure!(!args.names.is_empty(), "--case exact-lookup needs --name");
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
@@ -427,7 +432,7 @@ mod imp {
             checkout: dir.join("checkout"),
             args,
         };
-        let repo = args.repo.as_os_str().to_string_lossy();
+        let repo = repo.as_os_str().to_string_lossy();
         let checkout = children.checkout.to_string_lossy();
         children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let head: CommitSha = children
@@ -464,7 +469,7 @@ mod imp {
             .collect();
         let valid = plan
             .iter()
-            .any(|d| d.contains("INDEX") && d.contains("(name=?"))
+            .any(|d| d.contains("USING INDEX") && d.contains("code:Symbol_name (name=?"))
             && !plan.iter().any(|d| d.starts_with("MATERIALIZE"));
 
         let time = |sql: &str, params: Vec<SqlValue>| -> Result<(f64, usize)> {
@@ -474,14 +479,14 @@ mod imp {
         };
         for name in &args.names {
             time(BY_NAME, by_name(name))?;
-            time(CODE_META, Vec::new())?;
+            time(CONSTANT, Vec::new())?;
         }
         let (mut lookup_us, mut fixed_us, mut rows) = (Vec::new(), Vec::new(), BTreeMap::new());
         for name in &args.names {
             let (us, n) = time(BY_NAME, by_name(name))?;
             lookup_us.push(us);
             rows.insert(name.clone(), n);
-            fixed_us.push(time(CODE_META, Vec::new())?.0);
+            fixed_us.push(time(CONSTANT, Vec::new())?.0);
         }
         let (lookup, fixed) = (raw_series(&lookup_us), raw_series(&fixed_us));
         let p50 = lookup["p50_us"].as_f64().unwrap_or(f64::NAN);
@@ -490,10 +495,10 @@ mod imp {
             "names":args.names,"rows_per_name":rows,"lookup":lookup,"fixed":fixed,
             "lookup_minus_fixed_p50_us":p50 - fixed["p50_us"].as_f64().unwrap_or(f64::NAN),
             "target_p50_us_at_most":target,"within_target":p50 <= target,"informational":true,
-            "by_name_plan":plan,"uses_name_index":valid,
+            "by_name_plan":plan,"uses_symbol_name_index":valid,
             "call_boundary":"one SqliteStore::query per call at code@HEAD of code_definition's \
-                by-name statement (first page), warm, after one warm-up pass; fixed = the \
-                view's meta read (code_meta) at the same boundary",
+                by-name statement (first page), warm, after one warm-up pass; fixed = a \
+                constant one-row statement that reads nothing, at the same boundary",
             "machine":machine_profile(),"results_valid":valid});
         Ok((vec![line], valid))
     }
@@ -576,8 +581,41 @@ mod imp {
         occurrences: BTreeMap<String, Vec<String>>,
         /// Each present symbol's snippet.
         snippets: BTreeMap<String, String>,
-        /// Nodes whose edges are incomplete: a single rel's `expand` still reached its cap.
+        /// Nodes whose `expand` reached its cap, their edges read again in full.
+        hubs: BTreeSet<String>,
+        /// Nodes whose edges are incomplete: a bound inside the full read still cut it.
         incomplete: BTreeSet<String>,
+    }
+
+    /// Every edge touching the node `id` (`code_edges`, no cap), paged by offset: each row the
+    /// far node's row, then the edge's source and relation; and whether a bound inside the
+    /// statement cut a page, a cut the paging cannot recover.
+    fn touching(
+        store: &SqliteStore,
+        view: &ViewName,
+        id: &str,
+    ) -> Result<(Vec<Vec<SqlValue>>, bool)> {
+        use kaban_codegraph::queries::neighbours::TOUCHING;
+        let mut rows = Vec::new();
+        loop {
+            let statement = Statement {
+                view: view.clone(),
+                sql: TOUCHING.into(),
+                params: vec![
+                    SqlValue::Integer(i64::try_from(rows.len())?),
+                    SqlValue::Text(id.into()),
+                    SqlValue::Text(RELS.into()),
+                ],
+            };
+            let page = store
+                .query(&statement, &limits())
+                .with_context(|| format!("the edges touching {id} at {view}"))?;
+            let full = page.rows.len() == PAGE;
+            rows.extend(page.rows);
+            if !page.truncated || !full {
+                return Ok((rows, page.truncated));
+            }
+        }
     }
 
     fn observe(store: &SqliteStore, view: &ViewName) -> Result<Observed> {
@@ -616,7 +654,6 @@ mod imp {
             format!("{} {} {}", keyed(from), keyed(rel), keyed(to))
         };
         let expand = code_expand(RELS, PAGE);
-        let per_rel: Vec<String> = RELS.split(',').map(|rel| code_expand(rel, PAGE)).collect();
         for (kind, batch) in KINDS {
             let sql = code_expand_keys(kind, RELS, PAGE);
             let mut after = String::new();
@@ -647,23 +684,29 @@ mod imp {
                 for (_, name) in chunk {
                     let id = seen.ids[name].as_str();
                     let set = query(store, view, &expand, &[id])?;
-                    let mut rows = set.rows;
-                    if set.truncated {
-                        // a cut node again one expand per rel, each with the same cap
-                        rows.clear();
-                        for sql in &per_rel {
-                            let part = query(store, view, sql, &[id])?;
-                            if part.truncated {
-                                seen.incomplete.insert(name.clone());
-                            }
-                            rows.extend(part.rows);
-                        }
-                    }
-                    let mut edges: Vec<String> = rows
+                    let mut edges: Vec<String> = set
+                        .rows
                         .iter()
                         .filter(|r| r[0] == SqlValue::Text("edge".into()))
                         .map(|r| edge(&r[1], &r[2], &r[3]))
                         .collect();
+                    if set.truncated {
+                        // a cut node again in full: its outgoing edges among all it touches
+                        edges.clear();
+                        let (rows, cut) = touching(store, view, id)?;
+                        for r in &rows {
+                            let [.., from, rel] = r.as_slice() else {
+                                bail!("an edge touching {name} without its source");
+                            };
+                            if *from == SqlValue::Text(id.into()) {
+                                edges.push(edge(from, rel, &r[0]));
+                            }
+                        }
+                        seen.hubs.insert(name.clone());
+                        if cut {
+                            seen.incomplete.insert(name.clone());
+                        }
+                    }
                     edges.sort();
                     seen.edges.insert(name.clone(), edges);
                 }
@@ -705,7 +748,8 @@ mod imp {
         let nodes_equal = p.nodes.keys().eq(q.nodes.keys());
         let removed_absent = p.absent.iter().all(|k| !q.nodes.contains_key(k));
         let definition_mismatches = differ(&p.nodes, &q.nodes);
-        // a node cut on either side is incomplete: listed, never compared, never a pass
+        let hubs: BTreeSet<&String> = p.hubs.union(&q.hubs).collect();
+        // a node cut on either side is incomplete: listed, never compared, and the gate fails
         let incomplete: BTreeSet<&String> = p.incomplete.union(&q.incomplete).collect();
         let only = |a: &[String], b: &[String]| -> Vec<String> {
             a.iter()
@@ -738,7 +782,8 @@ mod imp {
         let occurrences_equal = p.occurrences == q.occurrences;
         let snippet_mismatches =
             differ(&p.snippets, &q.snippets) + differ(&q.snippets, &p.snippets);
-        let pass = nodes_equal
+        let pass = incomplete.is_empty()
+            && nodes_equal
             && removed_absent
             && definition_mismatches == 0
             && edges_equal
@@ -752,6 +797,7 @@ mod imp {
                 "edges_alone":count(&q.edges),"edges_equal":edges_equal,
                 "neighbour_probes":p.edges.len(),"neighbour_mismatches":neighbour_mismatches,
                 "mismatched":&mismatched[..neighbour_mismatches.min(MISMATCHES_LISTED)],
+                "hubs":hubs.len(),"hub_keys":hubs,
                 "incomplete":incomplete.len(),"incomplete_keys":incomplete,
                 "occurrences":count(&p.occurrences),
                 "occurrences_equal":occurrences_equal,"snippets":p.snippets.len(),
@@ -839,7 +885,7 @@ mod imp {
         }
 
         #[test]
-        fn an_incomplete_node_is_listed_and_the_gate_decides_on_complete_nodes() {
+        fn an_incomplete_node_is_listed_uncompared_and_fails_the_gate() {
             let chain = observed(
                 &[("Symbol a", &["r b"]), ("Symbol hub", &["r x"])],
                 &["Symbol hub"],
@@ -849,7 +895,8 @@ mod imp {
                 &["Symbol hub"],
             );
             let (gate, pass) = gate(&chain, &alone);
-            assert!(pass, "{gate}");
+            assert!(!pass, "an incomplete probe is no pass: {gate}");
+            assert_eq!(gate["pass"], false);
             assert_eq!(gate["incomplete"], 1);
             assert_eq!(gate["incomplete_keys"], json!(["Symbol hub"]));
             assert_eq!(gate["neighbour_mismatches"], 0);
