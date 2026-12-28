@@ -428,3 +428,42 @@ fn a_live_head_view_that_cannot_be_admitted_keeps_its_failure() {
         "out_of_range: the request exceeds the rows bound; narrow it"
     );
 }
+
+/// Spec 11 T17 END (M1): a bound service reads `codegraph.key` only through the private-file
+/// checks and never creates it. No key resolves no snapshot and leaves none behind; a key with
+/// a group or other bit, or a symbolic link to a private key, is refused by name; a refusal is
+/// not kept, so the same service resolves once the key is private again.
+#[test]
+fn a_bound_service_reads_the_codegraph_key_privately_and_never_creates_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = common::Scratch::new("kaban-git-bound", "key");
+    let (repo, _clone, head) = repository_and_clone(&scratch);
+    let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap());
+    import_empty(&store, &head, None, &[]);
+    let key = scratch.keys().join("codegraph.key");
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let missing = bound_service(&store, &repo, Recorder::of("x".into()), &scratch.keys());
+    assert_eq!(
+        missing.resolve_current().unwrap_err(),
+        CodeError::NoSnapshot
+    );
+    assert!(!key.exists(), "the server never creates the key");
+
+    let catalog = Recorder::of(repo_id(&scratch.0, &repo.join(".git")));
+    let api = bound_service(&store, &repo, catalog, &scratch.keys());
+    let refused = "code graph read failed (codegraph_key)";
+    mode(&key, 0o644);
+    assert_eq!(api.resolve_current().unwrap_err().to_string(), refused);
+    let real = scratch.keys().join("real.key");
+    std::fs::rename(&key, &real).unwrap();
+    mode(&real, 0o600);
+    std::os::unix::fs::symlink(&real, &key).unwrap();
+    assert_eq!(api.resolve_current().unwrap_err().to_string(), refused);
+    std::fs::remove_file(&key).unwrap();
+    std::fs::rename(&real, &key).unwrap();
+    assert!(api.resolve_current().unwrap().r#ref.exact);
+}
+

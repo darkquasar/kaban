@@ -34,7 +34,7 @@ use kaban_codegraph::{HeadCache, HeadInput, ReadError, Resolved, SqliteCodeReade
 use kaban_core::{CommitSha, ViewName};
 
 use super::CodeError;
-use crate::api::KabanApi;
+use crate::api::{KabanApi, RepoIdError};
 use crate::git::{GitError, GitRunner};
 
 /// The ancestor window of G1-F8.
@@ -54,8 +54,9 @@ pub(crate) struct HeadSource {
     /// when set, a view answers only if the store's code was imported from this repository
     /// (another clone at the same commit has another id).
     keys: Option<PathBuf>,
-    /// That id, derived once (the root and the key do not change), or why it could not be.
-    repo_id: OnceLock<Result<String, String>>,
+    /// That id once derived (the root and the key do not change); a failed derivation is not
+    /// kept, so a transient git or key-read failure retries on the next request.
+    repo_id: OnceLock<String>,
 }
 
 /// Why the head fetch produced nothing usable (traced by class, never returned as text).
@@ -281,15 +282,32 @@ impl KabanApi {
     /// `root`; an unbound one (a test or bench store) skips the check.
     ///
     /// # Errors
-    /// [`CodeError::NoSnapshot`] when the id cannot be derived, no catalog is wired, or the
-    /// store holds no code or another repository's; a `store` read failure by class.
+    /// [`CodeError::NoSnapshot`] when the id cannot be derived (no `codegraph.key` among
+    /// them), no catalog is wired, or the store holds no code or another repository's;
+    /// [`CodeError::Read`] `codegraph_key` when the key fails the private-file
+    /// checks; a `store` read failure by class.
     fn check_code_binding(&self, root: &Path) -> Result<(), CodeError> {
         let Some(keys) = self.head.keys.as_deref() else {
             return Ok(());
         };
-        let id = self.head.repo_id.get_or_init(|| self.repo_id(root, keys));
-        let (Ok(id), Some(catalog)) = (id, &self.catalog) else {
-            tracing::debug!(class = "unbound", "repository not identified; no snapshot");
+        let id = match self.head.repo_id.get() {
+            Some(id) => id,
+            None => match self.repo_id(root, keys) {
+                Ok(id) => self.head.repo_id.get_or_init(|| id),
+                Err(RepoIdError::KeyRefused(why)) => {
+                    tracing::debug!(why, "codegraph key refused");
+                    return Err(CodeError::Read {
+                        class: "codegraph_key",
+                    });
+                }
+                Err(e @ RepoIdError::Unknown(_)) => {
+                    tracing::debug!(error = %e, "repository not identified; no snapshot");
+                    return Err(CodeError::NoSnapshot);
+                }
+            },
+        };
+        let Some(catalog) = &self.catalog else {
+            tracing::debug!(class = "unbound", "no catalog; no snapshot");
             return Err(CodeError::NoSnapshot);
         };
         match catalog.code_repository_is(id) {

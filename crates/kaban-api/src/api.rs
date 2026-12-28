@@ -100,6 +100,24 @@ pub trait CatalogMaintenance: Send + Sync {
     fn reindex_graph(&self) -> Result<(), StoreError>;
 }
 
+/// Why [`KabanApi::repo_id`] derived no id.
+#[derive(Debug)]
+pub(crate) enum RepoIdError {
+    /// Git, the path gate or a missing key left no id: no code of this repository can resolve.
+    Unknown(String),
+    /// `codegraph.key` exists but fails the private-file checks (its class).
+    KeyRefused(String),
+}
+
+impl std::fmt::Display for RepoIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(why) => write!(f, "the repository is unknown ({why})"),
+            Self::KeyRefused(why) => write!(f, "the codegraph key is refused ({why})"),
+        }
+    }
+}
+
 /// The capability surface: store + denylist policy + keyed-hash signer.
 #[derive(Clone)]
 pub struct KabanApi {
@@ -219,7 +237,7 @@ impl KabanApi {
         let git_live = match self.config.repo_root.as_deref() {
             None => Err("no git repository".to_owned()),
             Some(root) => match self.repo_id(root, keys) {
-                Err(why) => Err(why),
+                Err(why) => Err(why.to_string()),
                 Ok(id) => match catalog.code_repository_is(&id)? {
                     None => Err("no code imported".to_owned()),
                     Some(false) => Err("the code was imported from another repository".to_owned()),
@@ -238,10 +256,17 @@ impl KabanApi {
     }
 
     /// The id `kaban-index` keys the repository at `root` by: its canonical git common
-    /// directory under the `codegraph` key in `keys`; otherwise why it could not be derived.
-    pub(crate) fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, String> {
+    /// directory, gated as the indexer gates it (a path the policy would mask or reject is not
+    /// a path code is keyed on), under the key `keys/codegraph.key`. The key is read through the
+    /// private-file checks and never created here (`kaban-index` creates it).
+    ///
+    /// # Errors
+    /// [`RepoIdError::Unknown`] when git, the path gate or a missing key leaves no id;
+    /// [`RepoIdError::KeyRefused`] when the key exists but fails the checks.
+    pub(crate) fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, RepoIdError> {
         use kaban_codegraph::identity;
-        let unknown = |e: &dyn std::fmt::Display| format!("the repository is unknown ({e})");
+        use std::io::Read as _;
+        let unknown = |e: &dyn std::fmt::Display| RepoIdError::Unknown(e.to_string());
         let common = self
             .git
             .run(root, &["rev-parse", "--git-common-dir"])
@@ -250,8 +275,26 @@ impl KabanApi {
         let common = common
             .to_str()
             .ok_or_else(|| unknown(&"a non-UTF-8 path"))?;
-        let key = kaban_policy::open_or_create_key(keys, "codegraph").map_err(|e| unknown(&e))?;
-        Ok(identity::repo_id(&identity::RepoIdKey::new(*key), common))
+        let verdict = self.pol().scan(common);
+        if verdict.rejected || !verdict.hits.is_empty() {
+            return Err(unknown(&"the repository path is refused"));
+        }
+        let mut file = match identity::open_private_file(&keys.join("codegraph.key")) {
+            Ok(file) => file,
+            Err(identity::PrivateFileError::NotFound) => return Err(unknown(&"no codegraph key")),
+            Err(e) => return Err(RepoIdError::KeyRefused(e.to_string())),
+        };
+        let mut bytes = [0u8; 32];
+        let mut rest = [0u8; 1];
+        let read = file
+            .read_exact(&mut bytes)
+            .and_then(|()| file.read(&mut rest));
+        let key = identity::RepoIdKey::new(bytes);
+        bytes.fill(0);
+        match read {
+            Ok(0) => Ok(identity::repo_id(&key, common)),
+            Ok(_) | Err(_) => Err(RepoIdError::KeyRefused("not 32 bytes".to_owned())),
+        }
     }
 
     /// Rebuild the derived indexes `which` names from the canonical rows (`kaban reindex`,

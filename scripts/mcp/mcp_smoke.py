@@ -319,10 +319,8 @@ check("hunter2" not in err.lower() and "hunter2" not in "".join(raw_out).lower()
 check("call_tool{tool=remember}" in err, "call_tool span carries the tool name only")
 # the key file lives under KABAN_HOME/keys (core-spec S3), never in ~/.kaban
 if not docker_image:
-    # code resolution also derives the repository id under the shared `codegraph` key
     keys = glob.glob(os.path.join(kaban_home, "keys", "*.key"))
-    audit = [k for k in keys if os.path.basename(k) != "codegraph.key"]
-    check(len(audit) == 1 and all(os.stat(k).st_size == 32 and oct(os.stat(k).st_mode & 0o777) == "0o600" for k in keys), f"one 32-byte audit key file, mode 0600, under KABAN_HOME/keys ({sorted(os.path.basename(k) for k in keys)})")
+    check(len(keys) == 1 and os.stat(keys[0]).st_size == 32 and oct(os.stat(keys[0]).st_mode & 0o777) == "0o600", "one 32-byte key file, mode 0600, under KABAN_HOME/keys")
 
 # CLI section (M4 C4.6): the same binary, db, policy and KABAN_HOME, after the server exited; the
 # CLI goes through the same seam as the MCP adapter (M4-3) and binds the same workspace from this
