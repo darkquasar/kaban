@@ -156,16 +156,15 @@ fn policy_path() -> PathBuf {
     repo_root().join("examples/policy.yaml")
 }
 
-/// Import `rows` as the code layer of `meta.commit` of `repo` (its directory name, the server's
-/// repository identity) into the project database of `s` (spec 11 T16: `kaban-index index
-/// --db` ends in the same `apply_batch`).
-fn import(s: &Scratch, repo: &Path, rows: &Rows, meta: &Meta, policy: &Policy) {
+/// Import `rows` as the code layer of `meta.commit` under `meta.repo_id` (the repository
+/// identity the server checks) into the project database of `s` (spec 11 T16: `kaban-index
+/// index --db` ends in the same `apply_batch`).
+fn import(s: &Scratch, rows: &Rows, meta: &Meta, policy: &Policy) {
     let store = SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
     let ws = WorkspaceId::new(WORKSPACE);
-    let name = repo.file_name().unwrap().to_str().unwrap();
     let mut batch = WriteBatch::new(ws.clone(), Vec::new());
     let meta_rows = rows.meta_rows(meta, policy).rows;
-    batch.code_layer = Some(rows.code_layer(name, &meta.commit, None, 0, meta_rows));
+    batch.code_layer = Some(rows.code_layer(&meta.repo_id, &meta.commit, None, 0, meta_rows));
     store
         .apply_batch(batch, &WriteCtx::new(ws, Actor::Agent))
         .expect("import");
@@ -174,7 +173,7 @@ fn import(s: &Scratch, repo: &Path, rows: &Rows, meta: &Meta, policy: &Policy) {
 /// Decode, gate, admit, derive and import the C2 code layer from the committed index bytes
 /// under `policy`, as `kaban-api/tests/code_tools.rs` `publish_go` does; `policy_version` is
 /// the live policy's hash so the server reports the snapshot's policy as `current`.
-fn publish_go(s: &Scratch, repo: &Path, repo_id: &str, policy: &Policy) {
+fn publish_go(s: &Scratch, repo_id: &str, policy: &Policy) {
     let a = decode_and_gate(&fixture_bytes("go-drivers/index.scip"), policy).expect("gate A");
     let b =
         decode_and_gate(&fixture_bytes("go-drivers/index-notest.scip"), policy).expect("gate B");
@@ -192,12 +191,12 @@ fn publish_go(s: &Scratch, repo: &Path, repo_id: &str, policy: &Policy) {
             container_image_digest: None,
         },
     };
-    import(s, repo, &rows, &meta, policy);
+    import(s, &rows, &meta, policy);
 }
 
 /// [`publish_go`] with the Rust producer's coverage sidecar attached (R-1: the rows a
 /// `kaban-index index` run writes from `coverage.json`), so the answers carry its figures.
-fn publish_go_with_coverage(s: &Scratch, repo: &Path, repo_id: &str, policy: &Policy) {
+fn publish_go_with_coverage(s: &Scratch, repo_id: &str, policy: &Policy) {
     let a = decode_and_gate(&fixture_bytes("go-drivers/index.scip"), policy).expect("gate A");
     let admitted_a = admit_index(&a);
     let mut rows = Rows::derive(&admitted_a, None, policy);
@@ -213,7 +212,7 @@ fn publish_go_with_coverage(s: &Scratch, repo: &Path, repo_id: &str, policy: &Po
             container_image_digest: None,
         },
     };
-    import(s, repo, &rows, &meta, policy);
+    import(s, &rows, &meta, policy);
 }
 
 /// A `coverage.json` as the Rust producer writes it (every counter and the per-crate table).
@@ -260,7 +259,7 @@ fn code_implementers_over_stdio_fixture_derived() {
     let key = write_codegraph_key(&s.home());
     let dir = snapshot_dir(&s.home(), &key, &repo);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
-    publish_go(&s, &repo, &repo_id, &policy);
+    publish_go(&s, &repo_id, &policy);
 
     let policy_file = policy_path();
     let mut c = McpClient::start(&Spawn {
@@ -384,7 +383,7 @@ fn coverage_in_every_answer_and_in_the_index_resource_fixture_derived() {
     let repo = go_repo(&s.0, "repo");
     let dir = snapshot_dir(&s.home(), &key, &repo);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
-    publish_go_with_coverage(&s, &repo, &repo_id, &policy);
+    publish_go_with_coverage(&s, &repo_id, &policy);
     let mut c = McpClient::start(&Spawn {
         home: &s.home(),
         db: &s.db(),
@@ -471,7 +470,7 @@ fn coverage_in_every_answer_and_in_the_index_resource_fixture_derived() {
     let other = go_repo(&s.0, "other");
     let dir = snapshot_dir(&s.home(), &key, &other);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
-    publish_go(&s, &other, &repo_id, &policy);
+    publish_go(&s, &repo_id, &policy);
     let mut c = McpClient::start(&Spawn {
         home: &s.home(),
         db: &s.db(),

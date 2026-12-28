@@ -124,7 +124,8 @@ pub(crate) fn run(
             engine,
         },
     )
-    .with_catalog(catalog);
+    .with_catalog(catalog)
+    .with_code_binding(keys_dir);
     // `run_tool` owns the gate and the printing; the verdict decides the exit code on top of
     // it (0 printed and ok, 5 printed and not ok; a withheld report keeps the seam's 2)
     let verdict = Cell::new(true);

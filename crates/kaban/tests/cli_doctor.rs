@@ -9,6 +9,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 mod common;
+#[path = "common/mcp_client.rs"]
+mod mcp_client;
 
 use common::Scratch;
 use kaban_core::{
@@ -527,7 +529,11 @@ fn a_symbol_renamed_away_in_the_imported_code_is_listed_stale() {
     .trim()
     .to_owned();
 
-    // the bound workspace and repository identity are the root's name (M3-23)
+    // the bound workspace and repository identity are the root's name (M3-23); the code is
+    // imported under the id `kaban-index` derives for the repository, which doctor checks
+    let key = mcp_client::write_codegraph_key(&s.home());
+    let dir = mcp_client::snapshot_dir(&s.home(), &key, &repo);
+    let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
     let store = SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
     let ctx = WriteCtx::new(WorkspaceId::new("repo"), Actor::Agent);
     let coderef = |symbol: &str| -> String {
@@ -576,7 +582,7 @@ fn a_symbol_renamed_away_in_the_imported_code_is_listed_stale() {
     };
     let mut batch = WriteBatch::new(WorkspaceId::new("repo"), Vec::new());
     batch.code_layer = Some(CodeLayerInput {
-        repo: "repo".into(),
+        repo: repo_id,
         commit: CommitSha::parse(&head).unwrap(),
         parent: None,
         committed_at_ms: 1_700_000_000_000,

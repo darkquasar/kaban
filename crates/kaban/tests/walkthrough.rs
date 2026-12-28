@@ -76,6 +76,14 @@ fn cli(s: &Scratch, root: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// The id `kaban-index` keys the repository at `root` by, under the home's codegraph key:
+/// the server resolves code only when the store's code was imported under it.
+fn repo_id(s: &Scratch, root: &Path) -> String {
+    let key = mcp_client::write_codegraph_key(&s.home());
+    let dir = mcp_client::snapshot_dir(&s.home(), &key, root);
+    dir.file_name().unwrap().to_str().unwrap().to_owned()
+}
+
 fn start(s: &Scratch, root: &Path) -> McpClient {
     McpClient::start(&Spawn {
         home: &s.home(),
@@ -308,7 +316,7 @@ fn step6(s: &Scratch, root: &Path, mcp: &mut McpClient, decision: &str) -> Value
     let (files, rows) = shop_rows::rows(true);
     cg_fixture::build_rows(
         &store(s),
-        "shop",
+        &repo_id(s, root),
         &commit,
         Some(&parent),
         Policy::empty().effective_hash(),
@@ -393,7 +401,7 @@ fn step1(s: &Scratch, root: &Path) -> (McpClient, String) {
     let (files, rows) = shop_rows::rows(false);
     cg_fixture::build_rows(
         &store(s),
-        "shop",
+        &repo_id(s, root),
         &commit,
         None,
         Policy::empty().effective_hash(),

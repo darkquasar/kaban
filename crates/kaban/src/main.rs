@@ -355,7 +355,10 @@ fn open_api(
     let initialize = mode == OpenMode::Service || store.migration().from != store.migration().to;
     let store = Arc::new(store);
     let catalog = Arc::new(cli::compact::StoreCatalog(Arc::clone(&store)));
-    let api = assemble_api_with(cli, policy, store, engine)?.with_catalog(catalog);
+    // code resolves only when the store's code was imported from the enclosing repository
+    let api = assemble_api_with(cli, policy, store, engine)?
+        .with_catalog(catalog)
+        .with_code_binding(&keys_dir);
     // the startup ontology load (engine-spec EN-F2): `.kaban/ontology/*.yaml` of the enclosing
     // repository in sorted path order; hooks (`assemble_api` callers) skip it, as they never
     // create or migrate anything either
