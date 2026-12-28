@@ -434,6 +434,158 @@ const TRAVERSAL: &[Case] = &[
     },
 ];
 
+const SHAPING: &[Case] = &[
+    Case {
+        name: "an optional partner counts two for one node and zero for another",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) OPTIONAL MATCH (a)-->(b) \
+                      COLUMNS (a.summary AS a, count(b) AS n))",
+        hand_sql: "SELECT s.summary, count(e.dst) FROM nodes s LEFT JOIN edges e ON e.src = s.id \
+                   GROUP BY s.id",
+        params: &[],
+        expected: &[
+            &["grep call", "1"],
+            &["harbor", "2"],
+            &["log", "0"],
+            &["parse", "1"],
+            &["sed call", "1"],
+        ],
+    },
+    Case {
+        name: "an optional branch matches whole or leaves every variable of it null",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) OPTIONAL MATCH (a)-->(b:Entity) \
+                      WHERE b.summary = 'log' COLUMNS (a.summary AS a, b.summary AS b))",
+        hand_sql: "SELECT s.summary, (SELECT d.summary FROM edges e JOIN nodes d ON d.id = e.dst \
+                   WHERE e.src = s.id AND d.label = 'Entity' AND d.summary = 'log') FROM nodes s",
+        params: &[],
+        expected: &[
+            &["grep call", "-"],
+            &["harbor", "log"],
+            &["log", "-"],
+            &["parse", "log"],
+            &["sed call", "log"],
+        ],
+    },
+    Case {
+        name: "an optional two-hop branch is null when its second hop is missing",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) \
+                      OPTIONAL MATCH (t)-[:INVOKES]->(m)-[:RELATES_TO]->(b) \
+                      COLUMNS (t.tool AS t, m.summary AS m, b.summary AS b))",
+        hand_sql: "SELECT t.tool, (SELECT d.summary FROM INVOKES i JOIN RELATES_TO r \
+                   ON r.src = i.dst JOIN nodes d ON d.id = i.dst WHERE i.src = t.id), \
+                   (SELECT d.summary FROM INVOKES i JOIN RELATES_TO r ON r.src = i.dst \
+                   JOIN nodes d ON d.id = r.dst WHERE i.src = t.id) FROM ToolCall t",
+        params: &[],
+        expected: &[&["grep", "parse", "log"], &["sed", "-", "-"]],
+    },
+    Case {
+        name: "an optional shortest path reads its traversal per bound node",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) \
+                      OPTIONAL MATCH shortestPath((a)-[:RELATES_TO*..2]->(b {summary: 'log'})) \
+                      COLUMNS (a.summary AS a, b.summary AS b))",
+        hand_sql: "SELECT s.summary, (SELECT d.summary FROM expand(s.id, 'RELATES_TO', 2, 1500) x \
+                   JOIN nodes d ON d.id = x.id WHERE x.kind = 'node' AND d.summary = 'log') \
+                   FROM nodes s WHERE s.label = 'Entity'",
+        params: &[],
+        expected: &[&["log", "-"], &["parse", "log"]],
+    },
+    Case {
+        name: "WITH carries a node and a count, filters on it and matches the node again",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-->(b) WITH a, count(b) AS n \
+                      WHERE n > 1 MATCH (a)-[:MENTIONS]->(c) \
+                      COLUMNS (a.summary AS a, n AS n, c.summary AS c))",
+        hand_sql: "SELECT s.summary, k.n, d.summary FROM (SELECT src, count(*) AS n FROM edges \
+                   GROUP BY src HAVING count(*) > 1) k JOIN nodes s ON s.id = k.src \
+                   JOIN MENTIONS m ON m.src = k.src JOIN nodes d ON d.id = m.dst",
+        params: &[],
+        expected: &[&["harbor", "2", "log"]],
+    },
+    Case {
+        name: "WITH projects a value and a labelled node reads its label column after it",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) WITH t, t.ms AS ms \
+                      WHERE ms > 6 COLUMNS (t.tool AS tool, ms AS ms))",
+        hand_sql: "SELECT tool, ms FROM ToolCall WHERE ms > 6",
+        params: &[],
+        expected: &[&["sed", "9"]],
+    },
+    Case {
+        name: "aggregates over one implicit group",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall)-[r:INVOKES]->(e) \
+                      COLUMNS (count(*) AS n, sum(t.ms) AS s, min(t.ms) AS lo, max(t.ms) AS hi, \
+                      avg(r.weight) AS w))",
+        hand_sql: "SELECT count(*), sum(t.ms), min(t.ms), max(t.ms), avg(i.weight) \
+                   FROM INVOKES i JOIN ToolCall t ON t.id = i.src",
+        params: &[],
+        expected: &[&["2", "14", "5", "9", "4.5"]],
+    },
+    Case {
+        name: "non-aggregate items group the rows and DISTINCT counts distinct values",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-->(b) \
+                      COLUMNS (a.label AS l, count(DISTINCT b.label) AS d, count(b) AS n))",
+        hand_sql: "SELECT s.label, count(DISTINCT d.label), count(*) FROM edges e \
+                   JOIN nodes s ON s.id = e.src JOIN nodes d ON d.id = e.dst GROUP BY s.label",
+        params: &[],
+        expected: &[
+            &["Entity", "1", "1"],
+            &["Fact", "1", "2"],
+            &["ToolCall", "1", "2"],
+        ],
+    },
+    Case {
+        name: "collect gathers present partners and leaves an absent one empty",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+                      OPTIONAL MATCH (a)-[:RELATES_TO]->(b) \
+                      COLUMNS (a.summary AS a, collect(b.summary) AS bs))",
+        hand_sql: "SELECT s.summary, (SELECT json_group_array(d.summary) FROM RELATES_TO r \
+                   JOIN nodes d ON d.id = r.dst WHERE r.src = s.id) FROM nodes s",
+        params: &[],
+        expected: &[
+            &["grep call", "[]"],
+            &["harbor", "[\"parse\"]"],
+            &["log", "[]"],
+            &["parse", "[\"log\"]"],
+            &["sed call", "[]"],
+        ],
+    },
+    Case {
+        name: "DISTINCT drops repeated rows",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-->(b) \
+                      COLUMNS (DISTINCT b.summary AS b))",
+        hand_sql: "SELECT DISTINCT d.summary FROM edges e JOIN nodes d ON d.id = e.dst",
+        params: &[],
+        expected: &[&["log"], &["parse"]],
+    },
+    Case {
+        name: "ORDER BY and LIMIT keep the first rows in order",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+                      COLUMNS (a.summary AS s ORDER BY s DESC LIMIT 2))",
+        hand_sql: "SELECT summary FROM nodes ORDER BY summary DESC LIMIT 2",
+        params: &[],
+        expected: &[&["parse"], &["sed call"]],
+    },
+    Case {
+        name: "WITH orders, skips and limits before the next clause",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+                      WITH a ORDER BY a.summary SKIP 1 LIMIT 2 COLUMNS (a.summary AS s))",
+        hand_sql: "SELECT summary FROM nodes ORDER BY summary LIMIT 2 OFFSET 1",
+        params: &[],
+        expected: &[&["harbor"], &["log"]],
+    },
+    Case {
+        name: "a later MATCH adds a label to a variable bound without one",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t) WHERE t.summary <> 'harbor' \
+                      MATCH (t:ToolCall) COLUMNS (t.tool AS tool, t.summary AS s))",
+        hand_sql: "SELECT tool, n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id",
+        params: &[],
+        expected: &[&["grep", "grep call"], &["sed", "sed call"]],
+    },
+];
+
+#[test]
+fn class_c_shaping_patterns_return_the_rows_of_hand_written_sql() {
+    let scratch = Scratch::new("pattern", "shaping");
+    check(&pattern_store(&scratch), &ViewName::Main, SHAPING);
+}
+
 #[test]
 fn class_b_traversal_patterns_return_the_rows_of_hand_written_sql() {
     let scratch = Scratch::new("pattern", "traversal");

@@ -9,10 +9,11 @@ use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{Result, ViewName};
 use kaban_vtab::Value;
 use open_cypher::ast::{
-    BinaryOperator as B, ClauseKind, Expr, ExprKind, IntegerRadix, LabelExpression,
-    LabelExpressionKind, LiteralKind, MatchClause, Name, NodePattern, ParameterName, PathFactor,
-    PathFactorKind, PathMode, ProjectionClause, ProjectionItemKind, QuantifierKind, QueryKind,
-    RelationshipDirection, RelationshipPattern, StatementKind, UnaryOperator,
+    BinaryOperator as B, ClauseKind, Expr, ExprKind, FunctionInvocation, IntegerRadix,
+    LabelExpression, LabelExpressionKind, LiteralKind, MatchClause, Name, NodePattern, NullOrder,
+    ParameterName, PathFactor, PathFactorKind, PathMode, ProjectionClause, ProjectionItemKind,
+    QuantifierKind, QueryKind, RelationshipDirection, RelationshipPattern, SetQuantifier,
+    SortDirection, StatementKind, UnaryOperator, WithClause,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -59,16 +60,21 @@ pub(super) fn lower(
         budget,
         lease: budget.reserve(0)?,
         vars: BTreeMap::new(),
+        values: BTreeMap::new(),
         sources: Vec::new(),
         filters: Vec::new(),
+        branches: Vec::new(),
+        optional: false,
+        aggregates: None,
     };
     let clauses = &regular.head.kind.clauses;
     for (i, clause) in clauses.iter().enumerate() {
         budget.check()?;
         match &clause.kind {
             ClauseKind::Match(m) => lowering.pattern(m)?,
+            ClauseKind::With(w) => lowering.with(w)?,
             ClauseKind::Return(r) if i + 1 == clauses.len() => {
-                return lowering.select(&r.projection);
+                return Ok(lowering.select(&r.projection, false)?.0);
             }
             other => return Err(refused(clause_name(other), "outside the pattern language")),
         }
@@ -112,6 +118,33 @@ enum Role {
     /// One correlated `expand` stream: a variable-length hop, a `shortestPath` pair or a
     /// per-commit one-step edge.
     Path,
+    /// The rows of the scope before a `WITH`, read only through the bindings it carries.
+    Scope,
+}
+
+/// How a source joins the sources before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Inner,
+    /// A node carried across `WITH`, read again by id: null when an OPTIONAL MATCH left it so.
+    Carried,
+    /// A source of OPTIONAL MATCH branch `n`.
+    Optional(usize),
+}
+
+/// The sources `first..end` of one OPTIONAL MATCH and the filters of its pattern and `WHERE`.
+struct Branch {
+    first: usize,
+    end: usize,
+    filters: Vec<String>,
+}
+
+/// What one `WITH` item carries into the next scope, by name.
+enum Carry {
+    /// A node variable and its label, read again from its view by id.
+    Node(String, Option<String>),
+    /// A projected value.
+    Value(String),
 }
 
 /// The `expand` columns a [`Role::Path`] variable reads.
@@ -139,6 +172,7 @@ struct Source {
     object: (&'static str, String),
     /// The join condition on the sources before it (none for the first).
     on: Vec<String>,
+    join: Join,
     /// The alias of the `nodes` or `edges` row joined for a core field, once one is read.
     core: Option<String>,
     /// SQL for the edge's stored relationship name, for uniqueness and the core join.
@@ -154,9 +188,17 @@ struct Lowering<'a> {
     /// The SQL text built so far, charged before it grows: edge uniqueness alone grows with
     /// the square of the chain length.
     lease: BudgetLease,
+    /// Node and relationship variables in scope, by source.
     vars: BTreeMap<String, usize>,
+    /// Value variables a `WITH` projected, as SQL.
+    values: BTreeMap<String, String>,
     sources: Vec<Source>,
     filters: Vec<String>,
+    branches: Vec<Branch>,
+    /// Inside an OPTIONAL MATCH: the variables bound before it stay bound whatever it matches.
+    optional: bool,
+    /// Inside a projection item: whether an aggregate was lowered; `None` where none may be.
+    aggregates: Option<bool>,
 }
 
 fn text(v: &Value) -> Option<&str> {
@@ -220,6 +262,7 @@ impl Lowering<'_> {
             view: format!("temp.{}", identifier(view)),
             object,
             on: Vec::new(),
+            join: Join::Inner,
             core: None,
             rel: String::new(),
             endpoint: String::new(),
@@ -232,6 +275,9 @@ impl Lowering<'_> {
             return Ok(None);
         };
         let var = name(variable)?;
+        if self.values.contains_key(var) {
+            return Err(refused(var, "a value, not a node or relationship"));
+        }
         match self.vars.get(var) {
             Some(&n) if self.sources[n].role == role && role == Role::Node => Ok(Some(n)),
             Some(_) => Err(refused(var, "a variable bound twice")),
@@ -239,10 +285,16 @@ impl Lowering<'_> {
         }
     }
 
+    /// One MATCH; an OPTIONAL one becomes a [`Branch`] of the sources and filters it adds.
     fn pattern(&mut self, m: &MatchClause) -> Result<()> {
-        if m.optional {
-            return Err(refused("OPTIONAL MATCH", "not lowered yet"));
+        let (first, mark) = (self.sources.len(), self.filters.len());
+        if m.optional && first == 0 {
+            return Err(refused(
+                "OPTIONAL MATCH",
+                "an OPTIONAL MATCH follows a MATCH",
+            ));
         }
+        self.optional = m.optional;
         if let Some(mode) = &m.mode {
             return Err(refused(
                 match mode.kind {
@@ -327,7 +379,7 @@ impl Lowering<'_> {
                 format!("{}.\"from_id\"", s.alias),
                 format!("{}.\"id\"", s.alias),
             ),
-            Role::Node | Role::Edge => (
+            Role::Node | Role::Edge | Role::Scope => (
                 format!("{}.\"src\"", s.alias),
                 format!("{}.\"dst\"", s.alias),
             ),
@@ -352,7 +404,39 @@ impl Lowering<'_> {
             let filter = self.expr(w, 0)?;
             self.filters.push(filter);
         }
+        if m.optional {
+            let end = self.sources.len();
+            if end == first {
+                return Err(refused(
+                    "OPTIONAL MATCH",
+                    "an OPTIONAL MATCH binds a new node or relationship",
+                ));
+            }
+            let branch = self.branches.len();
+            for s in &mut self.sources[first..] {
+                s.join = Join::Optional(branch);
+            }
+            let filters = self.filters.split_off(mark);
+            self.branches.push(Branch {
+                first,
+                end,
+                filters,
+            });
+            self.optional = false;
+        }
         Ok(())
+    }
+
+    /// A node source reading `label`'s view, or every node without one.
+    fn node_view(&mut self, label: Option<&str>) -> Result<usize> {
+        let (view, object) = match label {
+            None => ("nodes".to_owned(), ("view", "nodes".to_owned())),
+            Some(label) => match self.object("label", label)? {
+                Some((sql, _)) => (sql, ("label", label.to_owned())),
+                None => return Err(refused(label, "unknown label")),
+            },
+        };
+        Ok(self.push(Role::Node, &view, object))
     }
 
     /// Binds a node pattern; `after` names the edge it closes, its left node and the pattern.
@@ -366,24 +450,32 @@ impl Lowering<'_> {
             Some(labels) => Some(single_label(labels)?),
         };
         let n = if let Some(n) = self.bind(node.variable.as_ref(), Role::Node)? {
-            if let Some(label) = label
-                && self.sources[n].object != ("label", label.to_owned())
-            {
-                return Err(refused(
-                    "multiple labels",
-                    "a node has one label in a pattern",
-                ));
+            match label {
+                Some(label) if self.sources[n].object != ("label", label.to_owned()) => {
+                    if self.sources[n].object.0 == "label" {
+                        return Err(refused(
+                            "multiple labels",
+                            "a node has one label in a pattern",
+                        ));
+                    }
+                    // A variable bound without a label gains one: its label's view, by id.
+                    let labelled = self.node_view(Some(label))?;
+                    let on = format!(
+                        "{}.\"id\" = {}.\"id\"",
+                        self.sources[labelled].alias, self.sources[n].alias
+                    );
+                    self.sources[labelled].on.push(on);
+                    if !self.optional
+                        && let Some(variable) = &node.variable
+                    {
+                        self.vars.insert(name(variable)?.to_owned(), labelled);
+                    }
+                    labelled
+                }
+                _ => n,
             }
-            n
         } else {
-            let (view, object) = match label {
-                None => ("nodes".to_owned(), ("view", "nodes".to_owned())),
-                Some(label) => match self.object("label", label)? {
-                    Some((sql, _)) => (sql, ("label", label.to_owned())),
-                    None => return Err(refused(label, "unknown label")),
-                },
-            };
-            let n = self.push(Role::Node, &view, object);
+            let n = self.node_view(label)?;
             if let Some(variable) = &node.variable {
                 self.vars.insert(name(variable)?.to_owned(), n);
             }
@@ -437,7 +529,7 @@ impl Lowering<'_> {
                     "a relationship variable; read the path through shortest_path",
                 ));
             }
-            if self.vars.contains_key(var) {
+            if self.vars.contains_key(var) || self.values.contains_key(var) {
                 return Err(refused(var, "a variable bound twice"));
             }
         }
@@ -619,7 +711,7 @@ impl Lowering<'_> {
             return Ok(format!("{}.{}", self.sources[n].alias, identifier(&column)));
         }
         let core = match self.sources[n].role {
-            Role::Node => "nodes",
+            Role::Node | Role::Scope => "nodes",
             Role::Edge | Role::Path => "edges",
         };
         let Some(column) = self.column("view", core, key) else {
@@ -688,6 +780,9 @@ impl Lowering<'_> {
             },
             ExprKind::Variable(v) => {
                 let var = name(v)?;
+                if let Some(value) = self.values.get(var) {
+                    return Ok(value.clone());
+                }
                 match self.vars.get(var) {
                     Some(&n) if self.sources[n].role == Role::Node => {
                         format!("{}.\"id\"", self.sources[n].alias)
@@ -757,94 +852,309 @@ impl Lowering<'_> {
                 let inner = sub(expression, self)?;
                 format!("({inner} IS {}NULL)", if *negated { "NOT " } else { "" })
             }
+            ExprKind::Function(f) => self.aggregate(f, nesting)?,
             other => return Err(refused(expr_name(other), "not lowered yet")),
         })
     }
 
-    fn select(&mut self, p: &ProjectionClause) -> Result<String> {
-        if p.quantifier.is_some() {
-            return Err(refused("DISTINCT", "not lowered yet"));
+    /// `count`, `sum`, `avg`, `min`, `max` and `collect` (a JSON array of the non-null values),
+    /// inside a projection item only and never nested.
+    fn aggregate(&mut self, f: &FunctionInvocation, nesting: u64) -> Result<String> {
+        let [function] = f.name.parts.as_slice() else {
+            return Err(refused("function call", "outside the pattern language"));
+        };
+        let function = name(function)?;
+        let lowered = function.to_ascii_lowercase();
+        let sql = match lowered.as_str() {
+            "count" | "sum" | "avg" | "min" | "max" => lowered.as_str(),
+            "collect" => "json_group_array",
+            _ => return Err(refused(function, "not lowered yet")),
+        };
+        if self.aggregates.is_none() {
+            return Err(refused(
+                function,
+                "an aggregate is a WITH or COLUMNS item, never nested",
+            ));
         }
-        if p.order_by.is_some() {
-            return Err(refused("ORDER BY", "not lowered yet"));
+        let distinct = match f.quantifier.as_ref().map(|q| q.kind) {
+            None | Some(SetQuantifier::All) => "",
+            Some(SetQuantifier::Distinct) => "DISTINCT ",
+            Some(_) => return Err(refused("set quantifier", "outside the pattern language")),
+        };
+        let argument = match f.arguments.as_slice() {
+            [star]
+                if sql == "count"
+                    && distinct.is_empty()
+                    && matches!(star.kind, ExprKind::Wildcard) =>
+            {
+                "*".to_owned()
+            }
+            [argument] => {
+                self.aggregates = None;
+                self.expr(argument, nesting + 1)?
+            }
+            _ => return Err(refused(function, "takes one argument")),
+        };
+        self.aggregates = Some(true);
+        Ok(if sql == "json_group_array" {
+            format!("json_group_array({distinct}{argument}) FILTER (WHERE {argument} IS NOT NULL)")
+        } else {
+            format!("{sql}({distinct}{argument})")
+        })
+    }
+
+    /// `WITH`: the scope so far becomes one subquery; the next scope reads it through the
+    /// bindings it projects (nodes again by id, values by column) and nothing else.
+    fn with(&mut self, w: &WithClause) -> Result<()> {
+        let (sql, carried) = self.select(&w.projection, true)?;
+        self.vars.clear();
+        self.values.clear();
+        self.sources.clear();
+        self.filters.clear();
+        self.branches.clear();
+        let scope = self.push(Role::Scope, "", ("view", "WITH".to_owned()));
+        self.sources[scope].view = sql;
+        let alias = self.sources[scope].alias.clone();
+        for (i, carry) in carried.into_iter().enumerate() {
+            let column = format!("{alias}.{}", identifier(&format!("w{i}")));
+            match carry {
+                Carry::Node(var, label) => {
+                    let n = self.node_view(label.as_deref())?;
+                    let source = &mut self.sources[n];
+                    source.join = Join::Carried;
+                    source
+                        .on
+                        .push(format!("{}.\"id\" = {column}", source.alias));
+                    self.vars.insert(var, n);
+                }
+                Carry::Value(var) => {
+                    self.values.insert(var, column);
+                }
+            }
         }
-        if p.skip.is_some() || p.offset.is_some() {
-            return Err(refused("SKIP", "not lowered yet"));
+        if let Some(filter) = &w.where_clause {
+            let filter = self.expr(filter, 0)?;
+            self.filters.push(filter);
         }
-        if p.limit.is_some() {
-            return Err(refused("LIMIT", "not lowered yet"));
-        }
+        Ok(())
+    }
+
+    /// The scope as one parenthesized SELECT of the projection `p`, and what a `WITH` (`with`)
+    /// carries: its columns are `w0, w1, ...`, a `COLUMNS` list's are the aliases. Items holding
+    /// no aggregate group the rows when another item holds one.
+    fn select(&mut self, p: &ProjectionClause, with: bool) -> Result<(String, Vec<Carry>)> {
+        let clause = if with { "WITH" } else { "COLUMNS" };
+        let distinct = match p.quantifier.as_ref().map(|q| q.kind) {
+            None | Some(SetQuantifier::All) => "",
+            Some(SetQuantifier::Distinct) => "DISTINCT ",
+            Some(_) => return Err(refused("set quantifier", "outside the pattern language")),
+        };
         let mut seen = BTreeSet::new();
-        let mut items = Vec::with_capacity(p.items.len());
-        for item in &p.items {
-            let ProjectionItemKind::Expression {
-                expression,
-                alias: Some(alias),
-            } = &item.kind
-            else {
-                return Err(refused("COLUMNS", "each item is <expression> AS <alias>"));
+        let (mut items, mut keys, mut names, mut carried) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut aggregated = false;
+        for (i, item) in p.items.iter().enumerate() {
+            let ProjectionItemKind::Expression { expression, alias } = &item.kind else {
+                return Err(refused(
+                    if with { "WITH *" } else { clause },
+                    "each item is <expression> AS <alias>",
+                ));
             };
-            let alias = name(alias)?;
+            let variable = match &expression.kind {
+                ExprKind::Variable(v) if with => Some(name(v)?),
+                _ => None,
+            };
+            let Some(out) = alias.as_ref().map(name).transpose()?.or(variable) else {
+                return Err(refused(clause, "each item is <expression> AS <alias>"));
+            };
             // SQLite folds ASCII case in names: `x` and `X` are one column.
-            if !seen.insert(alias.to_ascii_lowercase()) {
-                return Err(refused("COLUMNS", "each alias names one column"));
+            if !seen.insert(out.to_ascii_lowercase()) {
+                return Err(refused(clause, "each alias names one column"));
             }
-            let value = self.expr(expression, 0)?;
-            items.push(format!("{value} AS {}", identifier(alias)));
-        }
-        // Each source adds its view, alias, joins and keywords; the filters are joined once.
-        let size = items.iter().map(String::len).sum::<usize>()
-            + self
-                .sources
-                .iter()
-                .map(|s| {
-                    s.view.len()
-                        + 2 * s.alias.len()
-                        + s.on.iter().map(|o| o.len() + 5).sum::<usize>()
-                        + 160
-                })
-                .sum::<usize>()
-            + self.filters.iter().map(|f| f.len() + 5).sum::<usize>()
-            + 32;
-        charge(&mut self.lease, size as u64)?;
-        let mut sql = String::with_capacity(size);
-        let _ = write!(sql, "(SELECT {}", items.join(", "));
-        for (i, s) in self.sources.iter().enumerate() {
-            if i == 0 {
-                let _ = write!(sql, " FROM {} AS {}", s.view, s.alias);
-            } else if s.on.is_empty() {
-                let _ = write!(sql, " JOIN {} AS {}", s.view, s.alias);
+            self.aggregates = Some(false);
+            let value = self.expr(expression, 0);
+            let aggregate = self.aggregates == Some(true);
+            self.aggregates = None;
+            let value = value?;
+            if aggregate {
+                aggregated = true;
             } else {
-                let _ = write!(
-                    sql,
-                    " JOIN {} AS {} ON {}",
-                    s.view,
-                    s.alias,
-                    s.on.join(" AND ")
-                );
+                keys.push(value.clone());
             }
-            if let Some(core) = &s.core {
-                let on = match s.role {
-                    Role::Node => format!("{core}.\"id\" = {}.\"id\"", s.alias),
-                    Role::Edge | Role::Path => format!(
-                        "{core}.\"src\" = {0}.\"src\" AND {core}.\"dst\" = {0}.\"dst\" \
-                         AND {core}.\"rel\" = {1}",
-                        s.alias, s.rel
-                    ),
-                };
-                let view = match s.role {
-                    Role::Node => "nodes",
-                    Role::Edge | Role::Path => "edges",
-                };
-                let _ = write!(sql, " JOIN temp.{} AS {core} ON {on}", identifier(view));
+            let column = if with {
+                format!("w{i}")
+            } else {
+                out.to_owned()
+            };
+            if with {
+                carried.push(match variable.and_then(|v| self.vars.get(v)) {
+                    // `expr` refused a relationship variable: it is read by its properties.
+                    Some(&n) => {
+                        let (kind, declared) = &self.sources[n].object;
+                        Carry::Node(out.to_owned(), (*kind == "label").then(|| declared.clone()))
+                    }
+                    None => Carry::Value(out.to_owned()),
+                });
             }
+            items.push(format!("{value} AS {}", identifier(&column)));
+            names.push((out, column));
         }
-        if !self.filters.is_empty() {
-            let _ = write!(sql, " WHERE {}", self.filters.join(" AND "));
+        let mut tail = String::new();
+        if aggregated && !keys.is_empty() {
+            let _ = write!(tail, " GROUP BY {}", keys.join(", "));
         }
-        sql.push(')');
+        if let Some(order) = &p.order_by {
+            let mut terms = Vec::with_capacity(order.items.len());
+            for item in &order.items {
+                let projected = match &item.expression.kind {
+                    ExprKind::Variable(v) => {
+                        let v = name(v)?;
+                        names
+                            .iter()
+                            .find(|(n, _)| *n == v)
+                            .map(|(_, c)| identifier(c))
+                    }
+                    _ => None,
+                };
+                let term = match projected {
+                    Some(column) => column,
+                    None => self.expr(&item.expression, 0)?,
+                };
+                let direction = match item.direction.as_ref().map(|d| d.kind) {
+                    None | Some(SortDirection::Ascending) => "",
+                    Some(SortDirection::Descending) => " DESC",
+                    Some(_) => return Err(refused("sort direction", "ASC or DESC")),
+                };
+                let nulls = match item.nulls.as_ref().map(|d| d.kind) {
+                    None => "",
+                    Some(NullOrder::First) => " NULLS FIRST",
+                    Some(NullOrder::Last) => " NULLS LAST",
+                    Some(_) => return Err(refused("null order", "NULLS FIRST or NULLS LAST")),
+                };
+                terms.push(format!("{term}{direction}{nulls}"));
+            }
+            let _ = write!(tail, " ORDER BY {}", terms.join(", "));
+        }
+        let skip = p.skip.as_ref().or(p.offset.as_ref());
+        let skip = skip.map(|e| self.expr(e, 0)).transpose()?;
+        let limit = p.limit.as_ref().map(|e| self.expr(e, 0)).transpose()?;
+        match (limit, skip) {
+            (Some(l), Some(s)) => _ = write!(tail, " LIMIT {l} OFFSET {s}"),
+            (Some(l), None) => _ = write!(tail, " LIMIT {l}"),
+            (None, Some(s)) => _ = write!(tail, " LIMIT -1 OFFSET {s}"),
+            (None, None) => {}
+        }
+        let head = format!("(SELECT {distinct}{}", items.join(", "));
+        let sql = self.render(head, &tail)?;
+        Ok((sql, carried))
+    }
+
+    /// `head`, the scope's sources and filters, then `tail`, each piece charged before it is
+    /// appended. An OPTIONAL branch is one unit: each of its sources joins only rows that
+    /// complete the branch, so it matches whole or leaves every variable of it null.
+    fn render(&mut self, head: String, tail: &str) -> Result<String> {
+        charge(&mut self.lease, head.len() as u64)?;
+        let mut sql = head;
+        let mut filters = self.filters.clone();
+        for (i, s) in self.sources.iter().enumerate() {
+            let mut on = s.on.clone();
+            let keyword = match s.join {
+                _ if i == 0 => {
+                    filters.append(&mut on);
+                    "FROM"
+                }
+                Join::Inner => "JOIN",
+                Join::Carried => "LEFT JOIN",
+                Join::Optional(b) => {
+                    let branch = &self.branches[b];
+                    if i > branch.first {
+                        on.push(present(&self.sources[branch.first]));
+                    }
+                    on.extend(self.completes(branch, i));
+                    "LEFT JOIN"
+                }
+            };
+            let mut piece = format!(" {keyword} {} AS {}", s.view, s.alias);
+            if !on.is_empty() {
+                let _ = write!(piece, " ON {}", on.join(" AND "));
+            }
+            if let Some((core, on)) = core(s) {
+                let keyword = if s.join == Join::Inner {
+                    "JOIN"
+                } else {
+                    "LEFT JOIN"
+                };
+                let _ = write!(piece, " {keyword} {core} ON {on}");
+            }
+            charge(&mut self.lease, piece.len() as u64)?;
+            sql.push_str(&piece);
+        }
+        let mut piece = String::new();
+        if !filters.is_empty() {
+            let _ = write!(piece, " WHERE {}", filters.join(" AND "));
+        }
+        piece.push_str(tail);
+        piece.push(')');
+        charge(&mut self.lease, piece.len() as u64)?;
+        sql.push_str(&piece);
         Ok(sql)
     }
+
+    /// The condition that `branch`'s sources after `j`, and its filters, complete a match
+    /// from the sources up to `j`: copies under the same aliases shadow the outer ones.
+    fn completes(&self, branch: &Branch, j: usize) -> Option<String> {
+        let mut from = Vec::new();
+        let mut on = Vec::new();
+        for (i, s) in self.sources[j..branch.end].iter().enumerate() {
+            if i > 0 {
+                from.push(format!("{} AS {}", s.view, s.alias));
+                on.extend(s.on.iter().cloned());
+            }
+            if let Some((core, core_on)) = core(s) {
+                from.push(core);
+                on.push(core_on);
+            }
+        }
+        on.extend(branch.filters.iter().cloned());
+        match (from.is_empty(), on.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(format!("({})", on.join(" AND "))),
+            (false, true) => Some(format!("EXISTS (SELECT 1 FROM {})", from.join(", "))),
+            (false, false) => Some(format!(
+                "EXISTS (SELECT 1 FROM {} WHERE {})",
+                from.join(", "),
+                on.join(" AND ")
+            )),
+        }
+    }
+}
+
+/// The `nodes` or `edges` row joined for a core field of `s`, once one is read, and its
+/// join condition.
+fn core(s: &Source) -> Option<(String, String)> {
+    let core = s.core.as_ref()?;
+    let (view, on) = match s.role {
+        Role::Node | Role::Scope => ("nodes", format!("{core}.\"id\" = {}.\"id\"", s.alias)),
+        Role::Edge | Role::Path => (
+            "edges",
+            format!(
+                "{core}.\"src\" = {0}.\"src\" AND {core}.\"dst\" = {0}.\"dst\" \
+                 AND {core}.\"rel\" = {1}",
+                s.alias, s.rel
+            ),
+        ),
+    };
+    Some((format!("temp.{} AS {core}", identifier(view)), on))
+}
+
+/// A condition true on every row of `s` and false on the null row a LEFT JOIN adds.
+fn present(s: &Source) -> String {
+    let column = match s.role {
+        Role::Node | Role::Scope => "id",
+        Role::Edge => "src",
+        Role::Path => "kind",
+    };
+    format!("{}.\"{column}\" IS NOT NULL", s.alias)
 }
 
 /// The `(lower, upper)` hops of a `[*m..n]` quantifier: the upper bound is required, the lower

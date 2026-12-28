@@ -238,8 +238,10 @@ impl Guard {
                             | "upper"
                             | "abs"
                             | "like"
-                            // Bounded by SQLITE_LIMIT_LENGTH (value_bytes) and the budget.
+                            // Bounded by SQLITE_LIMIT_LENGTH (value_bytes) and the budget;
+                            // `json_group_array` is a pattern's `collect`.
                             | "zeroblob"
+                            | "json_group_array"
                     ) =>
             {
                 return Authorization::Allow;

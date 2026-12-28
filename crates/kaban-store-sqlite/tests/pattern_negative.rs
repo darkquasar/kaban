@@ -183,6 +183,53 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity:Fact) COLUMNS (a.id AS x))",
             Refused("multiple labels"),
         ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) MATCH (a:Fact) COLUMNS (a.id AS x))",
+            Refused("multiple labels"),
+        ),
+        // Shaping: WITH carries only what it projects; aggregates sit in projections.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-->(b) WITH a COLUMNS (b.summary AS x))",
+            Refused("b"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[r]->(b) WITH r COLUMNS (r.rel AS x))",
+            Refused("r"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WITH a.summary AS s MATCH (s)-->(b) \
+             COLUMNS (b.id AS x))",
+            Refused("s"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WITH * COLUMNS (a.id AS x))",
+            Refused("WITH *"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban OPTIONAL MATCH (a) COLUMNS (a.id AS x))",
+            Refused("OPTIONAL MATCH"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) OPTIONAL MATCH (a) WHERE a.summary = 'x' \
+             COLUMNS (a.id AS x))",
+            Refused("OPTIONAL MATCH"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE count(a) > 1 COLUMNS (a.id AS x))",
+            Refused("count"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (max(count(a)) AS x))",
+            Refused("count"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (stdev(a.id) AS x))",
+            Refused("stdev"),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WITH count(a) AS n COLUMNS (n AS x))",
+            Rows(&["5"]),
+        ),
         // Clause shape.
         case(
             "SELECT * FROM GRAPH_TABLE(other MATCH (a) COLUMNS (a.id AS x))",
