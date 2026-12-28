@@ -207,8 +207,9 @@ implementers, a file path is a node whose members are its top-level items, and
 document-local symbols (parameters, variables) are hidden from `code_neighbours`
 and counted in `locals_hidden` unless `include_locals` is set. `code_context` adds
 bounded callers and callees over `REFERENCES` edges (`approximate: true`: no call
-graph is derived), linked tests and the file's last change. The first call after `serve` starts is answered after a warm-up that
-opens and checks the snapshot; the server starts it, you do not.
+graph is derived), linked tests and the file's last change. Each call reads the
+imported code view in the project database directly; there is no snapshot to open
+or warm up.
 
 ## Check which snapshot answered
 

@@ -238,7 +238,7 @@ pub trait CodeGraphReader {
     /// The `meta` table.
     ///
     /// # Errors
-    /// [`ReadError::Sql`].
+    /// [`ReadError::Store`].
     fn meta(&self) -> Result<Meta, ReadError>;
 
     /// The node with this exact `ref`.
@@ -257,7 +257,7 @@ pub trait CodeGraphReader {
     /// share it (cg-join-v1 §6).
     ///
     /// # Errors
-    /// [`ReadError::Ambiguous`], [`ReadError::Sql`].
+    /// [`ReadError::Ambiguous`], [`ReadError::Store`].
     fn symbol_unique(&self, key: &str) -> Result<Option<NodeRow>, ReadError>;
 
     /// Every node defined in the file at `path`, by `(path, ref)`.
