@@ -51,7 +51,7 @@ use kaban_core::{
     DatabaseFileModes, DocumentIndexSummary, FailedDocumentRow, MaintenanceOutcome,
     StoreCapabilities,
 };
-use kaban_core::{Durability, Result};
+use kaban_core::{Durability, Result, ViewName};
 use kaban_policy::{AuditSigner, KeySigner};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -344,11 +344,27 @@ impl SqliteStore {
     /// pages a bounded step and tick the checkpoint when its interval elapsed. The connection
     /// is locked per step, so the store's writes and reads proceed while a merge runs.
     ///
+    /// No view is git-live: a caller without a repository (benches, tests). The service
+    /// compacts through [`Self::compact_protecting`].
+    ///
     /// # Errors
     /// SQLite, container and storage errors; a unit refused by its budget is a skip.
     pub fn compact(&self) -> Result<crate::CompactReport> {
+        self.compact_protecting(Some(&[]))
+    }
+
+    /// [`Self::compact`] whose retention keeps `git_live` (the views of the commits the
+    /// repository's refs and worktree heads name, Q7) and their ancestry; `None` (the refs
+    /// could not be read) skips retention for this pass.
+    ///
+    /// # Errors
+    /// As [`Self::compact`].
+    pub fn compact_protecting(
+        &self,
+        git_live: Option<&[ViewName]>,
+    ) -> Result<crate::CompactReport> {
         let budget = self.catalog.maintenance_budget();
-        self.catalog.compact(&self.conn, budget)
+        self.catalog.compact(&self.conn, budget, git_live)
     }
 
     /// The bounded checkpoint a one-shot write command runs after its acknowledgement (spec 11

@@ -846,12 +846,14 @@ impl IndexClass for EdgeSediment {
     }
 }
 
-/// Compact `store`'s catalog under `budget` ([`Catalog::compact`]).
+/// Compact `store`'s catalog under `budget` ([`Catalog::compact`]), no view git-live.
 ///
 /// # Errors
 /// The compaction's errors.
 pub fn compact(store: &SqliteStore, budget: CompactBudget) -> Result<CompactReport> {
-    store.catalog().compact(store.connection(), budget)
+    store
+        .catalog()
+        .compact(store.connection(), budget, Some(&[]))
 }
 
 /// Purge `rids` from every class's extents of `store`'s catalog ([`Catalog::purge`]).

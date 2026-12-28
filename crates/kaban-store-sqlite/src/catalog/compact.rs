@@ -581,6 +581,10 @@ impl Catalog {
     ///   => reclaim => bounded incremental vacuum => checkpoint tick once its interval elapsed
     /// ```
     ///
+    /// Retention protects `git_live` (the views of the commits the repository's refs and
+    /// worktree heads name, Q7) and their ancestry; `None` (the refs could not be read) skips
+    /// it for this pass, since an empty protected set would let a live view go.
+    ///
     /// The connection is locked per step, never for the pass: each claim, publication and
     /// release, the retention, the reclamation, the vacuum and the checkpoint take it in turn,
     /// and a unit's merge and append run without it (the committed claim protects the inputs),
@@ -597,6 +601,7 @@ impl Catalog {
         &self,
         conn: &Mutex<Connection>,
         budget: CompactBudget,
+        git_live: Option<&[ViewName]>,
     ) -> Result<CompactReport> {
         let mut report = CompactReport::default();
         if let Some(_hold) = self.maintenance_hold()? {
@@ -624,9 +629,10 @@ impl Catalog {
                     report.refused_units += 1;
                 }
             }
-            // no view is git-live yet: T16 supplies the protected views
-            report.views_retired =
-                self.retain_views(&mut step(conn), self.config().view_retention, &[])?;
+            if let Some(git_live) = git_live {
+                report.views_retired =
+                    self.retain_views(&mut step(conn), self.config().view_retention, git_live)?;
+            }
             self.record_refused(&mut step(conn), report.refused_units)?;
         }
         report.reclaim = self.reclaim(&mut step(conn))?;

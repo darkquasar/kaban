@@ -59,7 +59,7 @@ impl Catalog {
     /// and `protected`, keep the newest `keep` by last use (then by name) and every parent of a
     /// kept or protected view; mark the rest `needs_reimport`, drop their chains and retire
     /// the extents no other chain holds (they reclaim like any retired extent). Returns the
-    /// retired views, in name order. T16 passes the git-live views as `protected`.
+    /// retired views, in name order. Compaction passes the git-live views as `protected` (Q7).
     ///
     /// # Errors
     /// SQLite errors.

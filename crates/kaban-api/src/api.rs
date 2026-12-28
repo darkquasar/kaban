@@ -23,7 +23,7 @@ use crate::types::{
 use kaban_codegraph::SnapshotProvider;
 use kaban_core::config::EngineConfig;
 use kaban_core::{
-    Actor, Durability, GraphStore, NodeId, RuleSet, StoreError, WorkspaceId, WriteCtx,
+    Actor, CommitSha, Durability, GraphStore, NodeId, RuleSet, StoreError, WorkspaceId, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
 use std::path::{Path, PathBuf};
@@ -54,11 +54,13 @@ pub struct ApiConfig {
 /// The catalog maintenance of the store a service writes through (spec 11 T6): the store's
 /// operations the role traits do not carry, wired by the binary ([`KabanApi::with_catalog`]).
 pub trait CatalogMaintenance: Send + Sync {
-    /// Seal, fold and reclaim by the configured policy, then vacuum and checkpoint.
+    /// Seal, fold and reclaim by the configured policy, then vacuum and checkpoint. Retention
+    /// keeps the views of `git_live` (the commits the repository's refs and worktree heads
+    /// name, Q7) and their ancestry; `None` (the refs could not be read) skips it.
     ///
     /// # Errors
     /// Store errors (a unit its budget refuses is a skip, not an error).
-    fn compact(&self) -> Result<CompactReport, StoreError>;
+    fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError>;
     /// Clear what a crashed process left (stale claims, unpublished ranges); a one-line
     /// summary of what it did.
     ///
@@ -202,7 +204,10 @@ impl KabanApi {
         self.catalog.as_ref()
     }
 
-    /// Compact the catalog (`kaban compact`, PC-7).
+    /// Compact the catalog (`kaban compact`, PC-7). Retention keeps the git-live commits of
+    /// the repository this process runs in ([`crate::GitRunner::live_commits`], Q7); without a
+    /// repository, or when its refs cannot be read, retention is skipped for the pass and
+    /// `retention_skipped` says why.
     ///
     /// # Errors
     /// `ApiError::Invalid` when no catalog is wired; store errors.
@@ -211,7 +216,16 @@ impl KabanApi {
             .catalog
             .as_ref()
             .ok_or_else(|| ApiError::Invalid("compact needs the store's catalog".into()))?;
-        Ok(catalog.compact()?)
+        let git_live = match self.config.repo_root.as_deref() {
+            None => Err("no git repository: retention skipped".to_owned()),
+            Some(root) => self
+                .git
+                .live_commits(root)
+                .map_err(|e| format!("the git refs could not be read ({e}): retention skipped")),
+        };
+        let mut report = catalog.compact(git_live.as_deref().ok())?;
+        report.retention_skipped = git_live.err();
+        Ok(report)
     }
 
     /// Rebuild the derived indexes `which` names from the canonical rows (`kaban reindex`,
@@ -418,7 +432,7 @@ mod tests {
     struct StatusOnly;
 
     impl CatalogMaintenance for StatusOnly {
-        fn compact(&self) -> Result<CompactReport, StoreError> {
+        fn compact(&self, _: Option<&[CommitSha]>) -> Result<CompactReport, StoreError> {
             Ok(CompactReport::default())
         }
         fn recover(&self) -> Result<String, StoreError> {

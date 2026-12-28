@@ -882,7 +882,10 @@ mod tests {
     struct Ticks(AtomicUsize);
 
     impl CatalogMaintenance for Ticks {
-        fn compact(&self) -> Result<CompactReport, StoreError> {
+        fn compact(
+            &self,
+            _: Option<&[kaban_core::CommitSha]>,
+        ) -> Result<CompactReport, StoreError> {
             Ok(CompactReport::default())
         }
         fn recover(&self) -> Result<String, StoreError> {

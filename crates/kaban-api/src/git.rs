@@ -26,6 +26,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use kaban_core::CommitSha;
 use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, KillReason, ProcessError, Spec};
 use thiserror::Error;
 
@@ -124,6 +125,32 @@ impl GitRunner {
             return Err(GitError::Status(status.code().unwrap_or(-1)));
         }
         String::from_utf8(outcome.stdout).map_err(|_| GitError::Output)
+    }
+
+    /// The git-live commits of the repository at `root` (Q7), sorted and deduplicated: every
+    /// ref's commit, an annotated tag peeled to the commit it names, and each worktree's
+    /// `HEAD`. Compaction keeps their views.
+    ///
+    /// # Errors
+    /// [`GitError`] of either enumeration, [`GitError::Output`] for an id that is not a
+    /// 40-hex commit: the caller skips retention, never treats the set as empty.
+    pub fn live_commits(&self, root: &Path) -> Result<Vec<CommitSha>, GitError> {
+        // `%(*objectname)` is the peeled commit of an annotated tag, empty for any other ref
+        let refs = self.run(
+            root,
+            &["for-each-ref", "--format=%(objectname) %(*objectname)"],
+        )?;
+        let heads = self.run(root, &["worktree", "list", "--porcelain"])?;
+        let refs = refs.lines().filter_map(|l| l.split_whitespace().last());
+        let heads = heads.lines().filter_map(|l| l.strip_prefix("HEAD "));
+        // an id this build cannot name (a SHA-256 repository) fails the set, never shrinks it
+        let mut live = refs
+            .chain(heads)
+            .map(|id| CommitSha::parse(id).ok_or(GitError::Output))
+            .collect::<Result<Vec<_>, _>>()?;
+        live.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        live.dedup();
+        Ok(live)
     }
 }
 

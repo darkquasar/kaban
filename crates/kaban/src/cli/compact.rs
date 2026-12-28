@@ -9,8 +9,8 @@ use kaban_api::{
     CatalogIndexStatus, CatalogMaintenance, CatalogStatus, CatalogVerify, CompactReport,
     CompactUnit, IndexName, KabanApi,
 };
-use kaban_core::StoreError;
 use kaban_core::query_budget::Limit;
+use kaban_core::{CommitSha, StoreError, ViewName};
 use kaban_store_sqlite::{ClassExtents, SkipReason, SqliteStore, WorkKind};
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -20,8 +20,10 @@ use std::sync::Arc;
 pub(crate) struct StoreCatalog(pub(crate) Arc<SqliteStore>);
 
 impl CatalogMaintenance for StoreCatalog {
-    fn compact(&self) -> Result<CompactReport, StoreError> {
-        let r = self.0.compact()?;
+    fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError> {
+        let git_live: Option<Vec<ViewName>> =
+            git_live.map(|commits| commits.iter().cloned().map(ViewName::Code).collect());
+        let r = self.0.compact_protecting(git_live.as_deref())?;
         let kind = |k: WorkKind| match k {
             WorkKind::Seal => "seal",
             WorkKind::Fold => "fold",
@@ -75,6 +77,7 @@ impl CatalogMaintenance for StoreCatalog {
             vacuumed_pages: r.vacuumed_pages,
             checkpointed: r.checkpoint.is_some(),
             views_retired: r.views_retired,
+            retention_skipped: None,
         })
     }
 

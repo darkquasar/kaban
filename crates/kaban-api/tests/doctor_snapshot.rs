@@ -176,7 +176,10 @@ fn renamed_symbol_is_listed_stale_and_nothing_else_is() {
 struct TestCatalog(Arc<SqliteStore>);
 
 impl kaban_api::CatalogMaintenance for TestCatalog {
-    fn compact(&self) -> Result<kaban_api::CompactReport, kaban_core::StoreError> {
+    fn compact(
+        &self,
+        _: Option<&[kaban_core::CommitSha]>,
+    ) -> Result<kaban_api::CompactReport, kaban_core::StoreError> {
         panic!("these tests inspect the store's complete compaction report directly")
     }
     fn recover(&self) -> Result<String, kaban_core::StoreError> {

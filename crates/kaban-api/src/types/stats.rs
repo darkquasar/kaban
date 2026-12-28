@@ -178,4 +178,7 @@ pub struct CompactReport {
     pub checkpointed: bool,
     /// Views past the `[catalog] view_retention` marked `needs_reimport`, in name order.
     pub views_retired: Vec<String>,
+    /// Why retention was skipped for this pass (the repository's refs could not be read, so
+    /// no view could be known git-live); `None`: it ran.
+    pub retention_skipped: Option<String>,
 }
