@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use kaban_core::query_budget::QueryBudget;
+use kaban_core::query_budget::{BudgetLease, GrowError, QueryBudget};
 use kaban_core::{
     BackendSource, CodeKind, CodeLayerInput, CodeNode, CodeRange, NewNode, NodeId, Result,
     StoreError, ViewName,
@@ -251,19 +251,12 @@ struct Resolved {
     facts: [Option<Vec<u8>>; 3],
 }
 
-/// A stored code row before the import: what a removed node's report entry names.
+/// A removed node's stored row: what its report entry names.
 struct Prior {
     kind: String,
     key: String,
     name: String,
     label: Option<String>,
-}
-
-/// The rows of an import: every input key's local id, and the code rows stored before it by
-/// local id.
-struct Upserted {
-    rids: HashMap<String, LocalId>,
-    prior: HashMap<LocalId, Prior>,
 }
 
 /// The input in local ids: what `code@C` holds.
@@ -318,21 +311,21 @@ impl CodeClass {
             }
             None => None,
         };
-        let rows = upsert_rows(txn.conn(), ws, input, upsert)?;
         let maintenance = catalog.maintenance_budget();
         let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
+        let (rids, _rids) = upsert_rows(txn.conn(), ws, input, upsert, &budget)?;
         let reader =
             Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).sql()?;
-        let (class, bytes, chain, report) =
+        let (class, bytes, chain, (report, mut lease)) =
             catalog.with_snapshot(&reader, &budget, |tx, pin| {
                 // a view not yet published loads empty: its relation dictionary serves a base
                 let source = parent.as_ref().unwrap_or(&view);
                 let loaded = load_view(tx, pin, source, CLASSES, &budget)?;
-                let child = resolve(input, &rows.rids, |rel| loaded.rel_id(rel))?;
+                let child = resolve(input, &rids, |rel| loaded.rel_id(rel))?;
                 let chain = chain_ids(pin, tx, source)?;
                 if parent.is_none() {
                     let records = base_records(&child);
-                    let report = report(input, &rows, None);
+                    let report = report(input, &rids, None, |_| Ok(None), &budget)?;
                     return Ok((
                         ExtentClass::CodeBase,
                         build_base(&records, 0),
@@ -342,7 +335,28 @@ impl CodeClass {
                 }
                 let graph = loaded.view(&budget)?;
                 let records = diff(&graph, &child, &budget)?;
-                let report = report(input, &rows, Some(&records));
+                // the snapshot predates this import's rows: a removed node's row as stored
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT kind, dup_key, coalesce(json_extract(props, '$.name'), dup_key),
+                                json_extract(props, '$.label') FROM node
+                         WHERE rid = ?1 AND workspace_id = ?2 AND dup_key IS NOT NULL
+                           AND lifecycle <> 'purged'",
+                    )
+                    .sql()?;
+                let removed = |node: LocalId| {
+                    stmt.query_row(rusqlite::params![node.0, ws], |r| {
+                        Ok(Prior {
+                            kind: r.get(0)?,
+                            key: r.get(1)?,
+                            name: r.get(2)?,
+                            label: r.get(3)?,
+                        })
+                    })
+                    .optional()
+                    .sql()
+                };
+                let report = report(input, &rids, Some(&records), removed, &budget)?;
                 Ok((
                     ExtentClass::CodeLayer,
                     seal(&graph, &records),
@@ -372,15 +386,20 @@ impl CodeClass {
             .sql()?;
         }
         // the producer's keys never collide with the report's (`import:` is refused above)
+        let pairs = input.meta.len() + report.len();
+        grow(&mut lease, pairs * size_of::<(&str, &str)>() * 2)?;
         let meta: BTreeMap<&str, &str> = input
             .meta
             .iter()
             .chain(&report)
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let meta = serde_json::to_string(&meta).map_err(|e| StoreError::Backend {
-            source: BackendSource::new(e),
-        })?;
+        let text = meta
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 6)
+            .sum::<usize>()
+            + 2;
+        let meta = json(text, &mut lease, |out| serde_json::to_writer(out, &meta))?;
         conn.execute(
             "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -440,57 +459,81 @@ pub(crate) fn view_info<T>(
 /// pairs (a removed key and a new key of one kind, name and label, each the only one of that
 /// triple among the removed and the new), then the other removed keys by count. A base (no
 /// imported parent) reports every key as new, in input order, and none rekeyed
-/// (`import:new_keys`, `import:rekeyed_keys`: JSON arrays).
-fn report(
-    input: &CodeLayerInput,
-    rows: &Upserted,
+/// (`import:new_keys`, `import:rekeyed_keys`: JSON arrays). A removed node's kind, name and
+/// label come from `removed_row` (one call per removed node); the report's maps and JSON are
+/// charged on `budget`, and the returned lease holds the report's charge.
+fn report<'a>(
+    input: &'a CodeLayerInput,
+    rids: &HashMap<&'a str, LocalId>,
     records: Option<&Records>,
-) -> Vec<(String, String)> {
+    mut removed_row: impl FnMut(LocalId) -> Result<Option<Prior>>,
+    budget: &QueryBudget,
+) -> Result<(Vec<(String, String)>, BudgetLease)> {
     /// A key's kind, name and label.
     type Triple<'a> = (&'a str, &'a str, Option<&'a str>);
+    /// A key list's JSON length before escapes: quotes and a comma per key, the brackets.
+    fn listed<'k>(keys: impl Iterator<Item = &'k str>) -> usize {
+        keys.map(|k| k.len() + 3).sum::<usize>() + 2
+    }
     let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
+    let mut lease = budget.reserve(0)?;
     let Some(records) = records else {
+        grow(&mut lease, input.nodes.len() * size_of::<&str>())?;
         let keys: Vec<&str> = input
             .nodes
             .iter()
             .filter(|n| n.kind != CodeKind::Local)
             .map(|n| n.key.as_str())
             .collect();
-        // a list of strings always serializes
-        return vec![
+        let new_keys = json(listed(keys.iter().copied()), &mut lease, |out| {
+            serde_json::to_writer(out, &keys)
+        })?;
+        let report = vec![
             counted("import:new", keys.len()),
-            (
-                "import:new_keys".into(),
-                serde_json::to_string(&keys).unwrap_or_default(),
-            ),
+            ("import:new_keys".into(), new_keys),
             counted("import:rekeyed", 0),
             ("import:rekeyed_keys".into(), "[]".into()),
             counted("import:removed", 0),
         ];
+        return Ok((report, lease));
     };
+    // the node map, the two groupings and the key lists: a bound per node and per op
+    grow(
+        &mut lease,
+        input.nodes.len() * 32 + records.nodes.len() * NODE_OP_REPORT_BYTES,
+    )?;
     let by_rid: HashMap<LocalId, &CodeNode> = input
         .nodes
         .iter()
-        .filter_map(|n| rows.rids.get(&n.key).map(|&r| (r, n)))
+        .filter_map(|n| rids.get(n.key.as_str()).map(|&r| (r, n)))
         .collect();
+    let removals = records
+        .nodes
+        .iter()
+        .filter(|op| op.kind == OpKind::Remove)
+        .count();
+    grow(&mut lease, removals * size_of::<Prior>())?;
+    let mut gone = Vec::with_capacity(removals);
+    for op in records.nodes.iter().filter(|op| op.kind == OpKind::Remove) {
+        budget.check()?;
+        if let Some(p) = removed_row(op.node)? {
+            let held = p.kind.len() + p.key.len() + p.name.len();
+            grow(&mut lease, held + p.label.as_ref().map_or(0, String::len))?;
+            gone.push(p);
+        }
+    }
     let mut added: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
     let mut removed: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
     let local = CodeKind::Local.stored();
-    for op in &records.nodes {
-        match op.kind {
-            OpKind::Add => {
-                if let Some(n) = by_rid.get(&op.node).filter(|n| n.kind != CodeKind::Local) {
-                    let triple = (n.kind.stored(), n.name.as_str(), Some(n.label.as_str()));
-                    added.entry(triple).or_default().push(&n.key);
-                }
-            }
-            OpKind::Remove => {
-                if let Some(p) = rows.prior.get(&op.node).filter(|p| p.kind != local) {
-                    let triple = (p.kind.as_str(), p.name.as_str(), p.label.as_deref());
-                    removed.entry(triple).or_default().push(&p.key);
-                }
-            }
+    for op in records.nodes.iter().filter(|op| op.kind == OpKind::Add) {
+        if let Some(n) = by_rid.get(&op.node).filter(|n| n.kind != CodeKind::Local) {
+            let triple = (n.kind.stored(), n.name.as_str(), Some(n.label.as_str()));
+            added.entry(triple).or_default().push(&n.key);
         }
+    }
+    for p in gone.iter().filter(|p| p.kind != local) {
+        let triple = (p.kind.as_str(), p.name.as_str(), p.label.as_deref());
+        removed.entry(triple).or_default().push(&p.key);
     }
     let mut new_keys = Vec::new();
     let mut rekeyed = Vec::new();
@@ -501,20 +544,55 @@ fn report(
         }
     }
     let removed = removed.values().map(Vec::len).sum::<usize>() - rekeyed.len();
-    // a list of strings always serializes
-    vec![
+    let new_list = json(listed(new_keys.iter().copied()), &mut lease, |out| {
+        serde_json::to_writer(out, &new_keys)
+    })?;
+    let pairs = listed(rekeyed.iter().flatten().copied()) + rekeyed.len() * 3;
+    let rekeyed_list = json(pairs, &mut lease, |out| {
+        serde_json::to_writer(out, &rekeyed)
+    })?;
+    let report = vec![
         counted("import:new", new_keys.len()),
-        (
-            "import:new_keys".into(),
-            serde_json::to_string(&new_keys).unwrap_or_default(),
-        ),
+        ("import:new_keys".into(), new_list),
         counted("import:rekeyed", rekeyed.len()),
-        (
-            "import:rekeyed_keys".into(),
-            serde_json::to_string(&rekeyed).unwrap_or_default(),
-        ),
+        ("import:rekeyed_keys".into(), rekeyed_list),
         counted("import:removed", removed),
-    ]
+    ];
+    Ok((report, lease))
+}
+
+/// What one node op may hold in the report: its node map entry, its place in a grouping
+/// (key triple, key list) and in a key list.
+const NODE_OP_REPORT_BYTES: usize = 160;
+
+/// Charge `bytes` on `lease` before the allocation they pay for.
+fn grow(lease: &mut BudgetLease, bytes: usize) -> Result<()> {
+    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+    lease
+        .grow_with(bytes, || Ok::<_, std::convert::Infallible>(()))
+        .map_err(|e| match e {
+            GrowError::Budget(e) => e.into(),
+            GrowError::Alloc(never) => match never {},
+        })
+}
+
+/// The JSON `write` produces, charged on `lease`: `estimate` bytes before it is written, any
+/// escapes past it after.
+fn json(
+    estimate: usize,
+    lease: &mut BudgetLease,
+    write: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
+) -> Result<String> {
+    grow(lease, estimate)?;
+    let mut out = Vec::with_capacity(estimate);
+    write(&mut out).map_err(|e| StoreError::Backend {
+        source: BackendSource::new(e),
+    })?;
+    grow(lease, out.len().saturating_sub(estimate))?;
+    // serde_json writes UTF-8
+    String::from_utf8(out).map_err(|e| StoreError::Backend {
+        source: BackendSource::new(e),
+    })
 }
 
 fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
@@ -551,63 +629,52 @@ fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
 }
 
 /// Upsert every node's row: an existing row of the same kind and stable key keeps its id and
-/// its first-seen commit, a new key gets a fresh id. Returns the local id of every key and the
-/// code rows stored before.
-fn upsert_rows(
+/// its first-seen commit, a new key gets a fresh id. Returns the local id of every key, the map
+/// charged on `budget`.
+fn upsert_rows<'a>(
     conn: &Connection,
     ws: &str,
-    input: &CodeLayerInput,
+    input: &'a CodeLayerInput,
     upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
-) -> Result<Upserted> {
-    let mut known: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
-    let mut prior = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT kind, dup_key, id, json_extract(props, '$.first_seen'), rid,
-                        coalesce(json_extract(props, '$.name'), dup_key),
-                        json_extract(props, '$.label') FROM node
-                 WHERE workspace_id = ?1 AND kind IN (?2, ?3, ?4) AND dup_key IS NOT NULL
-                   AND lifecycle <> 'purged'",
-            )
-            .sql()?;
-        let kinds = [CodeKind::Symbol, CodeKind::File, CodeKind::Local].map(CodeKind::stored);
-        let rows = stmt
-            .query_map(rusqlite::params![ws, kinds[0], kinds[1], kinds[2]], |r| {
-                let (kind, key): (String, String) = (r.get(0)?, r.get(1)?);
-                let p = Prior {
-                    kind: kind.clone(),
-                    key: key.clone(),
-                    name: r.get(5)?,
-                    label: r.get(6)?,
-                };
-                Ok(((kind, key), (r.get(2)?, r.get(3)?), r.get::<_, i64>(4)?, p))
-            })
-            .sql()?;
-        for row in rows {
-            let (k, v, rid, p) = row.sql()?;
-            known.insert(k, v);
-            prior.insert(local(rid)?, p);
-        }
-    }
+    budget: &QueryBudget,
+) -> Result<(HashMap<&'a str, LocalId>, BudgetLease)> {
+    let lease = budget.reserve(u64::try_from(input.nodes.len() * 32).unwrap_or(u64::MAX))?;
+    // an active row first (the partial dup_key index), then an archived or tombstoned one
+    let mut known = conn
+        .prepare(
+            "SELECT id, json_extract(props, '$.first_seen') FROM node
+             WHERE workspace_id = ?1 AND dup_key = ?2 AND kind = ?3 AND lifecycle = 'active'
+             UNION ALL
+             SELECT id, json_extract(props, '$.first_seen') FROM node
+             WHERE kind = ?3 AND lifecycle IN ('archived', 'tombstoned') AND workspace_id = ?1
+               AND dup_key = ?2
+             LIMIT 1",
+        )
+        .sql()?;
     let mut rids = HashMap::with_capacity(input.nodes.len());
     for node in &input.nodes {
-        let found = known.get(&(node.kind.stored().to_owned(), node.key.clone()));
+        budget.check()?;
+        let found: Option<(String, Option<String>)> = known
+            .query_row(rusqlite::params![ws, node.key, node.kind.stored()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .sql()?;
         let (id, first_seen) = match found {
             Some((id, first)) => (
-                NodeId::parse(id).map_err(|e| StoreError::Backend {
+                NodeId::parse(&id).map_err(|e| StoreError::Backend {
                     source: BackendSource::new(e),
                 })?,
-                first.clone().unwrap_or_else(|| input.commit.to_string()),
+                first.unwrap_or_else(|| input.commit.to_string()),
             ),
             None => (NodeId::new(), input.commit.to_string()),
         };
         let rid = upsert(conn, &id, &row(node, &first_seen))?;
-        if rids.insert(node.key.clone(), local(rid)?).is_some() {
+        if rids.insert(node.key.as_str(), local(rid)?).is_some() {
             return Err(CodeRefused::DuplicateKey.into());
         }
     }
-    Ok(Upserted { rids, prior })
+    Ok((rids, lease))
 }
 
 /// The row of `node`: its text is its name, its props the kind's declared columns.
@@ -653,7 +720,7 @@ fn local(rid: i64) -> Result<LocalId> {
 /// The input in local ids, with its facts encoded; an unknown endpoint refuses it.
 fn resolve(
     input: &CodeLayerInput,
-    rids: &HashMap<String, LocalId>,
+    rids: &HashMap<&str, LocalId>,
     rel: impl Fn(&str) -> Option<RelId>,
 ) -> Result<Child> {
     let id = |key: &str| {
@@ -1103,6 +1170,34 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn an_import_whose_report_passes_the_maintenance_memory_refuses() {
+        let dir = std::env::temp_dir().join(format!("kaban-code-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = CatalogCfg {
+            maintenance_memory_mib: 16,
+            ..CatalogCfg::default()
+        };
+        let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))
+            .unwrap()
+            .with_catalog_config(cfg)
+            .unwrap();
+        let f = Fixture { dir, store };
+        // twenty keys of 1 MiB: the report's key list alone passes 16 MiB
+        let keys: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "k".repeat(1 << 20)))
+            .collect();
+        let symbols: Vec<_> = keys.iter().map(|k| (k.as_str(), None)).collect();
+        let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+        batch.code_layer = Some(commit(1, None, &symbols));
+        let err = f
+            .store
+            .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::BudgetExceeded(_)), "{err}");
     }
 
     #[test]
