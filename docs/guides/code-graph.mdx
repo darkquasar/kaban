@@ -1,25 +1,27 @@
 ---
 title: "Explore code with memory"
-description: "Index a Go, TypeScript or Rust repository into a per-commit snapshot, read what the snapshot covers, and query it from any worktree."
+description: "Import a Go, TypeScript or Rust repository's commits into the project database as code layers, read what a layer covers, and query it from any worktree."
 ---
 
-The code graph is a derived snapshot, separate from the memory database. The
-`kaban-index` binary runs an external SCIP indexer on one checked-out commit and
-writes `<commit40>.cg.db`; `kaban serve` only reads the result through the `code_*`
-tools (default build; `--no-default-features` leaves them out). Hooks and
-ordinary memory calls never rebuild it in the background.
+The code graph lives in the project database, beside memory. The `kaban-index`
+binary runs an external SCIP indexer on one checked-out commit and imports the
+result into the database (`--db`) as one code layer: a view over its parent commit's
+layer that stores only what changed. There are no `.cg.db` files and no
+`kaban-index gc`. `kaban serve` reads the layers through the `code_*` tools (default
+build; `--no-default-features` leaves them out). Hooks and ordinary memory calls
+never rebuild them in the background.
 
 ```mermaid
 flowchart LR
   R[Checked-out commit] --> I[Explicit kaban-index run]
-  I --> S[Per-commit snapshot]
+  I --> S[Code layer in the project database]
   S --> T[MCP code tools]
   T --> C[code_context]
 ```
 
 ## What it indexes
 
-Three languages, one per snapshot: `go` (scip-go), `ts` or `typescript`
+Three languages, one per layer: `go` (scip-go), `ts` or `typescript`
 (scip-typescript) and `rust` (`kaban-rust-scip`, built from `tools/kaban-rust-scip`
 in this repository). `kaban-index` detects the language from the root markers
 (`go.mod`; `package.json` or `tsconfig.json`; `Cargo.toml`) and `--languages`
@@ -28,14 +30,14 @@ in this repository). `kaban-index` detects the language from the root markers
 Two real repositories on the integrated head, both on this machine
 (aarch64 Linux, kernel 7.0.12):
 
-| Repository | Tier | Wall | Files | Symbols | Edges | Snapshot |
-| --- | --- | --- | --- | --- | --- | --- |
-| Kaban itself (Rust, `0e583ae`) | `none` | 188 s (producer 169 s) | 576 | 75,257 | 425,601 | 209,350,656 B |
-| Kaban itself (Rust, `2daaeb1`) | `namespaces` | 231 s (producer 212 s) | 573 | 76,504 | 424,954 | 209,084,416 B |
-| GitHub CLI (Go, `v2.102.0`) | `none` | 27 s (producer 15 s) | 911 | 66,907 | 306,065 | 82,886,656 B |
-| GitHub CLI (Go, `v2.102.0`) | `namespaces` | 26 s (producer 14 s) | 911 | 66,907 | 306,065 | 82,886,656 B |
+| Repository | Tier | Wall | Files | Symbols | Edges |
+| --- | --- | --- | --- | --- | --- |
+| Kaban itself (Rust, `0e583ae`) | `none` | 188 s (producer 169 s) | 576 | 75,257 | 425,601 |
+| Kaban itself (Rust, `2daaeb1`) | `namespaces` | 231 s (producer 212 s) | 573 | 76,504 | 424,954 |
+| GitHub CLI (Go, `v2.102.0`) | `none` | 27 s (producer 15 s) | 911 | 66,907 | 306,065 |
+| GitHub CLI (Go, `v2.102.0`) | `namespaces` | 26 s (producer 14 s) | 911 | 66,907 | 306,065 |
 
-Both tiers give the same snapshot for the same tree. A Rust run compiles the
+Both tiers give the same code graph for the same tree. A Rust run compiles the
 repository's build scripts and proc macros inside the chosen tier (Kaban's 44 build
 scripts and 29 proc macros), which is where its minutes go.
 
@@ -44,16 +46,30 @@ scripts and 29 proc macros), which is where its minutes go.
 ```bash
 kaban-index doctor --repo /path/to/repository      # what index would do, and why not
 kaban-index trust  --repo /path/to/repository      # once per repository: indexers run build code
-kaban-index index  --repo /path/to/repository      # the checked-out HEAD, detected language
-kaban-index status --repo /path/to/repository      # every snapshot with its tier and resources
+kaban-index index  --repo /path/to/repository --db /path/to/kaban.db   # the checked-out HEAD
+kaban-index status --repo /path/to/repository      # trust and identity
 ```
 
 `index` requires the trust mark, a clean tracked tree (`git status --porcelain
 --untracked-files=no` empty) and a `--commit` (default `HEAD`) that is the checked-out
-one. It prints one JSON report on stdout; `wall_ms_per_indexer`, `counts`,
-`snapshot_bytes`, `isolation`, `resources` and `skipped_targets_per_indexer` are the
-fields to read first. A second run on the same commit answers `already_indexed` and
-writes nothing.
+one. `--db` names the project database `kaban serve` opens; the rows go to the
+workspace `kaban` binds in that repository (`--workspace`, default the repository
+root's name) as the actor `--actor-id` names (default `local`). A project holds one
+repository: importing another repository's commit into it is refused
+(`import_refused`, `foreign_repository`). It prints one JSON report on stdout;
+`wall_ms_per_indexer`, `counts`, `isolation`, `resources` and
+`skipped_targets_per_indexer` are the fields to read first. A second run on the same
+commit writes nothing and reports the stored layer.
+
+The import reserves its whole memory need before it copies anything, against
+`catalog.maintenance_memory_mib` (default 1,024 MiB, at most half the physical
+memory). A larger repository, such as about 500,000 lines of Go, needs a larger
+value; the import otherwise fails with `import_failed` and imports nothing.
+
+Old layers are kept by `kaban compact` (see
+[maintenance](../operations/maintenance.mdx)): it always keeps the layer of a commit
+a branch, tag or worktree points at, keeps the `catalog.view_retention` (default 200)
+most recently used others, and marks the older ones `needs_reimport`.
 
 Every verb takes `--repo` (default: the working directory) and `--policy <file>`
 (before or after the verb; unlike `kaban`, `kaban-index` does not read
@@ -196,14 +212,15 @@ opens and checks the snapshot; the server starts it, you do not.
 Every answer carries `snapshot`: the `commit`, `exact`, `policy`, `isolation` and
 `schema_version`. The reader resolves the working directory's repository identity
 (one identity per repository: every worktree of the same `.git` at the same commit
-shares the snapshot), prefers `<HEAD>.cg.db` and else the nearest indexed ancestor
+shares the layer), prefers the layer of `HEAD` and else the nearest imported ancestor
 within 200 commits, with `exact: false`. An ancestor answer is useful older evidence
 about everything you did not change, not a claim about your working tree; re-index
 when you need the current commit.
 
 `no_snapshot` means nothing resolved: no key, the wrong working directory, no indexed
-ancestor or no repository. Check `kaban-index status`, the server's working directory
-and that producer and server share `KABAN_HOME`. `snapshot_too_new` means the reader
+ancestor or no repository. Check that `kaban-index index --db` named the database the
+server opens, the server's working directory and that producer and server share
+`KABAN_HOME`. `snapshot_too_new` means the reader
 is older than the writer: upgrade `kaban` or re-index with a matching version.
 
 ## Attach memory to code

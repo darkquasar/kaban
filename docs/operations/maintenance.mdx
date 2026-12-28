@@ -49,6 +49,30 @@ re-ingestion.
 Schedule it with enough free disk and a backup; do not treat it as a guaranteed
 secure erase of storage media or external copies.
 
+## Compaction and code layers
+
+```bash
+kaban compact
+```
+
+`compact` seals, folds and reclaims the catalog by its policy, then vacuums and
+checkpoints, and prints one JSON report. Retention runs in the same pass. A code
+layer whose commit a branch, tag or worktree of the repository points at is always
+kept; of the others, the `catalog.view_retention` (default 200) most recently used
+stay and the older ones are marked `needs_reimport` and listed in `views_retired`.
+When `kaban` runs outside a git repository, or the repository's refs cannot be read,
+the pass skips retention rather than treating every layer as unprotected, and
+`retention_skipped` says why; it is `null` when retention ran.
+
+A purge (`kaban forget --mode purge`) also removes the record from every code layer
+that holds it, and compaction never brings it back.
+
+The catalog container `kaban.kbx` beside the database is derived. When it is missing,
+the next open rebuilds it from the database: memory results are unchanged, but the
+code layers cannot be rebuilt from rows, so each is marked `needs_reimport`.
+`doctor` lists them on its `catalog_verify` row; run `kaban-index index --db` again
+on those commits to restore them.
+
 ## Re-ingestion
 
 There is no per-producer reset: `reindex layer` and `forget --layer` are removed,
@@ -88,8 +112,8 @@ procedure, not a live copy of just `kaban.db`:
    that quiescent state. Uncheckpointed committed data can be in the WAL. Do not
    delete sidecars to make a backup look simpler.
 3. Preserve the matching `KABAN_HOME/keys/<db-id>.key`, policy, engine config, and
-   relevant repository data. Preserve code-graph snapshots and `codegraph.key`
-   too if you need that separate index. Keep permissions restrictive and use a
+   relevant repository data. Preserve `kaban.kbx` (and `kaban.kbx.alloc`) too:
+   without it the code layers need a re-import. Keep permissions restrictive and use a
    protected/encrypted backup destination.
 4. Restore into an isolated location while clients are stopped. Restore the
    matching keys and use explicit paths; do not overwrite the only surviving

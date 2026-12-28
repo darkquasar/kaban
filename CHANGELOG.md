@@ -6,6 +6,23 @@
 - Four full-profile package targets with PDF and Markdown splitting, exact notices,
   extracted-binary checks and unsigned/ad-hoc macOS installation instructions.
 - External language producers remain separate installs; source defaults stay lean.
+- Code layers in the project database: `kaban-index index --db <kaban.db>` imports the
+  checked-out commit as one layer over its parent's, into the workspace `--workspace`
+  names (default: the repository root's name) as the actor `--actor-id` names. One
+  repository per project; another repository's commit is refused (`foreign_repository`).
+- Breaking: per-commit `.cg.db` files, `kaban-index gc`, snapshot publication, snapshot
+  discovery and attach are removed, with no compatibility path; re-import commits with
+  `index --db`.
+- A rebuild of the catalog container marks every code view `needs_reimport`; `doctor`
+  lists them.
+- A purge removes the record from every code view that holds it; compaction never
+  restores it.
+- `kaban compact` retention always keeps the code layers of commits a ref or worktree
+  points at. When the repository's refs cannot be read, retention is skipped for that
+  pass and the report's `retention_skipped` key says why.
+- A code import reserves its whole memory need up front against
+  `catalog.maintenance_memory_mib` (default 1 GiB, at most half the physical memory) and
+  imports nothing when it does not fit. Larger repositories (about 500,000 lines of Go) need a larger value.
 
 
 - SQLite storage, Tantivy text search, document ingestion and governance.

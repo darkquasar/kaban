@@ -321,21 +321,23 @@ pdf() {
 # M4/M5. Linux owns the complete generic/feature/namespace matrices.
 macos() {
   local selection
-  selection='binary_id(=kaban-core::process) | binary_id(=kaban-codegraph::open) | binary_id(=kaban-codegraph::discover) | binary_id(=kaban-index::writer) | binary_id(=kaban-index::runner) | binary_id(=kaban-index::trust)'
+  selection='binary_id(=kaban-core::process) | binary_id(=kaban-codegraph::open) | binary_id(=kaban-index::writer) | binary_id(=kaban-index::runner) | binary_id(=kaban-index::trust)'
   selection="$selection | (binary_id(=kaban-index::cli) & (test(=cli_index_required_without_isolating_tier_is_exit_8) | test(=rust_required_unavailable_never_runs_native_producer_probes) | test(=trust_revalidated_before_each_spawn) | test(=indexer_replaced_after_admission_is_refused) | test(=checkout_replaced_between_revalidation_and_spawn_is_refused)))"
   selection="$selection | (package(kaban-ingest) & (binary(golden_markdown) | binary(chunk) | binary(golden_pdf)))"
   selection="$selection | (package(kaban) & (binary(walkthrough) | binary(recall_determinism) | binary(code_smoke) | binary(mcp_control) | binary(mcp_scrub) | binary(mcp_docs) | binary(hook_hosts) | binary(hooks_roundtrip)))"
   selection="$selection | binary_id(=kaban-store-sqlite::rollup) | binary_id(=kaban-store-sqlite::declared_label) | binary_id(=kaban-api::ontology_load)"
   selection="$selection | binary_id(=kaban-store-sqlite::query_surface) | binary_id(=kaban-store-sqlite::query_guard) | binary_id(=kaban-store-sqlite::query_plan) | binary_id(=kaban-store-sqlite::query_s1) | binary_id(=kaban::query_tool)"
+  selection="$selection | binary_id(=kaban-index::code_layers) | binary_id(=kaban::no_cg_db) | binary_id(=kaban-store-sqlite::code_purge)"
   step rust_runner "${CARGO:-cargo}" nextest run --locked \
     -p kaban-core -p kaban-codegraph -p kaban-index -p kaban-ingest -p kaban \
     -p kaban-store-sqlite -p kaban-api \
-    --test process --test open --test discover --test writer --test runner --test trust --test cli \
+    --test process --test open --test writer --test runner --test trust --test cli \
     --test golden_markdown --test chunk --test golden_pdf --test walkthrough \
     --test recall_determinism --test code_smoke --test mcp_control --test mcp_scrub --test mcp_docs \
     --test hook_hosts --test hooks_roundtrip \
     --test rollup --test declared_label --test ontology_load \
     --test query_surface --test query_guard --test query_plan --test query_s1 --test query_tool \
+    --test code_layers --test no_cg_db --test code_purge \
     --features kaban-ingest/pdf,kaban-ingest/md-splitter \
     -E "$selection" -j 1 --no-fail-fast --success-output immediate
   if [ "${KABAN_MACOS_PRODUCER_QUALIFY:-0}" = 1 ]; then

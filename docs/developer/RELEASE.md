@@ -89,8 +89,8 @@ kaban serve
 [REGISTER.md](REGISTER.md). The database path must be explicit: its CLI default is
 `kaban.db` in the working directory, independently of KABAN_HOME. Engine configuration
 is `KABAN_HOME/config.yaml`; policy is a separate reviewed file. Audit/codegraph keys
-live under `KABAN_HOME/keys/`; repository trust and snapshots live under
-`KABAN_HOME/codegraph/<repo-id>/`. Keep these locations private and outside repositories.
+live under `KABAN_HOME/keys/`; repository trust and indexer logs live under
+`KABAN_HOME/codegraph/<repo-id>/`, and code layers in the project database. Keep these locations private and outside repositories.
 
 Language producers are [separate installs](code-graph.md). Qualified versions include
 Go 1.26.0/scip-go 0.2.7, Node 22.23.4/scip-typescript 0.4.0 and Rust 1.99.0 with

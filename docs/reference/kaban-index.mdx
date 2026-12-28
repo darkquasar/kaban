@@ -3,8 +3,10 @@ title: "kaban-index CLI"
 description: "Verbs, flags, the JSON report, doctor rows, exit codes and the fixed classes of the code-graph producer."
 ---
 
-`kaban-index` (3.0.0) writes per-commit code-graph snapshots
-under `$KABAN_HOME/codegraph/<repo-id>/` and never runs unless you call it. Every verb
+`kaban-index` (3.0.0) imports the checked-out commit's code graph into the project
+database as one code layer (a view over its parent commit's layer) and never runs
+unless you call it. There are no `.cg.db` files any more, and no `gc` verb: the
+database's `kaban compact` retention owns old layers. Every verb
 prints one JSON report on stdout and fixed texts on stderr: no repository path,
 commit argument, indexer output or configuration value is echoed by an error, and
 everything printed passes the policy in effect first. This page is the reference;
@@ -17,10 +19,9 @@ the [guide](../guides/code-graph.mdx) explains the flow. See the
 | --- | --- | --- |
 | `trust [--repo P]` | Prints the trust text and records the mark; the mark binds the repository's common directory and root commits, never a path | 0, 4 |
 | `untrust [--repo P]` | Removes the mark | 0, 4 |
-| `index [--repo P] [--commit SHA\|HEAD] [--languages L] [--timeout DUR] [--indexer LANG=PATH]... [--partial] [--isolation preferred\|required\|off]` | Indexes the checked-out commit into `<commit40>.cg.db`, then applies `gc --keep 5` | table below |
-| `status [--repo P]` | Trust state, live repository path (scanned, never persisted), identity validation and every snapshot's `isolation`, `isolation_detail`, `resources`, `languages`, size and state | 0, 4 |
-| `gc [--repo P] [--keep N] [--dry-run] [--prune-corrupt] [--stale-policy]` | Keeps HEAD's snapshot plus the `N` most recent by commit date (default 5); collects the rest; also sweeps the left-overs of killed runs | 0, 4, 5 |
-| `purge-derived [--repo P]` | Deletes every derived file of the repository (snapshots, logs, markers, scratch); the trust mark stays | 0, 4, 5 |
+| `index --db DB [--repo P] [--workspace W] [--actor-id A] [--commit SHA\|HEAD] [--languages L] [--timeout DUR] [--indexer LANG=PATH]... [--partial] [--isolation preferred\|required\|off]` | Imports the checked-out commit's code graph into the project database `DB` as one code layer over its parent's | table below |
+| `status [--repo P]` | Trust state, live repository path (scanned, never persisted) and identity validation | 0, 4 |
+| `purge-derived [--repo P]` | Deletes every derived file of the repository (logs, markers, scratch); the trust mark and the database stay | 0, 4, 5 |
 | `doctor [--repo P] [--indexer LANG=PATH]...` | Configuration in effect and overrides, detected languages and indexers, every tier's probe, the tier `index` would select, platform notes, trust and identity, the trust text | 0, 4 |
 
 `--policy <file>` (a global option, also accepted after the verb) loads a denylist
@@ -31,11 +32,14 @@ defaults to the working directory.
 
 | Flag | Meaning |
 | --- | --- |
+| `--db <DB>` | The project database the commit imports into (required); the database must admit this repository (one repository per project) |
+| `--workspace <W>` | The workspace the rows are written to; also `KABAN_WORKSPACE`; default: the repository root's name, the workspace `kaban` binds there |
+| `--actor-id <A>` | The actor the import is written as, as `kaban --actor-id`; also `KABAN_ACTOR_ID`; default `local` |
 | `--commit <COMMIT>` | The commit to index; must equal the checked-out `HEAD` (default `HEAD`) |
-| `--languages <L>` (alias `--lang`) | `go`, `ts` or `typescript`, `rust`; comma-separated; default: detected. One language per snapshot |
+| `--languages <L>` (alias `--lang`) | `go`, `ts` or `typescript`, `rust`; comma-separated; default: detected. One language per layer |
 | `--timeout <DUR>` | Hard deadline per indexer run (`600`, `600s`, `10m`, `1h`); overrides `index.deadline_secs` |
 | `--indexer <lang>=<absolute path>` | Use this indexer for the language instead of the `PATH` lookup |
-| `--partial` | Write the snapshot from the languages that succeeded when another failed (an isolation refusal is never skipped) |
+| `--partial` | Import the languages that succeeded when another failed (an isolation refusal is never skipped) |
 | `--isolation preferred\|required\|off` | Override `index.isolation` for this run |
 
 The language detection markers: `go.mod`; `package.json` or `tsconfig.json`;
@@ -49,21 +53,21 @@ otherwise the run is `multi_language_not_in_this_release`.
 ```text
 {verb, ok, class?, reason?, repo_id, commit, languages[],
  counts{files, symbols, edges, occurrences, snippets, placeholder_rows, ...derivation counters},
- snapshot_bytes, wall_ms_per_indexer{lang}, peak_rss_bytes_per_indexer{lang},
+ wall_ms_per_indexer{lang}, peak_rss_bytes_per_indexer{lang},
  skipped_targets_per_indexer{lang: [names]}, nested_workspaces[paths],
  failure_per_indexer{lang: {signal, exit_code, peak_rss_bytes, observed_scratch_bytes, quota_breached, wall_ms}},
  policy_scan,
  policy_redacted_meta_per_indexer{lang: [rule ids]}?, policy_skipped_source_per_indexer{lang: [rule ids]}?,
  source_classified_by_path_per_indexer{lang: n}?,
  isolation, isolation_detail, resources[], cgo_enabled?, failed{lang: class}?,
- overrides[[key, value]], warnings[], exit, gc{keep, collect, removed, swept_leftovers}}
+ overrides[[key, value]], warnings[], exit}
 ```
 
 - `resources` lists the read-only inputs the runs were given: `toolchain`,
   `modcache` (Go), `registry` (Rust). There is no cache flag and no `caches` field.
 - `nested_workspaces` (2026-10-26, NEST-1) lists the Cargo workspaces found under the
   checkout that this run did not index (for example `tools/kaban-rust-scip` in kaban itself);
-  the snapshot carries the count as `coverage:nested_workspaces_not_indexed` and the list as
+  the layer carries the count as `coverage:nested_workspaces_not_indexed` and the list as
   `coverage:nested_workspace_paths`, and every `code_*` answer's `coverage` note counts them.
 - `failure_per_indexer` (2026-10-26, PERF-1) is present when a language ended `indexer_failed`
   or `indexer_timeout`: how the child died (signal or exit code), its peak RSS, the scratch it
@@ -86,9 +90,14 @@ otherwise the run is `multi_language_not_in_this_release`.
 - `warnings` holds fixed classes only: `policy_skipped_row`, `policy_dropped`,
   `grammar_skipped_row`, `isolation_none`, `partial`, `toolchain_root_refused`,
   `coverage_invalid` (the producer's coverage sidecar was malformed: no `coverage:*`
-  row is published rather than a wrong figure), `gc_failed`.
-
-A successful `index` applies `gc --keep 5` and reports it under `gc`.
+  row is imported rather than a wrong figure).
+- Importing a commit that is already imported writes nothing and exits `0`; `counts`
+  and `languages` then report the stored layer, not this run.
+- The import reserves its whole memory need up front against
+  `catalog.maintenance_memory_mib` (default 1,024, at most half the physical memory) and
+  fails before it copies anything when the need is larger (`import_failed`, exit 5).
+  A repository of about 500,000 Go lines needs more than the default; raise the value
+  (`catalog: {maintenance_memory_mib: N}` in `config.yaml`).
 
 ## Doctor rows
 
@@ -113,11 +122,11 @@ default) but has no text row.
 
 | Exit | Meaning | Classes in the report |
 | --- | --- | --- |
-| 0 | published, or `already_indexed` (a snapshot of this commit exists; nothing written) | |
+| 0 | imported, or the commit's layer already exists (nothing written; the report carries the stored layer) | |
 | 2 | usage error | a fixed diagnostic naming the kind of argument error; the argument itself is never echoed |
 | 3 | indexer not found | `indexer_not_found` (also an unsupported language with no stage-1 indexer) |
-| 4 | refused | `trust_refused`, `trust_revoked`, `repo_path_refused`, `commit_not_checked_out`, `tree_dirty`, `config_invalid` (with the field path), `unsupported_in_stage_1`, `language_not_detected`, `multi_language_not_in_this_release`, `indexer_untrusted_mode`, `indexer_untrusted_location`, `indexer_override_invalid`, `indexer_changed`, `checkout_replaced`, `toolchain_refused`, `git_untrusted`, `env` (environment, data directory or descriptor policy, see below), `inherited_fd`, the Go admission classes `go_modcache_refused`, `go_toolchain_too_old`, `go_mod_unreadable`, `go_version_unreadable`, `go_toolchain_changed`, and the Rust admission classes `rust_capabilities_refused`, `rust_toolchain_refused`, `rust_toolchain_selector_unsupported`, `rust_toolchain_selector_ambiguous`, `rust_toolchain_channel_mismatch`, `rust_toolchain_component_missing`, `rust_toolchain_component_unsupported`, `rust_toolchain_target_missing`, `rust_toolchain_target_unsupported`, `rust_cargo_config_redirects_backend`, `rust_config_unreadable`, `rust_linker_refused`, `rust_registry_refused`, `rust_prepared_file`, `rust_prepared_write`, `rust_scratch_failed` |
-| 5 | snapshot write error | `published_unsynced` (the snapshot exists, marked for re-verification), `snapshot_exists`, `snapshot_corrupt`, `scratch`, `scratch_cleanup_failed`, `log_write_failed`, `gc_failed`, the writer's `temp_exists`, `temp_swapped`, `fs`, `write`, `dangling`, `data_dir_refused` |
+| 4 | refused | `trust_refused`, `trust_revoked`, `repo_path_refused`, `commit_not_checked_out`, `tree_dirty`, `config_invalid` (with the field path), `unsupported_in_stage_1`, `commit_unreadable` (the commit's parent or time could not be read), `import_refused` with `reason` `foreign_repository` (the database admits another repository), `parent_changed`, `parent_needs_reimport`, `unresolved_endpoint`, `duplicate_key`, `too_large` or another fixed reason of the database, `language_not_detected`, `multi_language_not_in_this_release`, `indexer_untrusted_mode`, `indexer_untrusted_location`, `indexer_override_invalid`, `indexer_changed`, `checkout_replaced`, `toolchain_refused`, `git_untrusted`, `env` (environment, data directory or descriptor policy, see below), `inherited_fd`, the Go admission classes `go_modcache_refused`, `go_toolchain_too_old`, `go_mod_unreadable`, `go_version_unreadable`, `go_toolchain_changed`, and the Rust admission classes `rust_capabilities_refused`, `rust_toolchain_refused`, `rust_toolchain_selector_unsupported`, `rust_toolchain_selector_ambiguous`, `rust_toolchain_channel_mismatch`, `rust_toolchain_component_missing`, `rust_toolchain_component_unsupported`, `rust_toolchain_target_missing`, `rust_toolchain_target_unsupported`, `rust_cargo_config_redirects_backend`, `rust_config_unreadable`, `rust_linker_refused`, `rust_registry_refused`, `rust_prepared_file`, `rust_prepared_write`, `rust_scratch_failed` |
+| 5 | import or data-directory error | `import_failed` (the database could not take the layer, including a memory need over `catalog.maintenance_memory_mib`; nothing imported), `scratch`, `scratch_cleanup_failed`, `log_write_failed`, `data_dir_refused` |
 | 6 | indexer failed | `indexer_failed` with `reason` `project_root_mismatch`, `index_decode_failed`, `source_classification_refused` or an output-file reason (`output_missing`, `output_symlink`, `output_not_regular`, `output_too_large`, `output_dir_replaced`, `output_read_failed`); `output_cap`, `quota_exceeded`, `quota_unobservable`, `failed:monitor`, `failed:monitor_silent`, `descendants_survived` |
 | 7 | indexer timed out | `indexer_timeout` |
 | 8 | isolation refused | `isolation_unavailable` (`required` without an isolating tier), `isolation_selfcheck_failed` |
@@ -150,9 +159,9 @@ scripts/dev/cargo-slot.sh bash -c 'kaban-index index --repo "$PWD" 9>&-'
 
 `$KABAN_HOME/codegraph/<repo-id>/` (0700; `<repo-id>` is an HMAC of the canonical
 common directory under `$KABAN_HOME/keys/codegraph.key`, a storage key): `trust`,
-`<commit40>.cg.db`, `<commit40>.<lang>.<a|b>.log` (the gated indexer output; `b` is
-Go's `--skip-tests` run), `<commit40>.cg.db.unsynced` (re-verification marker),
-`run-<pid>/` (a live run's scratch, removed on exit and swept by the next verb).
+`<commit40>.<lang>.<a|b>.log` (the gated indexer output; `b` is Go's `--skip-tests`
+run) and `run-<pid>/` (a live run's scratch, removed on exit and swept by the next
+verb). The code graph itself lives only in the `--db` database.
 Configuration is the `index:` block of `$KABAN_HOME/config.yaml`: `isolation`,
 `deadline_secs`, `policy_scan`, `quota.{file_bytes, run_dir_bytes, tmp_bytes}` and
 the reserved `container_image`, `container_cli`. `share_caches` is not a key any
