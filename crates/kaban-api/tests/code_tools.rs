@@ -24,7 +24,7 @@ use kaban_api::{
     CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse, FollowUp, GitRunner,
     KabanApi, QueryRequest, SymbolSelector, TargetNote, TestTier,
 };
-use kaban_codegraph::{EdgeType, IsolationTier, NodeKind, Range};
+use kaban_codegraph::{EdgeType, IsolationTier, NodeKind, Range, queries};
 use kaban_core::{
     Actor, CodeEdge, CodeLayerInput, CodeNode, CodeOccurrence, CodeRel, WorkspaceId, WriteBatch,
     WriteCtx,
@@ -5055,21 +5055,39 @@ fn two_commit_api(name: &str) -> (KabanApi, String, String, String, Scratch) {
 
     let key = "scip-rust cargo fixture . header/parse_header().";
     let test_key = "scip-rust cargo fixture . t/test_parse().";
-    let layer = |commit: &str, parent: Option<&str>, file: &str| {
-        let mut test = layer_node(
-            NodeKind::Symbol,
-            test_key,
-            Some(test_key),
-            "test_parse",
-            "tests/t.rs",
-            0,
-        );
+    let trait_key = "scip-rust cargo fixture . header/Parse#";
+    let type_key = "scip-rust cargo fixture . header/Header#";
+    // every file moves between A and B, so each tool's rows (their paths) differ by view
+    let layer = |commit: &str, parent: Option<&str>, file: &str, test_file: &str| {
+        let symbol = |key: &str, name: &str, label: &str, path: &str| {
+            let mut node = layer_node(NodeKind::Symbol, key, Some(key), name, path, 0);
+            label.clone_into(&mut node.label);
+            node
+        };
+        let mut test = symbol(test_key, "test_parse", "Function", test_file);
         test.is_test = true;
+        // `Header` references `parse_header` once (a non-test site in the source file)
+        let mut target = symbol(key, "parse_header", "Function", file);
+        target.occurrences = vec![CodeOccurrence {
+            file: file.to_owned(),
+            range: Range {
+                sl: 3,
+                sc: 4,
+                el: 3,
+                ec: 16,
+            },
+            roles: 0,
+            enclosing: Some(type_key.to_owned()),
+        }];
         let edge = |src: &str, rel, dst: &str| CodeEdge {
             src: src.to_owned(),
             rel,
             dst: dst.to_owned(),
             weight: 1,
+        };
+        let file_node = |path: &str| {
+            let name = path.rsplit('/').next().unwrap();
+            layer_node(NodeKind::File, path, None, name, path, 0)
         };
         CodeLayerInput {
             repo: "fixture".into(),
@@ -5077,30 +5095,32 @@ fn two_commit_api(name: &str) -> (KabanApi, String, String, String, Scratch) {
             parent: parent.map(|p| Commit::parse(p).unwrap()),
             committed_at_ms: 0,
             nodes: vec![
-                layer_node(
-                    NodeKind::File,
-                    file,
-                    None,
-                    file.rsplit('/').next().unwrap(),
-                    file,
-                    0,
-                ),
-                layer_node(NodeKind::File, "tests/t.rs", None, "t.rs", "tests/t.rs", 0),
-                layer_node(NodeKind::Symbol, key, Some(key), "parse_header", file, 0),
+                file_node(file),
+                file_node(test_file),
+                target,
                 test,
+                symbol(trait_key, "Parse", "Trait", file),
+                symbol(type_key, "Header", "Struct", file),
             ],
             edges: vec![
                 edge(key, CodeRel::DefinedIn, file),
-                edge(test_key, CodeRel::DefinedIn, "tests/t.rs"),
+                edge(test_key, CodeRel::DefinedIn, test_file),
+                edge(trait_key, CodeRel::DefinedIn, file),
+                edge(type_key, CodeRel::DefinedIn, file),
                 edge(test_key, CodeRel::References, key),
                 edge(key, CodeRel::TestedBy, test_key),
+                edge(type_key, CodeRel::Implements, trait_key),
+                edge(type_key, CodeRel::Contains, key),
             ],
             meta: vec![("isolation".into(), "none".into())],
         }
     };
     let api = api_without_provider(&s, &root);
-    import(&api, layer(&a, None, "src/old.rs"));
-    import(&api, layer(&b, Some(&a), "src/header.rs"));
+    import(&api, layer(&a, None, "src/old.rs", "tests/t.rs"));
+    import(
+        &api,
+        layer(&b, Some(&a), "src/header.rs", "tests/header_test.rs"),
+    );
     (api, a, b, c, s)
 }
 
@@ -5211,35 +5231,173 @@ fn every_code_tool_reads_the_view_of_an_explicit_commit() {
         .unwrap();
     assert_eq!(link_rows(&tests).len(), 1, "{:?}", link_rows(&tests));
 
-    // `query` at code@A with the named statement answers the tool's rows
-    let q = api
-        .query(QueryRequest {
-            sql: kaban_codegraph::queries::nodes::BY_LABEL_NAME.to_owned(),
-            params: vec![0.into(), "Function".into(), "parse_header".into()],
-            view: Some(format!("code@{a}")),
-            ..Default::default()
-        })
-        .unwrap();
-    let col = |name: &str| q.columns.iter().position(|c| c == name).unwrap();
-    let queried: Vec<(Value, Value)> = q
-        .rows
-        .iter()
-        .map(|r| (r[col("ref")].clone(), r[col("path")].clone()))
-        .collect();
-    let defined = api
-        .code_definition(CodeDefinitionRequest {
-            commit: at(Some(&a)),
-            ..definition(target())
-        })
-        .unwrap()
-        .definition;
-    assert_eq!(
-        queried,
-        vec![(
-            json_str(&defined.r#ref),
-            json_str(defined.path.as_deref().unwrap())
-        )]
+    // each tool answers its own nonempty rows at A and other rows at B, and at code@A they
+    // are the rows of the named statement its handler runs, through `query`
+    let card = |n: &kaban_api::CodeNode| (n.r#ref.clone(), n.path.clone().unwrap_or_default());
+    let answers = |commit: &str| -> Vec<(&'static str, BTreeSet<(String, String)>)> {
+        let commit = || Some(commit.to_owned());
+        let list = |r: CodeListResponse| r.results.iter().map(card).collect();
+        let context = api
+            .code_context(CodeContextRequest {
+                target: target(),
+                current_path: None,
+                commit: commit(),
+            })
+            .unwrap();
+        let mut context_rows: BTreeSet<_> = context.tests.iter().map(|l| card(&l.test)).collect();
+        context_rows.insert(card(&context.definition));
+        let target_ref = context.definition.r#ref.clone();
+        vec![
+            (
+                "implementers",
+                list(
+                    api.code_implementers(CodeImplementersRequest {
+                        commit: commit(),
+                        ..implementers(by_label_name("Trait", "Parse"))
+                    })
+                    .unwrap(),
+                ),
+            ),
+            (
+                "members",
+                list(
+                    api.code_members(CodeMembersRequest {
+                        commit: commit(),
+                        ..members(by_label_name("Struct", "Header"), &[])
+                    })
+                    .unwrap(),
+                ),
+            ),
+            (
+                "definition",
+                [card(
+                    &api.code_definition(CodeDefinitionRequest {
+                        commit: commit(),
+                        ..definition(target())
+                    })
+                    .unwrap()
+                    .definition,
+                )]
+                .into(),
+            ),
+            (
+                "references",
+                api.code_references(CodeReferencesRequest {
+                    commit: commit(),
+                    ..references(target())
+                })
+                .unwrap()
+                .by_enclosing
+                .iter()
+                .flat_map(|g| {
+                    g.sites
+                        .iter()
+                        .map(|site| (g.enclosing.r#ref.clone(), site.path.clone()))
+                })
+                .collect(),
+            ),
+            (
+                "tests_for",
+                api.code_tests_for(CodeTestsForRequest {
+                    commit: commit(),
+                    ..tests_for(target())
+                })
+                .unwrap()
+                .tests
+                .iter()
+                .map(|l| card(&l.test))
+                .collect(),
+            ),
+            (
+                "neighbours",
+                api.code_neighbours(CodeNeighboursRequest {
+                    commit: commit(),
+                    ..neighbours(target(), 1, &[])
+                })
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|n| n.r#ref != target_ref)
+                .map(card)
+                .collect(),
+            ),
+            ("context", context_rows),
+        ]
+    };
+    let query = |sql: &str, params: Vec<Value>, ref_col: &str, path_col: &str| {
+        let q = api
+            .query(QueryRequest {
+                sql: sql.to_owned(),
+                params: [vec![0.into()], params].concat(),
+                view: Some(format!("code@{a}")),
+                ..Default::default()
+            })
+            .unwrap();
+        let col = |name: &str| q.columns.iter().position(|c| c == name).unwrap();
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        q.rows
+            .iter()
+            .map(|r| (text(&r[col(ref_col)]), text(&r[col(path_col)])))
+            .collect::<BTreeSet<_>>()
+    };
+    let id_of = |name: &str| -> Value {
+        let q = api
+            .query(QueryRequest {
+                sql: queries::nodes::BY_NAME.to_owned(),
+                params: vec![0.into(), name.into()],
+                view: Some(format!("code@{a}")),
+                ..Default::default()
+            })
+            .unwrap();
+        let col = q.columns.iter().position(|c| c == "id").unwrap();
+        assert_eq!(q.rows.len(), 1, "{name}: {:?}", q.rows);
+        q.rows[0][col].clone()
+    };
+    let (target_id, trait_id, type_id) = (id_of("parse_header"), id_of("Parse"), id_of("Header"));
+    let rels = EdgeType::ALL.map(EdgeType::stored).join(",");
+    let definition_rows = query(
+        queries::nodes::BY_NAME,
+        vec!["parse_header".into()],
+        "ref",
+        "path",
     );
+    let tests_rows = query(
+        queries::edges::TESTED_BY,
+        vec![target_id.clone()],
+        "ref",
+        "path",
+    );
+    let statements = [
+        query(queries::edges::IMPLEMENTERS, vec![trait_id], "ref", "path"),
+        query(queries::edges::MEMBERS, vec![type_id], "ref", "path"),
+        definition_rows.clone(),
+        query(
+            queries::references::REFERENCE_SITES,
+            vec![
+                target_id.clone(),
+                i64::from(kaban_codegraph::ROLE_DEFINITION).into(),
+            ],
+            "ref",
+            "site_path",
+        ),
+        tests_rows.clone(),
+        query(
+            queries::neighbours::TOUCHING,
+            vec![target_id, rels.into()],
+            "ref",
+            "path",
+        ),
+        definition_rows.union(&tests_rows).cloned().collect(),
+    ];
+    let (at_a, at_b) = (answers(&a), answers(&b));
+    for (((tool, got_a), (_, got_b)), sql) in at_a.iter().zip(&at_b).zip(&statements) {
+        assert!(
+            !got_a.is_empty() && !got_b.is_empty(),
+            "{tool}: {got_a:?} {got_b:?}"
+        );
+        assert_ne!(got_a, got_b, "{tool}: A and B answer apart");
+        assert_eq!(got_a, sql, "{tool}: the handler's statement at code@A");
+    }
 
     // refusals: indexed nowhere, and unknown to git (one class per tool, no request byte)
     for (commit, class) in [
