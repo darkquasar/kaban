@@ -13,6 +13,8 @@
 //!          P? seal(P, records) as CodeLayer : build_base(records) as CodeBase
 //!     => P's chain unchanged in the writer txn, else refused
 //!     => cat_view code@C (parent P) = P's chain + the new extent, published in this commit
+//!     => cat_meta code_meta:C = the producer's meta + the import report (COD-04: new,
+//!        rekeyed and removed keys from the records, locals excluded)
 //! ```
 //!
 //! Mapping, fixed here: a node's local id is its row's `rid` (PC-1), as on `main`. Facts:
@@ -251,6 +253,21 @@ struct Resolved {
     facts: [Option<Vec<u8>>; 3],
 }
 
+/// A stored code row before the import: what a removed node's report entry names.
+struct Prior {
+    kind: String,
+    key: String,
+    name: String,
+    label: Option<String>,
+}
+
+/// The rows of an import: every input key's local id, and the code rows stored before it by
+/// local id.
+struct Upserted {
+    rids: HashMap<String, LocalId>,
+    prior: HashMap<LocalId, Prior>,
+}
+
 /// The input in local ids: what `code@C` holds.
 struct Child {
     nodes: Vec<Resolved>,
@@ -300,25 +317,38 @@ impl CodeClass {
             }
             None => None,
         };
-        let rids = upsert_rows(txn.conn(), ws, input, upsert)?;
+        let rows = upsert_rows(txn.conn(), ws, input, upsert)?;
         let maintenance = catalog.maintenance_budget();
         let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
         let reader =
             Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).sql()?;
-        let (class, bytes, chain) = catalog.with_snapshot(&reader, &budget, |tx, pin| {
-            // a view not yet published loads empty: its relation dictionary serves a base
-            let source = parent.as_ref().unwrap_or(&view);
-            let loaded = load_view(tx, pin, source, CLASSES, &budget)?;
-            let child = resolve(input, &rids, |rel| loaded.rel_id(rel))?;
-            let chain = chain_ids(pin, tx, source)?;
-            if parent.is_none() {
-                let records = base_records(&child);
-                return Ok((ExtentClass::CodeBase, build_base(&records, 0), chain));
-            }
-            let graph = loaded.view(&budget)?;
-            let records = diff(&graph, &child, &budget)?;
-            Ok((ExtentClass::CodeLayer, seal(&graph, &records), chain))
-        })?;
+        let (class, bytes, chain, report) =
+            catalog.with_snapshot(&reader, &budget, |tx, pin| {
+                // a view not yet published loads empty: its relation dictionary serves a base
+                let source = parent.as_ref().unwrap_or(&view);
+                let loaded = load_view(tx, pin, source, CLASSES, &budget)?;
+                let child = resolve(input, &rows.rids, |rel| loaded.rel_id(rel))?;
+                let chain = chain_ids(pin, tx, source)?;
+                if parent.is_none() {
+                    let records = base_records(&child);
+                    let report = report(input, &rows, None);
+                    return Ok((
+                        ExtentClass::CodeBase,
+                        build_base(&records, 0),
+                        chain,
+                        report,
+                    ));
+                }
+                let graph = loaded.view(&budget)?;
+                let records = diff(&graph, &child, &budget)?;
+                let report = report(input, &rows, Some(&records));
+                Ok((
+                    ExtentClass::CodeLayer,
+                    seal(&graph, &records),
+                    chain,
+                    report,
+                ))
+            })?;
         let conn = txn.conn();
         let name = view.to_string();
         conn.execute("DELETE FROM cat_view_extent WHERE view = ?1", [&name])
@@ -340,9 +370,11 @@ impl CodeClass {
             )
             .sql()?;
         }
+        // the import report wins over a producer row of the same key
         let meta: BTreeMap<&str, &str> = input
             .meta
             .iter()
+            .chain(&report)
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let meta = serde_json::to_string(&meta).map_err(|e| StoreError::Backend {
@@ -366,8 +398,8 @@ impl CodeClass {
     }
 }
 
-/// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts),
-/// a JSON object of text values.
+/// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
+/// and the import report), a JSON object of text values.
 pub(crate) fn meta_key(view: &ViewName) -> String {
     format!("code_meta:{view}")
 }
@@ -396,6 +428,76 @@ pub(crate) fn view_info(rows: &Connection, view: &ViewName) -> Result<Option<(i6
         let (at, ws) = v.split_once(':')?;
         Some((at.parse().ok()?, ws.to_owned()))
     }))
+}
+
+/// The import report (COD-04), locals excluded: the keys new at the commit and the rekeyed
+/// pairs (a removed key and a new key of one kind, name and label, each the only one of that
+/// triple among the removed and the new), then the other removed keys by count. A base (no
+/// imported parent) reports its keys as new by count only; a layer lists them
+/// (`import:new_keys`, `import:rekeyed_keys`: JSON arrays).
+fn report(
+    input: &CodeLayerInput,
+    rows: &Upserted,
+    records: Option<&Records>,
+) -> Vec<(String, String)> {
+    /// A key's kind, name and label.
+    type Triple<'a> = (&'a str, &'a str, Option<&'a str>);
+    let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
+    let Some(records) = records else {
+        let keys = input.nodes.iter().filter(|n| n.kind != CodeKind::Local);
+        return vec![
+            counted("import:new", keys.count()),
+            counted("import:rekeyed", 0),
+            counted("import:removed", 0),
+        ];
+    };
+    let by_rid: HashMap<LocalId, &CodeNode> = input
+        .nodes
+        .iter()
+        .filter_map(|n| rows.rids.get(&n.key).map(|&r| (r, n)))
+        .collect();
+    let mut added: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
+    let mut removed: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
+    let local = CodeKind::Local.stored();
+    for op in &records.nodes {
+        match op.kind {
+            OpKind::Add => {
+                if let Some(n) = by_rid.get(&op.node).filter(|n| n.kind != CodeKind::Local) {
+                    let triple = (n.kind.stored(), n.name.as_str(), Some(n.label.as_str()));
+                    added.entry(triple).or_default().push(&n.key);
+                }
+            }
+            OpKind::Remove => {
+                if let Some(p) = rows.prior.get(&op.node).filter(|p| p.kind != local) {
+                    let triple = (p.kind.as_str(), p.name.as_str(), p.label.as_deref());
+                    removed.entry(triple).or_default().push(&p.key);
+                }
+            }
+        }
+    }
+    let mut new_keys = Vec::new();
+    let mut rekeyed = Vec::new();
+    for (triple, keys) in &added {
+        match (keys.as_slice(), removed.get(triple).map(Vec::as_slice)) {
+            ([new], Some([old])) => rekeyed.push([*old, *new]),
+            _ => new_keys.extend(keys.iter().copied()),
+        }
+    }
+    let removed = removed.values().map(Vec::len).sum::<usize>() - rekeyed.len();
+    // a list of strings always serializes
+    vec![
+        counted("import:new", new_keys.len()),
+        (
+            "import:new_keys".into(),
+            serde_json::to_string(&new_keys).unwrap_or_default(),
+        ),
+        counted("import:rekeyed", rekeyed.len()),
+        (
+            "import:rekeyed_keys".into(),
+            serde_json::to_string(&rekeyed).unwrap_or_default(),
+        ),
+        counted("import:removed", removed),
+    ]
 }
 
 fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
@@ -432,18 +534,22 @@ fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
 }
 
 /// Upsert every node's row: an existing row of the same kind and stable key keeps its id and
-/// its first-seen commit, a new key gets a fresh id. Returns the local id of every key.
+/// its first-seen commit, a new key gets a fresh id. Returns the local id of every key and the
+/// code rows stored before.
 fn upsert_rows(
     conn: &Connection,
     ws: &str,
     input: &CodeLayerInput,
     upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
-) -> Result<HashMap<String, LocalId>> {
+) -> Result<Upserted> {
     let mut known: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
+    let mut prior = HashMap::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT kind, dup_key, id, json_extract(props, '$.first_seen') FROM node
+                "SELECT kind, dup_key, id, json_extract(props, '$.first_seen'), rid,
+                        coalesce(json_extract(props, '$.name'), dup_key),
+                        json_extract(props, '$.label') FROM node
                  WHERE workspace_id = ?1 AND kind IN (?2, ?3, ?4) AND dup_key IS NOT NULL
                    AND lifecycle <> 'purged'",
             )
@@ -451,12 +557,20 @@ fn upsert_rows(
         let kinds = [CodeKind::Symbol, CodeKind::File, CodeKind::Local].map(CodeKind::stored);
         let rows = stmt
             .query_map(rusqlite::params![ws, kinds[0], kinds[1], kinds[2]], |r| {
-                Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)))
+                let (kind, key): (String, String) = (r.get(0)?, r.get(1)?);
+                let p = Prior {
+                    kind: kind.clone(),
+                    key: key.clone(),
+                    name: r.get(5)?,
+                    label: r.get(6)?,
+                };
+                Ok(((kind, key), (r.get(2)?, r.get(3)?), r.get::<_, i64>(4)?, p))
             })
             .sql()?;
         for row in rows {
-            let (k, v) = row.sql()?;
+            let (k, v, rid, p) = row.sql()?;
             known.insert(k, v);
+            prior.insert(local(rid)?, p);
         }
     }
     let mut rids = HashMap::with_capacity(input.nodes.len());
@@ -476,7 +590,7 @@ fn upsert_rows(
             return Err(CodeRefused::DuplicateKey.into());
         }
     }
-    Ok(rids)
+    Ok(Upserted { rids, prior })
 }
 
 /// The row of `node`: its text is its name, its props the kind's declared columns.

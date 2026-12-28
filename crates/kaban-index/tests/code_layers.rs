@@ -296,6 +296,18 @@ fn observe(store: &SqliteStore, commit: &CommitSha, at: i64) -> BTreeMap<String,
         .collect();
         keys.sort();
         seen.insert(format!("file {path}"), keys.join(","));
+        for f in [
+            "code_nodes_in_ranges(?1, 0, 100)",
+            "code_nodes_enclosing(?1, 0, 100)",
+            "code_occurrences_in_file(?1)",
+        ] {
+            let mut rows: Vec<String> = query(store, &view, &format!("SELECT * FROM {f}"), &[path])
+                .iter()
+                .map(|r| r.iter().map(keyed).collect::<Vec<_>>().join(" "))
+                .collect();
+            rows.sort();
+            seen.insert(format!("{f} {path}"), rows.join(";"));
+        }
     }
     seen
 }
@@ -534,4 +546,188 @@ fn a_self_parent_and_a_dangling_endpoint_are_refused_and_leave_nothing() {
         ..commits()[0].clone()
     };
     import(&p, other).unwrap();
+}
+
+/// The view's meta at `code@<commit>`, as JSON.
+fn meta(store: &SqliteStore, commit: &CommitSha) -> serde_json::Value {
+    let rows = query(
+        store,
+        &ViewName::Code(commit.clone()),
+        "SELECT meta FROM code_meta()",
+        &[],
+    );
+    let [row] = rows.as_slice() else {
+        panic!("one meta row at {commit}: {rows:?}")
+    };
+    let SqlValue::Text(json) = &row[0] else {
+        panic!("meta text at {commit}: {row:?}")
+    };
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+fn the_import_report_lists_new_rekeyed_and_removed_keys_without_locals() {
+    let s = Scratch::new("report");
+    let p = s.open();
+    let sym = |k: &str, name: &str, l: u32| node(k, CodeKind::Symbol, name, Some("a.go"), Some(l));
+    let local = |l: u32| {
+        node(
+            &format!("a.go:{l}:0"),
+            CodeKind::Local,
+            "x",
+            Some("a.go"),
+            Some(l),
+        )
+    };
+    let input = |i: u8, nodes: Vec<CodeNode>| CodeLayerInput {
+        repo: REPO.into(),
+        commit: sha(i),
+        parent: (i > 1).then(|| sha(i - 1)),
+        committed_at_ms: 1_700_000_000_000 + i64::from(i),
+        nodes,
+        edges: Vec::new(),
+        meta: vec![("policy_version".into(), "test".into())],
+    };
+    let one = vec![
+        file("a.go"),
+        sym("old f", "f", 1),
+        sym("h", "h", 5),
+        local(2),
+    ];
+    // f moves (a new key of the same kind, name and label), g is new, h and the local go
+    let two = vec![
+        file("a.go"),
+        sym("new f", "f", 1),
+        sym("g", "g", 9),
+        local(3),
+    ];
+    import(&p, input(1, one)).unwrap();
+    import(&p, input(2, two)).unwrap();
+    let base = meta(&p, &sha(1));
+    assert_eq!(
+        base["import:new"], "3",
+        "a base reports its keys as new: {base}"
+    );
+    assert_eq!(base["import:rekeyed"], "0", "{base}");
+    assert_eq!(
+        base["policy_version"], "test",
+        "the producer's meta is kept: {base}"
+    );
+    let layer = meta(&p, &sha(2));
+    assert_eq!(layer["import:new"], "1", "{layer}");
+    assert_eq!(layer["import:new_keys"], r#"["g"]"#, "{layer}");
+    assert_eq!(layer["import:rekeyed"], "1", "{layer}");
+    assert_eq!(
+        layer["import:rekeyed_keys"], r#"[["old f","new f"]]"#,
+        "{layer}"
+    );
+    assert_eq!(
+        layer["import:removed"], "1",
+        "locals are not counted: {layer}"
+    );
+    assert_eq!(layer["policy_version"], "test", "{layer}");
+}
+
+#[test]
+fn hunk_ranges_resolve_to_defined_and_innermost_enclosing_nodes_and_file_occurrences() {
+    let s = Scratch::new("ranges");
+    let p = s.open();
+    let span = |sl: u32, el: u32| CodeRange {
+        sl,
+        sc: 0,
+        el,
+        ec: 1,
+    };
+    let sym = |k: &str, def: u32, enc: (u32, u32)| CodeNode {
+        enclosing: Some(span(enc.0, enc.1)),
+        ..node(k, CodeKind::Symbol, k, Some("m.go"), Some(def))
+    };
+    let mut inner = sym("inner", 5, (5, 10));
+    inner.occurrences.push(CodeOccurrence {
+        file: "n.go".into(),
+        range: range(12),
+        roles: 0,
+        enclosing: None,
+    });
+    let local = CodeNode {
+        enclosing: Some(span(6, 7)),
+        ..node("m.go:6:0", CodeKind::Local, "x", Some("m.go"), Some(6))
+    };
+    let nodes = vec![
+        file("m.go"),
+        file("n.go"),
+        sym("outer", 0, (0, 20)),
+        inner,
+        sym("other", 30, (30, 40)),
+        local,
+    ];
+    let keys: Vec<String> = nodes.iter().map(|n| n.key.clone()).collect();
+    import(
+        &p,
+        CodeLayerInput {
+            repo: REPO.into(),
+            commit: sha(1),
+            parent: None,
+            committed_at_ms: 1_700_000_000_001,
+            nodes,
+            edges: Vec::new(),
+            meta: Vec::new(),
+        },
+    )
+    .unwrap();
+    let to_key: BTreeMap<String, String> = keys
+        .iter()
+        .map(|k| {
+            let rows = p.find_dup_key(WorkspaceId::default().as_str(), k).unwrap();
+            (rows[0].id.clone(), k.clone())
+        })
+        .collect();
+    let view = ViewName::Code(sha(1));
+    let keyed = |sql: &str, args: &[&str]| -> Vec<String> {
+        let mut out: Vec<String> = query(&p, &view, sql, args)
+            .iter()
+            .map(|r| match (&r[0], r.get(1)) {
+                (SqlValue::Text(id), Some(SqlValue::Integer(line))) => {
+                    format!("{} {line}", to_key[id])
+                }
+                (SqlValue::Text(id), _) => to_key[id].clone(),
+                other => panic!("{sql}: {other:?}"),
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let in_ranges = |from: &str, to: &str| {
+        let sql = format!("SELECT id FROM code_nodes_in_ranges('m.go', {from}, {to})");
+        keyed(&sql, &[])
+    };
+    let enclosing = |from: &str, to: &str| {
+        let sql = format!("SELECT id FROM code_nodes_enclosing('m.go', {from}, {to})");
+        keyed(&sql, &[])
+    };
+    // definition ranges touching the inclusive lines, locals included
+    assert_eq!(in_ranges("5", "5"), ["inner"]);
+    assert_eq!(in_ranges("6", "6"), ["inner", "m.go:6:0"]);
+    assert_eq!(
+        in_ranges("7", "5"),
+        Vec::<String>::new(),
+        "an inverted range"
+    );
+    // the innermost enclosing symbols (GIT-04): a nested overlap drops its parent, no local
+    assert_eq!(enclosing("6", "6"), ["inner"]);
+    assert_eq!(enclosing("0", "1"), ["outer"]);
+    assert_eq!(enclosing("8", "32"), ["inner", "other"]);
+    assert_eq!(enclosing("50", "60"), Vec::<String>::new());
+    let occurrences = |path: &str| {
+        keyed(
+            "SELECT id, start_line FROM code_occurrences_in_file(?1)",
+            &[path],
+        )
+    };
+    assert_eq!(
+        occurrences("m.go"),
+        ["inner 5", "m.go:6:0 6", "other 30", "outer 0"]
+    );
+    assert_eq!(occurrences("n.go"), ["inner 12"]);
+    assert_eq!(occurrences("none.go"), Vec::<String>::new());
 }

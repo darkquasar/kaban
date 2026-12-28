@@ -247,7 +247,19 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
         "code_nodes_in_file",
         super::code_functions::CODE_NODES_IN_FILE,
     ),
+    (
+        "code_nodes_in_ranges",
+        super::code_functions::CODE_NODES_IN_RANGES,
+    ),
+    (
+        "code_nodes_enclosing",
+        super::code_functions::CODE_NODES_IN_RANGES,
+    ),
     ("code_occurrences", super::code_functions::CODE_OCCURRENCES),
+    (
+        "code_occurrences_in_file",
+        super::code_functions::CODE_OCCURRENCES_IN_FILE,
+    ),
     ("code_snippet", super::code_functions::CODE_SNIPPET),
     ("code_meta", super::code_functions::CODE_META),
 ];
@@ -338,8 +350,20 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
         "The nodes defined in the file path at the statement's code view, with their ranges and roles.",
     ),
     (
+        "code_nodes_in_ranges",
+        "As code_nodes_in_file, only the nodes whose definition range touches a line from start_line to end_line.",
+    ),
+    (
+        "code_nodes_enclosing",
+        "As code_nodes_in_file, only the innermost non-local nodes whose enclosing range touches a line from start_line to end_line: one whose range holds another's is dropped.",
+    ),
+    (
         "code_occurrences",
         "Each occurrence of n at the statement's code view: its file, range, roles and enclosing node.",
+    ),
+    (
+        "code_occurrences_in_file",
+        "Each occurrence in the file path at the statement's code view: the occurring node, range, roles and enclosing node.",
     ),
     (
         "code_snippet",
@@ -384,6 +408,11 @@ pub(super) const ARGUMENTS: &[(&str, &str)] = &[
     ("since", "Epoch milliseconds, inclusive."),
     ("until", "Epoch milliseconds, inclusive."),
     ("path", "A repository-relative file path."),
+    ("start_line", "A 0-based line, inclusive."),
+    (
+        "end_line",
+        "A 0-based line, inclusive; below start_line touches nothing.",
+    ),
 ];
 /// Whether `name` is a graph function.
 fn on_graph(name: &str) -> bool {
@@ -1068,6 +1097,10 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             },
             &view,
             |id| self.node(graph, id, "n", budget),
+            |n| {
+                self.guard
+                    .id_lookup(|| super::code_functions::is_local(self.tx, n))
+            },
             budget,
         )?;
         // the rows' lease is held until the table holds its own charge for them

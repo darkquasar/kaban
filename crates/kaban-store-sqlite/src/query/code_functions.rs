@@ -6,13 +6,22 @@
 //! ```text
 //!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles
 //!   code_nodes_in_file(path) => every present node defined in the file `path`, in id order
+//!   code_nodes_in_ranges(path, start_line, end_line)
+//!                            => those whose definition range touches the inclusive lines
+//!   code_nodes_enclosing(path, start_line, end_line)
+//!                            => the innermost non-local nodes whose enclosing range touches
+//!                               the lines: one holding another such range is dropped (GIT-04)
 //!   code_occurrences(id)     => each occurrence of the node: file, range, roles, enclosing node
+//!   code_occurrences_in_file(path)
+//!                            => each occurrence in the file: node, range, roles, enclosing node
 //!   code_snippet(id)         => one row: the node's snippet, none without one
 //!   code_meta()              => one row: the view's meta as a JSON object (Q4), none if absent
 //! ```
 //!
 //! A path names the file row of the workspace that imported the view (`view_info`), and every
-//! row is charged on the statement's budget before it is kept.
+//! row is charged on the statement's budget before it is kept. Lines are 0-based as stored and
+//! a range is end-exclusive: `[sl:sc, el:ec)` touches `sl..=el` when `ec > 0`, else `sl..el`;
+//! an inverted line interval touches nothing.
 
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{CodeKind, CodeRange, Result, ViewName};
@@ -45,9 +54,9 @@ const fn column(name: &'static str, kind: ColumnKind, argument: bool) -> ColumnD
 
 use ColumnKind::{Integer, Text};
 
-/// The leading cell, the ten fact cells, then the one argument.
+/// The leading cell, the ten fact cells, then the arguments.
 macro_rules! fact_columns {
-    ($first:expr, $argument:expr) => {
+    ($first:expr, $($argument:expr),+) => {
         &[
             $first,
             column("file", Text, false),
@@ -60,7 +69,7 @@ macro_rules! fact_columns {
             column("enc_end_line", Integer, false),
             column("enc_end_col", Integer, false),
             column("roles", Integer, false),
-            $argument,
+            $($argument),+
         ]
     };
 }
@@ -71,6 +80,13 @@ pub(super) const CODE_NODE: &[ColumnDef] =
 /// `code_nodes_in_file(path)`.
 pub(super) const CODE_NODES_IN_FILE: &[ColumnDef] =
     fact_columns!(column("id", Text, false), column("path", Text, true));
+/// `code_nodes_in_ranges(path, start_line, end_line)`, and `code_nodes_enclosing` alike.
+pub(super) const CODE_NODES_IN_RANGES: &[ColumnDef] = fact_columns!(
+    column("id", Text, false),
+    column("path", Text, true),
+    column("start_line", Integer, true),
+    column("end_line", Integer, true)
+);
 
 /// `code_occurrences(id)`: file, range, roles, enclosing node, then the argument.
 pub(super) const CODE_OCCURRENCES: &[ColumnDef] = &[
@@ -82,6 +98,18 @@ pub(super) const CODE_OCCURRENCES: &[ColumnDef] = &[
     column("roles", Integer, false),
     column("enclosing", Text, false),
     column("n", Text, true),
+];
+/// `code_occurrences_in_file(path)`: the occurring node, range, roles, enclosing node, then the
+/// argument.
+pub(super) const CODE_OCCURRENCES_IN_FILE: &[ColumnDef] = &[
+    column("id", Text, false),
+    column("start_line", Integer, false),
+    column("start_col", Integer, false),
+    column("end_line", Integer, false),
+    column("end_col", Integer, false),
+    column("roles", Integer, false),
+    column("enclosing", Text, false),
+    column("path", Text, true),
 ];
 /// The cells of one occurrence row.
 pub(super) const OCCURRENCE_WIDTH: usize = 7;
@@ -97,7 +125,14 @@ pub(super) const CODE_META: &[ColumnDef] = &[column("meta", Text, false)];
 pub(super) fn is_code(name: &str) -> bool {
     matches!(
         name,
-        "code_node" | "code_nodes_in_file" | "code_occurrences" | "code_snippet" | "code_meta"
+        "code_node"
+            | "code_nodes_in_file"
+            | "code_nodes_in_ranges"
+            | "code_nodes_enclosing"
+            | "code_occurrences"
+            | "code_occurrences_in_file"
+            | "code_snippet"
+            | "code_meta"
     )
 }
 
@@ -113,7 +148,8 @@ pub(super) enum Rows<'v> {
 }
 
 /// The rows of the code function `name` over `graph` (the statement's code view), with `file`
-/// for a path's file row ([`file_rid`] under the guard) and `node` for a `NodeId` argument.
+/// for a path's file row ([`file_rid`] under the guard), `node` for a `NodeId` argument and
+/// `local` for whether a node's row is a local ([`is_local`] under the guard).
 ///
 /// # Errors
 /// Wrong arguments refuse by name; the graph's, the budget's, the fact format's and SQLite's
@@ -124,6 +160,7 @@ pub(super) fn rows<'v>(
     file: impl Fn(&str) -> Result<Option<LocalId>>,
     graph: &'v View<'_>,
     node: impl Fn(&str) -> Result<Option<LocalId>>,
+    local: impl Fn(LocalId) -> Result<bool>,
     budget: &QueryBudget,
 ) -> Result<Rows<'v>> {
     let mut lease = budget.reserve(0)?;
@@ -157,6 +194,63 @@ pub(super) fn rows<'v>(
             }
             Ok(Rows::Facts(out, lease))
         }
+        (
+            "code_nodes_in_ranges" | "code_nodes_enclosing",
+            [Value::Text(path), Value::Integer(from), Value::Integer(to)],
+        ) => {
+            let enclosing = name == "code_nodes_enclosing";
+            let mut out = Vec::new();
+            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+                return Ok(Rows::Facts(out, lease));
+            };
+            let mut spans = Vec::new();
+            for n in graph.nodes(budget) {
+                let n = n.map_err(graph_error)?;
+                let d = definition(graph, n)?;
+                let span = if enclosing { d.enclosing } else { d.def };
+                let Some(span) = span.filter(|r| touches(*r, *from, *to)) else {
+                    continue;
+                };
+                if d.file != Some(file) || n == file || (enclosing && local(n)?) {
+                    continue;
+                }
+                super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
+                spans.push(span);
+                out.push(row(Out::Node(n), d));
+            }
+            if enclosing {
+                // a span holding another candidate's is its parent: dropped
+                let parent: Vec<bool> = spans
+                    .iter()
+                    .map(|s| spans.iter().any(|o| o != s && holds(*s, *o)))
+                    .collect();
+                out = out
+                    .into_iter()
+                    .zip(parent)
+                    .filter_map(|(r, parent)| (!parent).then_some(r))
+                    .collect();
+            }
+            Ok(Rows::Facts(out, lease))
+        }
+        ("code_occurrences_in_file", [Value::Text(path)]) => {
+            let mut out = Vec::new();
+            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+                return Ok(Rows::Occurrences(out, lease));
+            };
+            for n in graph.nodes(budget) {
+                let n = n.map_err(graph_error)?;
+                let Some(fact) = graph.fact(n, OCCURRENCES) else {
+                    continue;
+                };
+                for o in Occurrence::decode_all(fact)? {
+                    if o.file == file {
+                        super::charge(&mut lease, size_of::<[Out; OCCURRENCE_WIDTH]>() as u64)?;
+                        out.push(occurrence(Out::Node(n), &o));
+                    }
+                }
+            }
+            Ok(Rows::Occurrences(out, lease))
+        }
         ("code_occurrences", [Value::Text(id)]) => {
             let mut out = Vec::new();
             let Some(fact) = present(id)?.and_then(|n| graph.fact(n, OCCURRENCES)) else {
@@ -164,17 +258,7 @@ pub(super) fn rows<'v>(
             };
             for o in Occurrence::decode_all(fact)? {
                 super::charge(&mut lease, size_of::<[Out; OCCURRENCE_WIDTH]>() as u64)?;
-                let [sl, sc, el, ec] = [o.range.sl, o.range.sc, o.range.el, o.range.ec]
-                    .map(|v| Out::Integer(v.into()));
-                out.push([
-                    Out::Node(o.file),
-                    sl,
-                    sc,
-                    el,
-                    ec,
-                    Out::Integer(o.roles.into()),
-                    o.enclosing.map_or(Out::Null, Out::Node),
-                ]);
+                out.push(occurrence(Out::Node(o.file), &o));
             }
             Ok(Rows::Occurrences(out, lease))
         }
@@ -205,6 +289,51 @@ pub(super) fn file_rid(rows: &Connection, view: &ViewName, path: &str) -> Result
         .optional()
         .sql()?;
     Ok(rid.and_then(|r| u32::try_from(r).ok()).map(LocalId))
+}
+
+/// Whether the row of `n` is a code local, in the pin's transaction `rows`.
+///
+/// # Errors
+/// SQLite errors.
+pub(super) fn is_local(rows: &Connection, n: LocalId) -> Result<bool> {
+    let kind: Option<String> = rows
+        .prepare_cached("SELECT kind FROM main.node WHERE rid = ?1")
+        .sql()?
+        .query_row([i64::from(n.0)], |r| r.get(0))
+        .optional()
+        .sql()?;
+    Ok(kind.as_deref() == Some(CodeKind::Local.stored()))
+}
+
+/// Whether `r` touches a line of the inclusive interval `from..=to` (module doc's rule).
+fn touches(r: CodeRange, from: i64, to: i64) -> bool {
+    let last = if r.ec > 0 {
+        Some(r.el)
+    } else {
+        r.el.checked_sub(1)
+    };
+    from <= to
+        && last.is_some_and(|last| last >= r.sl && i64::from(r.sl) <= to && i64::from(last) >= from)
+}
+
+/// Whether the range `outer` holds `inner` (positions compared as (line, column)).
+fn holds(outer: CodeRange, inner: CodeRange) -> bool {
+    (outer.sl, outer.sc) <= (inner.sl, inner.sc) && (inner.el, inner.ec) <= (outer.el, outer.ec)
+}
+
+/// An occurrence row led by `first`: range, roles and enclosing node.
+fn occurrence(first: Out, o: &Occurrence) -> [Out; OCCURRENCE_WIDTH] {
+    let [sl, sc, el, ec] =
+        [o.range.sl, o.range.sc, o.range.el, o.range.ec].map(|v| Out::Integer(v.into()));
+    [
+        first,
+        sl,
+        sc,
+        el,
+        ec,
+        Out::Integer(o.roles.into()),
+        o.enclosing.map_or(Out::Null, Out::Node),
+    ]
 }
 
 fn definition(graph: &View<'_>, n: LocalId) -> Result<Definition> {
