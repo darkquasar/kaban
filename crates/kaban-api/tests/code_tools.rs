@@ -4939,4 +4939,74 @@ fn refs_match_the_key_then_the_views_exact_raw() {
         "local:a.go:local 0",
         "the same lookup again at the same view"
     );
+
+    // the T16 probe: the file's nodes twice at the older view, after the child's import
+    let older = api_a.resolve_current().unwrap().snapshot;
+    let in_file = || {
+        let rows = older.nodes_in_file("a.go").unwrap();
+        let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+        let refs: BTreeSet<String> = rows.into_iter().map(|r| r.r#ref).collect();
+        (ids, refs)
+    };
+    let (first, refs) = in_file();
+    assert!(refs.contains(&format!("scip:{}", raw("v1"))), "{refs:?}");
+    assert!(refs.contains("local:a.go:local 0"), "{refs:?}");
+    assert_eq!(
+        in_file().0,
+        first,
+        "the same file query again at the older view"
+    );
+}
+
+/// Spec 11 T17 (midpoint M2): whether a symbol is external is its view's fact (no defining
+/// file at that commit), not the row's latest flag: a symbol defined at the first view and
+/// external at the second answers by its key at the first only, and the reverse at the
+/// second only.
+#[test]
+fn a_symbol_is_external_by_its_views_definition() {
+    let key = "scip-go gomod example.com/m . `example.com/m`/F().";
+    let raw = "scip-go gomod example.com/m v1 `example.com/m`/F().";
+    let layer = |commit: &str, parent: Option<&str>, external: bool| {
+        let mut f = layer_node(NodeKind::Symbol, key, Some(raw), "F", "a.go", 2);
+        if external {
+            (f.external, f.path, f.file, f.def) = (true, None, None, None);
+        }
+        CodeLayerInput {
+            repo: "fixture".into(),
+            commit: Commit::parse(commit).unwrap(),
+            parent: parent.map(|p| Commit::parse(p).unwrap()),
+            committed_at_ms: 0,
+            nodes: vec![
+                layer_node(NodeKind::File, "a.go", None, "a.go", "a.go", 0),
+                f,
+            ],
+            edges: Vec::new(),
+            meta: vec![("isolation".into(), "none".into())],
+        }
+    };
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (name, external_at_a) in [
+        ("defined-then-external", false),
+        ("external-then-defined", true),
+    ] {
+        let s = Scratch::new(name);
+        let root = s.repo();
+        let api = api_without_provider(&s, &root);
+        import(&api, layer(&a, None, external_at_a));
+        import(&api, layer(&b, Some(&a), !external_at_a));
+        let (defined, external) = if external_at_a { (&b, &a) } else { (&a, &b) };
+
+        let r = api
+            .clone()
+            .with_pinned_head(defined)
+            .code_definition(definition(by_symbol(key)))
+            .unwrap();
+        assert_eq!(r.definition.path.as_deref(), Some("a.go"), "{name}");
+        class_text(
+            api.with_pinned_head(external)
+                .code_definition(definition(by_symbol(key)))
+                .unwrap_err(),
+            "unknown_symbol",
+        );
+    }
 }
