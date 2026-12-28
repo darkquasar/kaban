@@ -1366,3 +1366,41 @@ pub fn stage_graph_sediment(store: &SqliteStore, payload: &[u8]) -> Result<()> {
             Ok(())
         })
 }
+
+/// The reads `kaban bench code` compares code views by (spec 11 S3 gate), their one SQL copy
+/// beside the functions they call (`query::code_functions`): every row of the label
+/// `code:<kind>` with its `code_node` facts, a prefix that selects the stable key `s.key`
+/// first so the caller pages it with `WHERE s.key > ?1`.
+#[must_use]
+pub fn code_nodes(kind: &str) -> String {
+    format!(
+        "SELECT s.key, s.id, c.present, c.file, c.def_start_line, c.def_start_col, \
+         c.def_end_line, c.def_end_col, c.enc_start_line, c.enc_start_col, c.enc_end_line, \
+         c.enc_end_col, c.roles, c.raw, c.language, c.is_test \
+         FROM \"code:{kind}\" s JOIN code_node(s.id) c"
+    )
+}
+
+/// Every symbol's key and `code_snippet`, paged like [`code_nodes`].
+pub const CODE_SNIPPETS: &str =
+    "SELECT s.key, c.snippet FROM \"code:Symbol\" s JOIN code_snippet(s.id) c";
+/// The node `?1`'s `code_node` facts.
+pub const CODE_NODE: &str = "SELECT * FROM code_node(?1)";
+/// The view's import meta.
+pub const CODE_META: &str = "SELECT meta FROM code_meta()";
+
+/// The node `?1`'s depth-1 expansion over `rels` (comma-separated), at most `cap` rows.
+#[must_use]
+pub fn code_expand(rels: &str, cap: usize) -> String {
+    format!("SELECT kind, from_id, rel, id FROM expand(?1, '{rels}', 1, {cap})")
+}
+
+/// One page of the file `?1`'s occurrences in a stable order: `limit` rows after `offset`.
+#[must_use]
+pub fn code_occurrences(limit: usize, offset: usize) -> String {
+    format!(
+        "SELECT id, start_line, start_col, end_line, end_col, roles, enclosing \
+         FROM code_occurrences_in_file(?1) ORDER BY id, start_line, start_col, end_line, \
+         end_col, roles, enclosing LIMIT {limit} OFFSET {offset}"
+    )
+}

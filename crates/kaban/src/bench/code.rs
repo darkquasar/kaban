@@ -46,9 +46,9 @@ pub(crate) struct Args {
     /// `catalog.maintenance_memory_mib` of every import (default: the configuration's)
     #[arg(long)]
     maintenance_memory_mib: Option<u64>,
-    /// `catalog.maintenance_deadline_ms` of every import (default: the configuration's)
+    /// `catalog.code_import_deadline_ms` of every import (default: the configuration's)
     #[arg(long)]
-    maintenance_deadline_ms: Option<u64>,
+    code_import_deadline_ms: Option<u64>,
 }
 
 /// Without the benchmark feature, refuse with the same exit as the other catalog benchmarks.
@@ -62,7 +62,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         &args.indexer,
         &args.isolation,
         args.maintenance_memory_mib,
-        args.maintenance_deadline_ms,
+        args.code_import_deadline_ms,
     );
     crate::cli::stubs::not_available("bench code", "feature bench")
 }
@@ -83,6 +83,9 @@ mod imp {
     use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, Spec};
     use kaban_core::{CommitSha, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, ViewName};
     use kaban_store_sqlite::SqliteStore;
+    use kaban_store_sqlite::catalog_testing::{
+        CODE_META, CODE_NODE, CODE_SNIPPETS, code_expand, code_nodes, code_occurrences,
+    };
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
@@ -231,13 +234,13 @@ mod imp {
         let started = Instant::now();
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
-        // the run's catalog budget: one import is one maintenance unit of work
+        // the run's import budget: the maintenance memory and the import deadline
         let mut catalog = String::new();
         if let Some(mib) = args.maintenance_memory_mib {
             let _ = writeln!(catalog, "  maintenance_memory_mib: {mib}");
         }
-        if let Some(ms) = args.maintenance_deadline_ms {
-            let _ = writeln!(catalog, "  maintenance_deadline_ms: {ms}");
+        if let Some(ms) = args.code_import_deadline_ms {
+            let _ = writeln!(catalog, "  code_import_deadline_ms: {ms}");
         }
         if !catalog.is_empty() {
             fs::write(home.join("config.yaml"), format!("catalog:\n{catalog}"))?;
@@ -439,13 +442,7 @@ mod imp {
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let mut facts = Vec::new();
         for kind in KINDS {
-            let sql = format!(
-                "SELECT s.key, s.id, c.present, c.file, c.def_start_line, c.def_start_col, \
-                 c.def_end_line, c.def_end_col, c.enc_start_line, c.enc_start_col, c.enc_end_line, \
-                 c.enc_end_col, c.roles, c.raw, c.language, c.is_test \
-                 FROM \"code:{kind}\" s JOIN code_node(s.id) c"
-            );
-            for row in by_key(store, view, &sql)? {
+            for row in by_key(store, view, &code_nodes(kind))? {
                 let (SqlValue::Text(key), SqlValue::Text(id)) = (&row[0], &row[1]) else {
                     bail!("a {kind} row without a key or an id");
                 };
@@ -467,7 +464,7 @@ mod imp {
             let cells: Vec<String> = row[3..].iter().map(keyed).collect();
             seen.nodes.insert(name, cells.join(" "));
         }
-        let expand = format!("SELECT kind, from_id, rel, id FROM expand(?1, '{RELS}', 1, {PAGE})");
+        let expand = code_expand(RELS, PAGE);
         for (name, id) in &seen.ids {
             let set = query(store, view, &expand, &[id])?;
             seen.capped += usize::from(set.truncated);
@@ -484,12 +481,7 @@ mod imp {
             let path = &name["CodeFile ".len()..];
             let mut rows = Vec::new();
             loop {
-                let sql = format!(
-                    "SELECT id, start_line, start_col, end_line, end_col, roles, enclosing \
-                     FROM code_occurrences_in_file(?1) ORDER BY id, start_line, start_col, \
-                     end_line, end_col, roles, enclosing LIMIT {PAGE} OFFSET {}",
-                    rows.len()
-                );
+                let sql = code_occurrences(PAGE, rows.len());
                 let page = query(store, view, &sql, &[path])?.rows;
                 let full = page.len() == PAGE;
                 rows.extend(
@@ -503,11 +495,7 @@ mod imp {
             rows.sort();
             seen.occurrences.insert(name.clone(), rows);
         }
-        let snippets = by_key(
-            store,
-            view,
-            "SELECT s.key, c.snippet FROM \"code:Symbol\" s JOIN code_snippet(s.id) c",
-        )?;
+        let snippets = by_key(store, view, CODE_SNIPPETS)?;
         for row in snippets {
             let name = format!("Symbol {}", keyed(&row[0]));
             if seen.ids.contains_key(&name) {
@@ -571,10 +559,10 @@ mod imp {
             .collect();
         let step = symbols.len().div_ceil(READ_PROBES).max(1);
         let probes: Vec<_> = symbols.into_iter().step_by(step).collect();
-        let expand = format!("SELECT id FROM expand(?1, '{RELS}', 1, {PAGE})");
+        let expand = code_expand(RELS, PAGE);
         let probe = |store: &SqliteStore, id: &str| -> Result<f64> {
             let start = Instant::now();
-            query(store, view, "SELECT * FROM code_node(?1)", &[id])?;
+            query(store, view, CODE_NODE, &[id])?;
             query(store, view, &expand, &[id])?;
             Ok(start.elapsed().as_secs_f64() * 1e6)
         };
@@ -601,7 +589,7 @@ mod imp {
     /// How many keys the import of the view's commit rekeyed (`code_meta`'s
     /// `import:rekeyed_keys`, a JSON array as text; none when absent).
     fn rekeyed_keys(store: &SqliteStore, view: &ViewName) -> Result<usize> {
-        let rows = query(store, view, "SELECT meta FROM code_meta()", &[])?.rows;
+        let rows = query(store, view, CODE_META, &[])?.rows;
         let Some(SqlValue::Text(meta)) = rows.first().and_then(|row| row.first()) else {
             return Ok(0);
         };
