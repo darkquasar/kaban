@@ -415,11 +415,11 @@ impl CodeClass {
                     };
                     // the parent's side, charged before the copies (its node in `diff`)
                     let (name, label) = named.unwrap_or_default();
-                    let mut held = 0_u64;
+                    let mut prior_bytes = 0_u64;
                     for text in [kind, key, name, label] {
-                        held = held.saturating_add(text_bytes(text, &budget)?);
+                        prior_bytes = prior_bytes.saturating_add(text_bytes(text, &budget)?);
                     }
-                    charge(&mut lease, held)?;
+                    charge(&mut lease, prior_bytes)?;
                     Ok(Some(Prior {
                         kind: kind.to_owned(),
                         key: key.to_owned(),
