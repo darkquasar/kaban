@@ -104,10 +104,15 @@ pub(crate) fn build_rows(
         id.and_then(|id| files.iter().find(|f| f.id == id))
             .map(|f| f.path.clone())
     };
-    let nodes = symbols
+    // a file node is keyed by its path, as `kaban-index` writes it
+    let key = |s: &SymbolRow| match (s.kind, path(s.file_id)) {
+        (NodeKind::File, Some(p)) => p,
+        _ => s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
+    };
+    let mut nodes: Vec<CodeNode> = symbols
         .iter()
         .map(|s| CodeNode {
-            key: s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
+            key: key(s),
             kind: s.kind,
             name: s.name.clone(),
             label: s.label.clone(),
@@ -115,7 +120,11 @@ pub(crate) fn build_rows(
             signature: s.signature.clone(),
             doc: s.doc.clone(),
             external: s.external,
-            file: path(s.file_id),
+            file: if s.kind == NodeKind::File {
+                None
+            } else {
+                path(s.file_id)
+            },
             def: s.def,
             enclosing: s.enc,
             roles: 0,
@@ -126,6 +135,33 @@ pub(crate) fn build_rows(
             is_test: s.is_test,
         })
         .collect();
+    // every file row without a file symbol still is a node members can name
+    for f in files {
+        if !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::File && n.key == f.path)
+        {
+            nodes.push(CodeNode {
+                key: f.path.clone(),
+                kind: NodeKind::File,
+                name: f.path.rsplit('/').next().unwrap_or(&f.path).to_owned(),
+                label: "File".to_owned(),
+                path: Some(f.path.clone()),
+                signature: None,
+                doc: None,
+                external: false,
+                file: None,
+                def: None,
+                enclosing: None,
+                roles: 0,
+                occurrences: Vec::new(),
+                snippet: None,
+                raw: None,
+                language: Some(f.language.clone()),
+                is_test: f.is_test,
+            });
+        }
+    }
     let meta = [
         ("languages", languages),
         ("policy_version", policy_version),

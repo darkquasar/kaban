@@ -402,7 +402,7 @@ impl Synth {
             NodeKind::Local => format!("{}:{}:{}", s.path, s.def.sl, s.def.sc),
         };
         let key_of = |r: &str| key(self.symbols.iter().find(|s| s.r#ref == r).unwrap());
-        let nodes = self
+        let mut nodes: Vec<CodeNode> = self
             .symbols
             .iter()
             .map(|s| {
@@ -443,6 +443,46 @@ impl Synth {
                 }
             })
             .collect();
+        // every other file a symbol or a reference site names is a file node keyed by its
+        // path, as `kaban-index` writes it (label `File`, its basename as the name)
+        let named: BTreeSet<String> = self
+            .files
+            .iter()
+            .cloned()
+            .chain(
+                self.symbols
+                    .iter()
+                    .filter(|s| !s.external)
+                    .map(|s| s.path.clone()),
+            )
+            .chain(self.occurrences.iter().map(|o| o.path.clone()))
+            .collect();
+        let present: BTreeSet<String> = nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::File)
+            .map(|n| n.key.clone())
+            .collect();
+        for path in named.difference(&present) {
+            nodes.push(CodeNode {
+                key: path.clone(),
+                kind: NodeKind::File,
+                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                label: "File".to_owned(),
+                path: Some(path.clone()),
+                signature: None,
+                doc: None,
+                external: false,
+                file: None,
+                def: None,
+                enclosing: None,
+                roles: 0,
+                occurrences: Vec::new(),
+                snippet: None,
+                raw: None,
+                language: Some("go".to_owned()),
+                is_test: false,
+            });
+        }
         let edges = self
             .edges
             .iter()
