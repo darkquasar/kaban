@@ -1650,7 +1650,6 @@ name = "kaban-store-sqlite"
 version = "3.0.0"
 dependencies = [
  "crc32fast",
- "kaban-codegraph",
  "kaban-core",
  "kaban-index-graph",
  "kaban-index-tantivy",

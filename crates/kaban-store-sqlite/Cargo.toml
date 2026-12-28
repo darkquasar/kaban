@@ -37,7 +37,6 @@ kaban-store-sqlite = { path = ".", features = ["text-index-override", "failpoint
 rusqlite = { workspace = true, features = ["trace"] }
 tantivy.workspace = true   # the adapter suites moved in with the composition (OWN-M): two erasure canaries read the raw index (already linked through kaban-index-tantivy)
 zstd = { workspace = true, features = ["zdict_builder"] } # the offline dictionary trainer (`body_codec::tests::train_dictionary`, ignored)
-kaban-codegraph = { workspace = true, features = ["test-support"] } # the §10 fixture builder and `validate_for_attach` in `tests/attach.rs` (cg-join-v1 §2 SO-3: a dev edge only)
 
 [lints]
 workspace = true
