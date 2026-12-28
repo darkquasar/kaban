@@ -414,12 +414,12 @@ impl CodeClass {
                         None
                     };
                     // the parent's side, charged before the copies (its node in `diff`)
-                    let named_len = named.map_or(0, |(n, l)| n.len().saturating_add(l.len()));
-                    let text = kind
-                        .len()
-                        .saturating_add(key.len())
-                        .saturating_add(named_len);
-                    charge(&mut lease, TEXT_COPIES.saturating_mul(text as u64))?;
+                    let (name, label) = named.unwrap_or_default();
+                    let mut held = 0_u64;
+                    for text in [kind, key, name, label] {
+                        held = held.saturating_add(text_bytes(text, &budget)?);
+                    }
+                    charge(&mut lease, held)?;
                     Ok(Some(Prior {
                         kind: kind.to_owned(),
                         key: key.to_owned(),
@@ -487,9 +487,13 @@ impl CodeClass {
     }
 }
 
-/// How many copies of an input text that reaches a row or JSON an import can hold (see
-/// [`import_bytes`]).
-const TEXT_COPIES: u64 = 80;
+/// How many raw copies of an input text an import can hold (see [`text_bytes`]).
+const RAW_COPIES: u64 = 12;
+/// How many copies of a text as a JSON string an import can hold (see [`text_bytes`]).
+const ESCAPED_COPIES: u64 = 5;
+/// How many copies of a text's JSON string escaped again an import can hold (see
+/// [`text_bytes`]).
+const ESCAPED_TWICE_COPIES: u64 = 3;
 /// How many copies of a snippet an import holds: its fact, the extent encoder's section (its
 /// capacity twice) and the extent bytes.
 const SNIPPET_COPIES: u64 = 4;
@@ -509,49 +513,69 @@ const IMPORT_BYTES: u64 = 64 << 10;
 
 /// What an import of `input` by workspace `ws` holds live at its peak, reserved on the
 /// maintenance budget before any copy of the input and held through append and publish:
-/// - [`TEXT_COPIES`] times every text but a snippet (repository, workspace, meta, and each
-///   node's key, name, label, path, signature and doc). The worst text is a key of control
-///   characters: about 40 copies while its row is written (the row's three, the props JSON
-///   escaped six times, the content hash's input, SQLite's bound and record copies) and 27
-///   kept for the report (JSON, then escaped again in the meta JSON, SQLite's copies);
-/// - [`SNIPPET_COPIES`] times every snippet;
-/// - [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge and
-///   [`IMPORT_BYTES`].
+/// [`text_bytes`] of every text but a snippet (repository, workspace, meta, and each node's
+/// key, name, label, path, signature and doc), [`SNIPPET_COPIES`] times every snippet,
+/// [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge and
+/// [`IMPORT_BYTES`].
 ///
 /// The parent's side grows with the parent and is charged before it is copied: a removed
-/// node [`NODE_BYTES`], [`EDGE_BYTES`] per incident edge and [`TEXT_COPIES`] times its
-/// kind, key, name and label; the chain's ids.
+/// node [`NODE_BYTES`], [`EDGE_BYTES`] per incident edge and [`text_bytes`] of its kind, key,
+/// name and label; the chain's ids.
 ///
 /// # Errors
-/// The budget's refusal (polled per node and meta pair).
+/// The budget's refusal (polled per text and every 64 KiB of its JSON).
 fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Result<u64> {
-    let len = |s: &str| s.len() as u64;
-    let opt = |s: &Option<String>| s.as_deref().map_or(0, len);
-    let mut text = len(&input.repo).saturating_add(len(ws));
+    let mut text = text_bytes(&input.repo, budget)?.saturating_add(text_bytes(ws, budget)?);
     let (mut snippets, mut occurrences) = (0_u64, 0_u64);
     for (k, v) in &input.meta {
-        budget.check()?;
-        text = text.saturating_add(len(k)).saturating_add(len(v));
+        text = text
+            .saturating_add(text_bytes(k, budget)?)
+            .saturating_add(text_bytes(v, budget)?);
     }
     for n in &input.nodes {
-        budget.check()?;
-        text = text
-            .saturating_add(len(&n.key))
-            .saturating_add(len(&n.name))
-            .saturating_add(len(&n.label))
-            .saturating_add(opt(&n.path))
-            .saturating_add(opt(&n.signature))
-            .saturating_add(opt(&n.doc));
-        snippets = snippets.saturating_add(opt(&n.snippet));
+        let fields = [Some(&n.key), Some(&n.name), Some(&n.label), n.path.as_ref()];
+        let more = [n.signature.as_ref(), n.doc.as_ref()];
+        for field in fields.into_iter().chain(more).flatten() {
+            text = text.saturating_add(text_bytes(field, budget)?);
+        }
+        snippets = snippets.saturating_add(n.snippet.as_deref().map_or(0, |s| s.len() as u64));
         occurrences = occurrences.saturating_add(n.occurrences.len() as u64);
     }
-    Ok(TEXT_COPIES
-        .saturating_mul(text)
+    Ok(text
         .saturating_add(SNIPPET_COPIES.saturating_mul(snippets))
         .saturating_add(NODE_BYTES.saturating_mul(input.nodes.len() as u64))
         .saturating_add(OCCURRENCE_BYTES.saturating_mul(occurrences))
         .saturating_add(EDGE_BYTES.saturating_mul(input.edges.len() as u64))
         .saturating_add(IMPORT_BYTES))
+}
+
+/// The bytes an import can hold of `text`, from its exact lengths raw, as a JSON string
+/// (the writer's escaping) and as that string escaped again:
+/// - [`RAW_COPIES`]: a row's props value, text and `dup_key`, the content hash's input, the
+///   stored body, SQLite's bound, record and index copies; a name's or label's fact, the
+///   encoder's section (its capacity twice) and the extent;
+/// - [`ESCAPED_COPIES`]: the props JSON, the hash input and SQLite's bound and record copies
+///   of it; a key in the report's lists, a meta pair in the meta JSON;
+/// - [`ESCAPED_TWICE_COPIES`]: a reported key inside the meta JSON and SQLite's bound and
+///   record copies of it.
+///
+/// # Errors
+/// The budget's refusal (polled before the text and every 64 KiB of its JSON).
+fn text_bytes(text: &str, budget: &QueryBudget) -> Result<u64> {
+    budget.check()?;
+    let once = written(Some(budget), None, |out| serde_json::to_writer(out, text))?.len as u64;
+    // the JSON has no control character left: escaped again, each quote and backslash doubles
+    let doubled = text.bytes().fold(2_u64, |sum, b| {
+        sum.saturating_add(match b {
+            b'"' | b'\\' => 2,
+            0..0x20 => 1,
+            _ => 0,
+        })
+    });
+    Ok(RAW_COPIES
+        .saturating_mul(text.len() as u64)
+        .saturating_add(ESCAPED_COPIES.saturating_mul(once))
+        .saturating_add(ESCAPED_TWICE_COPIES.saturating_mul(once.saturating_add(doubled))))
 }
 
 /// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
@@ -780,26 +804,34 @@ pub(crate) fn json(
     budget: Option<&QueryBudget>,
     write: impl Fn(&mut Polled<'_>) -> serde_json::Result<()>,
 ) -> Result<String> {
-    let pass = |out: Option<Vec<u8>>| {
-        let mut w = Polled {
-            out,
-            len: 0,
-            budget,
-            refused: None,
-        };
-        match write(&mut w) {
-            Ok(()) => Ok(w),
-            Err(e) => Err(w.refused.take().unwrap_or_else(|| StoreError::Backend {
-                source: BackendSource::new(e),
-            })),
-        }
-    };
-    let len = pass(None)?.len;
-    let out = pass(Some(Vec::with_capacity(len)))?.out.unwrap_or_default();
+    let len = written(budget, None, &write)?.len;
+    let out = written(budget, Some(Vec::with_capacity(len)), &write)?
+        .out
+        .unwrap_or_default();
     // serde_json writes UTF-8
     String::from_utf8(out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
     })
+}
+
+/// One pass of `write` into `out` (`None`: only its length counted), polling `budget`.
+fn written<'b>(
+    budget: Option<&'b QueryBudget>,
+    out: Option<Vec<u8>>,
+    write: impl Fn(&mut Polled<'b>) -> serde_json::Result<()>,
+) -> Result<Polled<'b>> {
+    let mut w = Polled {
+        out,
+        len: 0,
+        budget,
+        refused: None,
+    };
+    match write(&mut w) {
+        Ok(()) => Ok(w),
+        Err(e) => Err(w.refused.take().unwrap_or_else(|| StoreError::Backend {
+            source: BackendSource::new(e),
+        })),
+    }
 }
 
 fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
@@ -1512,6 +1544,21 @@ mod tests {
         matches!(result, Err(StoreError::BudgetExceeded(e)) if e.limit == Limit::Memory)
     }
 
+    /// An import is sized by the copies of its texts, not a worst-case multiple of them: 512 KiB
+    /// of plain docs imports under a 16 MiB maintenance memory.
+    #[test]
+    fn an_import_of_plain_text_well_under_the_maintenance_memory_is_admitted() {
+        let f = budgeted("plain", 16);
+        let nodes = (0..64)
+            .map(|i| CodeNode {
+                doc: Some("d".repeat(8 << 10)),
+                snippet: None,
+                ..described(&format!("s{i:02}"), "f", "A", 1)
+            })
+            .collect();
+        import(&f.store, symbols(1, None, nodes)).unwrap();
+    }
+
     #[test]
     fn an_import_whose_report_passes_the_maintenance_memory_refuses() {
         let f = budgeted("report", 16);
@@ -1533,8 +1580,9 @@ mod tests {
     /// text is far below it, refuses before it writes anything. One case per text: a 6 MiB
     /// snippet (its fact, the encoder's section and the extent), a 3 MiB key of a symbol
     /// without a name (its row's three copies, the props as JSON, the content hash's input
-    /// and SQLite's bound copies), a 1.4 MB doc of control characters (escaped six times in
-    /// the props, the hash input and SQLite's copies: 25 MiB admits under 35 MB), a 5 MiB
+    /// and SQLite's bound copies), a 1.4 MB doc of control characters (six bytes a character
+    /// in the props JSON, the hash input and SQLite's copies: 48 MiB admits it unless the
+    /// escaped copies are counted), a 5 MiB
     /// repository id (bound, stored and read back) and a 2 MiB meta value of control
     /// characters (12 MiB of JSON, then SQLite's bound copy).
     #[test]
@@ -1562,7 +1610,7 @@ mod tests {
         let cases = [
             ("snippet", 16, symbols(1, None, vec![snippet])),
             ("unnamed key", 16, symbols(2, None, vec![unnamed])),
-            ("escaped doc", 25, symbols(3, None, vec![doc])),
+            ("escaped doc", 48, symbols(3, None, vec![doc])),
             ("repository", 16, repo),
             ("escaped meta", 16, meta),
         ];
