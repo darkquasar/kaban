@@ -554,19 +554,22 @@ pub(crate) fn record_submit(
 /// Scope follows owned derivation, not merely an extractor's record list. Chunk paths
 /// include earlier retained jobs and historical `PART_OF` links, even after chunk replacement.
 /// The population adds the document's own `ABOUT` edges (submission writes them from the
-/// Document, which is neither a record nor a chunk).
+/// Document, which is neither a record nor a chunk). The joins are ordered (CROSS JOIN) from
+/// the document and the job, and the edges' producer and workspace kept off their indexes (`+`): without statistics
+/// SQLite would scan every `PART_OF` edge, or every node of the workspace, first.
 const FINISH_SCOPE: &str = "WITH records(rid) AS (
  SELECT e.src FROM edge e JOIN node d ON d.rid=e.dst
  WHERE d.id=?1 AND d.workspace_id=?2 AND e.workspace_id=?2 AND e.rel='DERIVED_FROM'
  AND e.producer LIKE 'extractor:%'
 ), chunks(rid) AS (
- SELECT c.rid FROM node c JOIN edge cs ON cs.src=c.rid JOIN node s ON s.rid=cs.dst
- JOIN edge sd ON sd.src=s.rid JOIN node d ON d.rid=sd.dst
+ SELECT c.rid FROM node d CROSS JOIN edge sd ON sd.dst=d.rid CROSS JOIN node s ON s.rid=sd.src
+ CROSS JOIN edge cs ON cs.dst=s.rid CROSS JOIN node c ON c.rid=cs.src
  WHERE c.kind='Chunk' AND c.workspace_id=?2 AND s.kind='Section' AND s.workspace_id=?2
  AND d.id=?1 AND d.workspace_id=?2 AND cs.rel='PART_OF' AND sd.rel='PART_OF'
- AND cs.workspace_id=?2 AND sd.workspace_id=?2
- AND cs.producer='document_ingest' AND sd.producer='document_ingest'
- UNION SELECT c.rid FROM ingest_jobs j, json_each(j.plan,'$.chunks') p JOIN node c ON c.id=json_extract(p.value,'$.id')
+ AND +cs.workspace_id=?2 AND +sd.workspace_id=?2
+ AND +cs.producer='document_ingest' AND +sd.producer='document_ingest'
+ UNION SELECT c.rid FROM ingest_jobs j CROSS JOIN json_each(j.plan,'$.chunks') p
+ CROSS JOIN node c ON c.id=json_extract(p.value,'$.id')
  WHERE j.workspace_id=?2 AND j.source_id=?3 AND json_extract(j.plan,'$.document_id')=?1
  AND c.workspace_id=?2 AND c.kind='Chunk'
 ) ";

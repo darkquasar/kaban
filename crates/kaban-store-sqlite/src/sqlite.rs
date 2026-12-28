@@ -1226,7 +1226,9 @@ impl MemoryStore for SqliteStore {
         // the owners as a positional values table, so the rows come back in owner order (then
         // edge id); both edge directions use their (src|dst, rel) index, the pointer must be
         // an active CodeRef of the owner's workspace (S6: a legacy cross-workspace edge row
-        // never surfaces a pointer of another workspace)
+        // never surfaces a pointer of another workspace); the joins are ordered (CROSS JOIN) from
+        // the owners: without statistics SQLite would scan every EVIDENCE_FOR edge or every
+        // active CodeRef instead
         let values = (1..=owners.len())
             .map(|i| format!("(?{i},{})", i - 1))
             .collect::<Vec<_>>()
@@ -1240,11 +1242,11 @@ impl MemoryStore for SqliteStore {
             "WITH owners(id, pos) AS (VALUES {values}), \
              hop(pos, ws, eid, cref) AS ( \
                SELECT w.pos, o.workspace_id, e.id, e.dst FROM owners w \
-                 JOIN node o ON o.id = w.id JOIN edge e ON e.src = o.rid AND e.rel = 'ABOUT' \
+                 CROSS JOIN node o ON o.id = w.id CROSS JOIN edge e ON e.src = o.rid AND e.rel = 'ABOUT' \
                UNION ALL \
                SELECT w.pos, o.workspace_id, e.id, e.src FROM owners w \
-                 JOIN node o ON o.id = w.id JOIN edge e ON e.dst = o.rid AND e.rel = 'EVIDENCE_FOR') \
-             SELECT {cols} FROM hop h JOIN node c ON c.rid = h.cref \
+                 CROSS JOIN node o ON o.id = w.id CROSS JOIN edge e ON e.dst = o.rid AND e.rel = 'EVIDENCE_FOR') \
+             SELECT {cols} FROM hop h CROSS JOIN node c ON c.rid = h.cref \
              WHERE c.kind = 'CodeRef' AND c.lifecycle = 'active' AND c.workspace_id = h.ws \
              ORDER BY h.pos, h.eid LIMIT ?{}",
             owners.len() + 1

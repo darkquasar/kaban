@@ -1074,10 +1074,12 @@ fn upsert_rows<'a>(
     budget: &QueryBudget,
 ) -> Result<HashMap<&'a str, LocalId>> {
     // the active rows (the partial dup_key index), then the archived or tombstoned ones, with
-    // their props' byte length (read without the props)
+    // their props' byte length (read without the props). Without statistics SQLite prefers
+    // node_scope (kind, lifecycle, workspace) for the active arm, a scan of every active row of
+    // the kind per key: a base import turns quadratic. The few inactive rows keep node_scope.
     let mut known = conn
         .prepare(
-            "SELECT rid, id, octet_length(props) FROM node
+            "SELECT rid, id, octet_length(props) FROM node INDEXED BY node_active_dup_key
              WHERE workspace_id = ?1 AND dup_key = ?2 AND kind = ?3 AND lifecycle = 'active'
              UNION ALL
              SELECT rid, id, octet_length(props) FROM node
