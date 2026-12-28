@@ -85,6 +85,9 @@ fn node(key: &str, kind: CodeKind, name: &str, file: Option<&str>, def: Option<u
             .into_iter()
             .collect(),
         snippet: def.map(|l| format!("func {name}() // line {l}")),
+        raw: None,
+        language: None,
+        is_test: false,
     }
 }
 
@@ -849,5 +852,106 @@ fn a_negative_line_is_refused_by_both_range_functions() {
                 refusal(&e)
             );
         }
+    }
+}
+
+/// A file's language, a symbol's and a local's raw SCIP symbol and an item's test flag are
+/// facts of the view (amendment 1): after a child changes all of them, the parent's view still
+/// answers its own, by `code_node` and the file functions; a file's row carries its basename.
+#[test]
+fn an_older_view_keeps_its_raw_symbol_language_and_test_flag_after_a_newer_import() {
+    let s = Scratch::new("historical");
+    let p = s.open();
+    let at = |i: u8, raw: &str, local: &str, language: &str, is_test: bool| {
+        let dir_file = CodeNode {
+            name: "a.go".into(),
+            language: Some(language.into()),
+            ..file("src/a.go")
+        };
+        let sym = CodeNode {
+            raw: Some(raw.into()),
+            is_test,
+            ..node("a", CodeKind::Symbol, "a", Some("src/a.go"), Some(1))
+        };
+        let x = CodeNode {
+            raw: Some(local.into()),
+            ..node(
+                "src/a.go:3:0",
+                CodeKind::Local,
+                "x",
+                Some("src/a.go"),
+                Some(3),
+            )
+        };
+        CodeLayerInput {
+            repo: REPO.into(),
+            commit: sha(i),
+            parent: (i > 1).then(|| sha(i - 1)),
+            committed_at_ms: 1_700_000_000_000 + i64::from(i),
+            nodes: vec![dir_file, sym, x],
+            edges: Vec::new(),
+            meta: Vec::new(),
+        }
+    };
+    import(
+        &p,
+        at(1, "scip-go gomod m v1 `m`/a().", "local 0", "go", false),
+    )
+    .unwrap();
+    import(
+        &p,
+        at(2, "scip-go gomod m v2 `m`/a().", "local 7", "Go", true),
+    )
+    .unwrap();
+    let id = |key: &str| {
+        p.find_dup_key(WorkspaceId::default().as_str(), key)
+            .unwrap()[0]
+            .id
+            .clone()
+    };
+    let file_row = &p
+        .find_dup_key(WorkspaceId::default().as_str(), "src/a.go")
+        .unwrap()[0];
+    assert_eq!(file_row.props["name"], "a.go", "a file row's basename");
+    let facts = |i: u8, key: &str| {
+        let view = ViewName::Code(sha(i));
+        query(
+            &p,
+            &view,
+            "SELECT raw, language, is_test FROM code_node(?1)",
+            &[&id(key)],
+        )
+    };
+    let text = |t: &str| SqlValue::Text(t.into());
+    for (i, raw, local, language, is_test) in
+        [(1, "v1", "local 0", "go", 0), (2, "v2", "local 7", "Go", 1)]
+    {
+        let raw = format!("scip-go gomod m {raw} `m`/a().");
+        assert_eq!(
+            facts(i, "a"),
+            [vec![text(&raw), SqlValue::Null, SqlValue::Integer(is_test)]],
+            "symbol at {i}"
+        );
+        assert_eq!(
+            facts(i, "src/a.go:3:0"),
+            [vec![text(local), SqlValue::Null, SqlValue::Integer(0)]],
+            "local at {i}"
+        );
+        assert_eq!(
+            facts(i, "src/a.go"),
+            [vec![SqlValue::Null, text(language), SqlValue::Integer(0)]],
+            "file at {i}"
+        );
+        let in_file = query(
+            &p,
+            &ViewName::Code(sha(i)),
+            "SELECT raw FROM code_nodes_in_file('src/a.go') ORDER BY raw",
+            &[],
+        );
+        assert_eq!(
+            in_file,
+            [vec![text(local)], vec![text(&raw)]],
+            "file at {i}"
+        );
     }
 }

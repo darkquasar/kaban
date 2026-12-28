@@ -267,6 +267,11 @@ impl Rows {
             .map(|f| (f.id.0, f.path.as_str()))
             .collect();
         let path = |id: kaban_codegraph::schema::FileId| paths.get(&id.0).map(|p| (*p).to_owned());
+        let languages: BTreeMap<i64, &str> = self
+            .files
+            .iter()
+            .map(|f| (f.id.0, f.language.as_str()))
+            .collect();
         let key = |s: &SymbolRow| match s.kind {
             NodeKind::Symbol => s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
             NodeKind::File => s.file_id.and_then(path).unwrap_or_else(|| s.r#ref.clone()),
@@ -327,6 +332,12 @@ impl Rows {
                     roles,
                     occurrences,
                     snippet: snippets.get(&s.id.0).map(|t| (*t).to_owned()),
+                    raw: s.scip.clone(),
+                    language: (s.kind == NodeKind::File)
+                        .then(|| s.file_id.and_then(|f| languages.get(&f.0)))
+                        .flatten()
+                        .map(|l| (*l).to_owned()),
+                    is_test: s.is_test,
                 }
             })
             .collect();

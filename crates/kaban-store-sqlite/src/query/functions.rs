@@ -343,11 +343,11 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("clustering", "One row: n's local clustering coefficient."),
     (
         "code_node",
-        "One row at the statement's code view: whether n is present, its file, definition and enclosing ranges and roles.",
+        "One row at the statement's code view: whether n is present, its file, definition and enclosing ranges, roles, raw SCIP symbol, file language and test flag.",
     ),
     (
         "code_nodes_in_file",
-        "The nodes defined in the file path at the statement's code view, with their ranges and roles.",
+        "The nodes defined in the file path at the statement's code view, with code_node's facts.",
     ),
     (
         "code_nodes_in_ranges",
@@ -1287,15 +1287,16 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             cells
                 .iter()
                 .map(|cell| {
-                    Ok(match *cell {
-                        Out::Node(n) => Value::Text(self.public_graph_id(n)?),
-                        Out::Integer(n) => Value::Integer(n),
-                        Out::Real(x) => Value::Real(x),
-                        Out::Kind(kind) => Value::Text(kind.into()),
+                    Ok(match cell {
+                        Out::Node(n) => Value::Text(self.public_graph_id(*n)?),
+                        Out::Integer(n) => Value::Integer(*n),
+                        Out::Real(x) => Value::Real(*x),
+                        Out::Kind(kind) => Value::Text((*kind).into()),
+                        Out::Text(text) => Value::Text(text.as_ref().into()),
                         Out::Rel(rel) => table
                             .names
                             .iter()
-                            .find(|(id, _)| *id == rel)
+                            .find(|(id, _)| id == rel)
                             .map(|(_, name)| Value::Text(name.clone()))
                             .ok_or_else(|| {
                                 refused("rels", "edge outside the selected relations")
@@ -1361,12 +1362,14 @@ impl Args<'_> {
 }
 /// One value of a graph function's row; local ids and relation ids become public names only
 /// as the row is handed to SQLite.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Out {
     Node(LocalId),
     Integer(i64),
     Real(f64),
     Kind(&'static str),
+    /// A code fact's text, charged where it is copied.
+    Text(Box<str>),
     Rel(RelId),
     Null,
 }
@@ -1395,6 +1398,11 @@ impl Table {
         )?;
         let mut flat = Vec::with_capacity(rows * W);
         for row in cells.take(rows) {
+            for cell in &row {
+                if let Out::Text(text) = cell {
+                    super::charge(&mut charge, text.len() as u64)?;
+                }
+            }
             flat.extend(row);
         }
         Ok(Self {

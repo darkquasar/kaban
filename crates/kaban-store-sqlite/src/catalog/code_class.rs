@@ -19,9 +19,12 @@
 //! ```
 //!
 //! Mapping, fixed here: a node's local id is its row's `rid` (PC-1), as on `main`. Facts:
-//! [`DEFINITION`] (file, definition and enclosing range, roles), [`OCCURRENCES`], [`SNIPPET`]
-//! and [`SYMBOL`] (a symbol's name and label), each in the one versioned encoding of this module ([`FACT_VERSION`], Wave 2
-//! 7.7: a change bumps it, no reader for an old one). An edge carries `Attr::weight` = the site
+//! [`DEFINITION`] (file, definition and enclosing range, roles, test flag), [`OCCURRENCES`],
+//! [`SNIPPET`], [`SYMBOL`] (a symbol's name and label), [`RAW`] (the raw SCIP symbol),
+//! [`LANGUAGE`] (a file's) and [`MEMBERS`] (a file's nodes), each in the one versioned
+//! encoding of this module ([`FACT_VERSION`], Wave 2 7.7: a change bumps it, no reader for an
+//! old one). A row holds a node's latest columns; these facts are the view's own, so an older
+//! view answers its commit's raw symbol, language and test flag after a newer import. An edge carries `Attr::weight` = the site
 //! count times 1e6 and `Attr::ts` = 0 in storage: a layered and a standalone view of one commit
 //! agree, and a layer rewrites no unchanged edge. A query reads a code edge's time as its view's
 //! commit time ([`view_info`], Q4).
@@ -56,8 +59,9 @@ use crate::sql_error::SqlResultExt;
 pub(crate) const CLASSES: &[ExtentClass] = &[ExtentClass::CodeLayer, ExtentClass::CodeBase];
 
 /// The version byte every code fact starts with.
-const FACT_VERSION: u8 = 2;
-/// Fact key: the defining file, the definition and enclosing ranges and the roles.
+const FACT_VERSION: u8 = 3;
+/// Fact key: the defining file, the definition and enclosing ranges, the roles and whether
+/// the item is a test.
 pub(crate) const DEFINITION: u8 = 1;
 /// Fact key: the occurrences.
 pub(crate) const OCCURRENCES: u8 = 2;
@@ -66,7 +70,22 @@ pub(crate) const SNIPPET: u8 = 3;
 /// Fact key: a symbol's name and label (files and locals have none), what the import report
 /// pairs a removed symbol by at a later child.
 const SYMBOL: u8 = 4;
-const FACT_KEYS: [u8; 4] = [DEFINITION, OCCURRENCES, SNIPPET, SYMBOL];
+/// Fact key: a symbol's or a local's raw SCIP symbol, as the view's producer wrote it.
+pub(crate) const RAW: u8 = 5;
+/// Fact key: a file's language.
+pub(crate) const LANGUAGE: u8 = 6;
+/// Fact key: a file's members, the nodes the input defines in it (`CodeNode::file`), in local
+/// id order: what the file and range functions enumerate.
+pub(crate) const MEMBERS: u8 = 7;
+const FACT_KEYS: [u8; 7] = [
+    DEFINITION,
+    OCCURRENCES,
+    SNIPPET,
+    SYMBOL,
+    RAW,
+    LANGUAGE,
+    MEMBERS,
+];
 
 /// The code graph's class.
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,6 +151,8 @@ pub(crate) struct Definition {
     pub(crate) enclosing: Option<CodeRange>,
     /// The definition occurrence's roles.
     pub(crate) roles: u32,
+    /// Defined in a test file, or a test item.
+    pub(crate) is_test: bool,
 }
 
 impl Definition {
@@ -144,7 +165,8 @@ impl Definition {
         out.push(
             u8::from(self.file.is_some())
                 | (u8::from(self.def.is_some()) << 1)
-                | (u8::from(self.enclosing.is_some()) << 2),
+                | (u8::from(self.enclosing.is_some()) << 2)
+                | (u8::from(self.is_test) << 3),
         );
         out.extend_from_slice(&self.file.map_or(0, |f| f.0).to_le_bytes());
         put_range(&mut out, self.def);
@@ -169,6 +191,7 @@ impl Definition {
             def: (flags & 2 != 0).then(|| range_at(rest, 4)),
             enclosing: (flags & 4 != 0).then(|| range_at(rest, 20)),
             roles: word(rest, 36),
+            is_test: flags & 8 != 0,
         })
     }
 }
@@ -217,15 +240,58 @@ impl Occurrence {
     }
 }
 
-/// Decode a [`SNIPPET`] fact.
+/// A text fact ([`SNIPPET`], [`RAW`], [`LANGUAGE`]): the version, the text.
+fn encode_text(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + text.len());
+    out.push(FACT_VERSION);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// Decode a text fact ([`SNIPPET`], [`RAW`], [`LANGUAGE`]).
 ///
 /// # Errors
 /// [`CodeRefused::FactFormat`] for another version or text that is not UTF-8.
-pub(crate) fn decode_snippet(bytes: &[u8]) -> Result<&str> {
+pub(crate) fn decode_text(bytes: &[u8]) -> Result<&str> {
     let [FACT_VERSION, text @ ..] = bytes else {
         return Err(CodeRefused::FactFormat.into());
     };
     std::str::from_utf8(text).map_err(|_| CodeRefused::FactFormat.into())
+}
+
+/// A [`MEMBERS`] fact: the version, the count, the local ids.
+fn encode_members(members: &[LocalId]) -> Result<Vec<u8>> {
+    let count = u32::try_from(members.len()).map_err(|_| CodeRefused::TooLarge)?;
+    let mut out = Vec::with_capacity(5 + 4 * members.len());
+    out.push(FACT_VERSION);
+    out.extend_from_slice(&count.to_le_bytes());
+    for m in members {
+        out.extend_from_slice(&m.0.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode a [`MEMBERS`] fact lazily, once its length is validated.
+///
+/// # Errors
+/// [`CodeRefused::FactFormat`] for another version or a length its count does not match.
+pub(crate) fn decode_members(bytes: &[u8]) -> Result<impl Iterator<Item = LocalId> + '_> {
+    let [FACT_VERSION, rest @ ..] = bytes else {
+        return Err(CodeRefused::FactFormat.into());
+    };
+    let (count, body) = rest.split_at_checked(4).ok_or(CodeRefused::FactFormat)?;
+    if usize::try_from(word(count, 0))
+        .ok()
+        .and_then(|c| c.checked_mul(4))
+        != Some(body.len())
+    {
+        return Err(CodeRefused::FactFormat.into());
+    }
+    Ok(body
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|m| LocalId(u32::from_le_bytes(*m))))
 }
 
 /// A [`SYMBOL`] fact: the name's length, the name, the label.
@@ -282,10 +348,10 @@ fn put_range(out: &mut Vec<u8>, r: Option<CodeRange>) {
     }
 }
 
-/// One node of the input in local ids, with its three facts encoded.
+/// One node of the input in local ids, with its facts encoded (by [`FACT_KEYS`]).
 struct Resolved {
     node: LocalId,
-    facts: [Option<Vec<u8>>; 4],
+    facts: [Option<Vec<u8>>; FACT_KEYS.len()],
 }
 
 /// A removed node: its row's kind and stable key, and a symbol's name and label at the
@@ -497,10 +563,11 @@ const ESCAPED_TWICE_COPIES: u64 = 3;
 /// How many copies of a snippet an import holds: its fact, the extent encoder's section (its
 /// capacity twice) and the extent bytes.
 const SNIPPET_COPIES: u64 = 4;
-/// Bytes per node of an import: its lookup tables, records and report entries, its four
-/// fact buffers' allocations, and the extent encoder's working set for a node and four facts
-/// (the graph's measured 300 B a record).
-const NODE_BYTES: u64 = 2048;
+/// Bytes per node of an import: its lookup tables, records and report entries, its seven
+/// fact buffers' allocations, its entry in its file's [`MEMBERS`] (the fact, the encoder's
+/// section twice and the extent), and the extent encoder's working set for a node and seven
+/// facts (the graph's measured 300 B a record).
+const NODE_BYTES: u64 = 3072;
 /// Bytes per edge of an import, and per tombstone of a removed node's edge: its lookup
 /// tables, records, the seal's tombstone vectors and encoder working set.
 const EDGE_BYTES: u64 = 512;
@@ -514,9 +581,9 @@ const IMPORT_BYTES: u64 = 64 << 10;
 /// What an import of `input` by workspace `ws` holds live at its peak, reserved on the
 /// maintenance budget before any copy of the input and held through append and publish:
 /// [`text_bytes`] of every text but a snippet (repository, workspace, meta, and each node's
-/// key, name, label, path, signature and doc), [`SNIPPET_COPIES`] times every snippet,
-/// [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge and
-/// [`IMPORT_BYTES`].
+/// key, name, label, path, signature, doc, raw symbol and language), [`SNIPPET_COPIES`] times
+/// every snippet, [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an
+/// edge and [`IMPORT_BYTES`].
 ///
 /// The parent's side grows with the parent and is charged before it is copied: a removed
 /// node [`NODE_BYTES`], [`EDGE_BYTES`] per incident edge and [`text_bytes`] of its kind, key,
@@ -534,7 +601,12 @@ fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Resul
     }
     for n in &input.nodes {
         let fields = [Some(&n.key), Some(&n.name), Some(&n.label), n.path.as_ref()];
-        let more = [n.signature.as_ref(), n.doc.as_ref()];
+        let more = [
+            n.signature.as_ref(),
+            n.doc.as_ref(),
+            n.raw.as_ref(),
+            n.language.as_ref(),
+        ];
         for field in fields.into_iter().chain(more).flatten() {
             text = text.saturating_add(text_bytes(field, budget)?);
         }
@@ -945,9 +1017,7 @@ fn row(node: &CodeNode, first_seen: &str) -> NewNode {
     put("key", Some(&node.key));
     put("path", node.path.as_deref());
     put("first_seen", Some(first_seen));
-    if node.kind != CodeKind::File {
-        put("name", Some(&node.name));
-    }
+    put("name", Some(&node.name));
     if node.kind == CodeKind::Symbol {
         put("label", Some(&node.label));
         put("signature", node.signature.as_deref());
@@ -986,14 +1056,24 @@ fn resolve(
             .copied()
             .ok_or_else(|| StoreError::from(CodeRefused::Dangling))
     };
+    // each file's members, from the nodes' files (a file is not its own member)
+    let mut members: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+    for n in &input.nodes {
+        budget.check()?;
+        if let Some(file) = n.file.as_deref().filter(|f| *f != n.key) {
+            members.entry(id(file)?).or_default().push(id(&n.key)?);
+        }
+    }
     let mut nodes = Vec::with_capacity(input.nodes.len());
     for n in &input.nodes {
         budget.check()?;
+        let node = id(&n.key)?;
         let definition = Definition {
             file: n.file.as_deref().map(id).transpose()?,
             def: n.def,
             enclosing: n.enclosing,
             roles: n.roles,
+            is_test: n.is_test,
         };
         let occurrences = if n.occurrences.is_empty() {
             None
@@ -1019,18 +1099,27 @@ fn resolve(
             }
             Some(out)
         };
-        let snippet = n.snippet.as_ref().map(|s| {
-            let mut out = Vec::with_capacity(1 + s.len());
-            out.push(FACT_VERSION);
-            out.extend_from_slice(s.as_bytes());
-            out
-        });
         let symbol = (n.kind == CodeKind::Symbol)
             .then(|| encode_symbol(&n.name, &n.label))
             .transpose()?;
+        let in_file = members
+            .remove(&node)
+            .map(|mut m| {
+                m.sort_unstable();
+                encode_members(&m)
+            })
+            .transpose()?;
         nodes.push(Resolved {
-            node: id(&n.key)?,
-            facts: [Some(definition.encode()), occurrences, snippet, symbol],
+            node,
+            facts: [
+                Some(definition.encode()),
+                occurrences,
+                n.snippet.as_deref().map(encode_text),
+                symbol,
+                n.raw.as_deref().map(encode_text),
+                n.language.as_deref().map(encode_text),
+                in_file,
+            ],
         });
     }
     let mut edges = BTreeMap::new();
@@ -1331,6 +1420,9 @@ mod tests {
                 .into_iter()
                 .collect(),
             snippet: def.map(|l| format!("{key} at {l}")),
+            raw: None,
+            language: None,
+            is_test: false,
         }
     }
 

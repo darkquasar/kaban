@@ -26,6 +26,7 @@ kinds:
     columns:
       - {name: key, ty: text, indexed: true}
       - {name: path, ty: text, indexed: true}
+      - {name: name, ty: text, indexed: true}
       - {name: first_seen, ty: text}
   CodeLocal:
     description: "A document-local symbol, keyed by its file and definition position."

@@ -972,6 +972,12 @@ pub struct CodeNode {
     pub occurrences: Vec<CodeOccurrence>,
     /// Bounded, scanned source text of the definition.
     pub snippet: Option<String>,
+    /// The raw SCIP symbol (a file has none).
+    pub raw: Option<String>,
+    /// The file's language (files only).
+    pub language: Option<String>,
+    /// Defined in a test file, or a test item (`committed_tests`).
+    pub is_test: bool,
 }
 
 /// One edge of a commit's code graph, between the stable keys of two of its nodes.

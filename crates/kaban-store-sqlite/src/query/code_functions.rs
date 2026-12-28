@@ -1,10 +1,13 @@
 //! The per-commit code facts as table functions (spec 11 T16, COD-02): each reads the code
 //! graph of the statement's `code@` view through its pinned graph, so a node's facts are those
 //! of that commit. Rows share one shape: a leading `present` or `id` cell, the defining file,
-//! the definition range, the enclosing range and the roles (an absent range is null).
+//! the definition range, the enclosing range, the roles, the raw SCIP symbol, the file's
+//! language and the test flag (an absent range or text is null). The file and range functions
+//! enumerate the file's members in the view (its `MEMBERS` fact), never every node.
 //!
 //! ```text
-//!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles
+//!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles,
+//!                               raw, language, is_test
 //!   code_nodes_in_file(path) => every present node defined in the file `path`, in id order
 //!   code_nodes_in_ranges(path, start_line, end_line)
 //!                            => those whose definition range touches the inclusive lines
@@ -32,13 +35,14 @@ use rusqlite::{Connection, OptionalExtension};
 use super::functions::Out;
 use super::refused;
 use crate::catalog::code_class::{
-    DEFINITION, Definition, OCCURRENCES, Occurrence, SNIPPET, decode_snippet, view_info,
+    DEFINITION, Definition, LANGUAGE, MEMBERS, OCCURRENCES, Occurrence, RAW, SNIPPET,
+    decode_members, decode_text, view_info,
 };
 use crate::catalog::graph_class::graph_error;
 use crate::sql_error::SqlResultExt;
 
 /// The cells of one row.
-pub(super) const WIDTH: usize = 11;
+pub(super) const WIDTH: usize = 14;
 
 const fn column(name: &'static str, kind: ColumnKind, argument: bool) -> ColumnDef {
     ColumnDef {
@@ -54,7 +58,7 @@ const fn column(name: &'static str, kind: ColumnKind, argument: bool) -> ColumnD
 
 use ColumnKind::{Integer, Text};
 
-/// The leading cell, the ten fact cells, then the arguments.
+/// The leading cell, the thirteen fact cells, then the arguments.
 macro_rules! fact_columns {
     ($first:expr, $($argument:expr),+) => {
         &[
@@ -69,6 +73,9 @@ macro_rules! fact_columns {
             column("enc_end_line", Integer, false),
             column("enc_end_col", Integer, false),
             column("roles", Integer, false),
+            column("raw", Text, false),
+            column("language", Text, false),
+            column("is_test", Integer, false),
             $($argument),+
         ]
     };
@@ -170,26 +177,22 @@ pub(super) fn rows<'v>(
         ("code_node", [Value::Text(id)]) => {
             super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
             let Some(n) = present(id)? else {
-                let mut row = [Out::Null; WIDTH];
+                let mut row = [const { Out::Null }; WIDTH];
                 row[0] = Out::Integer(0);
                 return Ok(Rows::Facts(vec![row], lease));
             };
-            Ok(Rows::Facts(
-                vec![row(Out::Integer(1), definition(graph, n)?)],
-                lease,
-            ))
+            let row = row(graph, Out::Integer(1), n, definition(graph, n)?, &mut lease)?;
+            Ok(Rows::Facts(vec![row], lease))
         }
         ("code_nodes_in_file", [Value::Text(path)]) => {
             let mut out = Vec::new();
             let Some(file) = file(path, &|f| graph.contains(f))? else {
                 return Ok(Rows::Facts(out, lease));
             };
-            for n in graph.nodes(budget) {
-                let n = n.map_err(graph_error)?;
-                let d = definition(graph, n)?;
-                if d.file == Some(file) && n != file {
-                    push(&mut out, row(Out::Node(n), d), &mut lease)?;
-                }
+            for n in members(graph, file)? {
+                budget.check()?;
+                let row = row(graph, Out::Node(n), n, definition(graph, n)?, &mut lease)?;
+                push(&mut out, row, &mut lease)?;
             }
             Ok(Rows::Facts(out, lease))
         }
@@ -207,20 +210,21 @@ pub(super) fn rows<'v>(
                 return Ok(Rows::Facts(out, lease));
             };
             let mut spans = Vec::new();
-            for n in graph.nodes(budget) {
-                let n = n.map_err(graph_error)?;
+            for n in members(graph, file)? {
+                budget.check()?;
                 let d = definition(graph, n)?;
                 let span = if enclosing { d.enclosing } else { d.def };
                 let Some(span) = span.filter(|r| touches(*r, *from, *to)) else {
                     continue;
                 };
-                if d.file != Some(file) || n == file || (enclosing && local(n)?) {
+                if enclosing && local(n)? {
                     continue;
                 }
                 if enclosing {
                     push(&mut spans, span, &mut lease)?;
                 }
-                push(&mut out, row(Out::Node(n), d), &mut lease)?;
+                let row = row(graph, Out::Node(n), n, d, &mut lease)?;
+                push(&mut out, row, &mut lease)?;
             }
             if enclosing {
                 // a span holding another candidate's is its parent: dropped (kept rows keep
@@ -279,7 +283,7 @@ pub(super) fn rows<'v>(
         }
         ("code_snippet", [Value::Text(id)]) => {
             let fact = present(id)?.and_then(|n| graph.fact(n, SNIPPET));
-            Ok(Rows::Snippet(fact.map(decode_snippet).transpose()?))
+            Ok(Rows::Snippet(fact.map(decode_text).transpose()?))
         }
         _ => Err(refused("arguments", "invalid table function arguments")),
     }
@@ -381,17 +385,49 @@ fn definition(graph: &View<'_>, n: LocalId) -> Result<Definition> {
         .map_or(Ok(Definition::default()), Definition::decode)
 }
 
-fn row(first: Out, d: Definition) -> [Out; WIDTH] {
+/// The nodes `file` defines in `graph` (its [`MEMBERS`] fact), in local id order.
+fn members<'v>(graph: &'v View<'_>, file: LocalId) -> Result<impl Iterator<Item = LocalId> + 'v> {
+    let members = graph.fact(file, MEMBERS).map(decode_members).transpose()?;
+    Ok(members.into_iter().flatten())
+}
+
+/// The fact row of `n` led by `first`, its definition `d` and its text facts read from `graph`;
+/// a text's copy is charged on `lease` before it is made.
+fn row(
+    graph: &View<'_>,
+    first: Out,
+    n: LocalId,
+    d: Definition,
+    lease: &mut BudgetLease,
+) -> Result<[Out; WIDTH]> {
+    let mut text = |key: u8| -> Result<Out> {
+        let Some(t) = graph.fact(n, key).map(decode_text).transpose()? else {
+            return Ok(Out::Null);
+        };
+        super::charge(lease, t.len() as u64)?;
+        Ok(Out::Text(t.into()))
+    };
     let range = |r: Option<CodeRange>| {
-        r.map_or([Out::Null; 4], |r| {
+        r.map_or([const { Out::Null }; 4], |r| {
             [r.sl, r.sc, r.el, r.ec].map(|v| Out::Integer(i64::from(v)))
         })
     };
-    let mut row = [Out::Null; WIDTH];
-    row[0] = first;
-    row[1] = d.file.map_or(Out::Null, Out::Node);
-    row[2..6].copy_from_slice(&range(d.def));
-    row[6..10].copy_from_slice(&range(d.enclosing));
-    row[10] = Out::Integer(i64::from(d.roles));
-    row
+    let [ds, dc, de, dd] = range(d.def);
+    let [es, ec, ee, ed] = range(d.enclosing);
+    Ok([
+        first,
+        d.file.map_or(Out::Null, Out::Node),
+        ds,
+        dc,
+        de,
+        dd,
+        es,
+        ec,
+        ee,
+        ed,
+        Out::Integer(i64::from(d.roles)),
+        text(RAW)?,
+        text(LANGUAGE)?,
+        Out::Integer(i64::from(d.is_test)),
+    ])
 }
