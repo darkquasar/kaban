@@ -147,7 +147,7 @@ impl KabanApi {
         let mut refs: Vec<NewNode> = Vec::new();
         for w in &p.refs {
             let gated = self.gate_coderef(t, w, &mut red)?;
-            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref())?;
+            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref(), &workspace_id)?;
             let stored = CodeRef::try_from(gated)?;
             refs.push(NewNode {
                 kind: "CodeRef".into(),
@@ -326,7 +326,8 @@ impl KabanApi {
     /// The typed steps after the gate, on one gated ref (G1-F9, SO-2, §4.4): the `symbol`
     /// grammar (stored normalised), the 40-hex canonicalisation of `snapshot_commit`, the
     /// derivation of `symbol` from `relative_path` and `name_path` at the head's code view,
-    /// which also sets an absent `snapshot_commit` to that view's commit (only for this
+    /// kept only when the key's row is in `ws`, the workspace the ref is written to, which
+    /// also sets an absent `snapshot_commit` to that view's commit (only for this
     /// process's repository, G1-S7; an explicit `symbol` is never looked up), and the
     /// `observed_at` default. Without a code view at the head the derivation is skipped and
     /// nothing fails.
@@ -343,6 +344,7 @@ impl KabanApi {
         red: &mut Vec<String>,
         mut w: CodeRefWire,
         head: Option<&HeadInput>,
+        ws: &str,
     ) -> Result<CodeRefWire, ApiError> {
         if let Some(s) = &w.symbol {
             w.symbol = Some(coderef::check_symbol(s)?);
@@ -359,6 +361,13 @@ impl KabanApi {
             let head = self.resolve_current().ok();
             if let Some(head) = head
                 && let Some(key) = coderef::derive_symbol(head.snapshot.as_ref(), &path, name_path)?
+                // the key's row must be the write workspace's: another workspace's import
+                // derives nothing here
+                && self
+                    .store
+                    .find_dup_key(ws, &key)?
+                    .iter()
+                    .any(|n| n.kind == kaban_core::CodeKind::Symbol.stored())
             {
                 if self.gate(t, "refs.symbol", &key, red)? != key {
                     return Err(coderef::symbol_invalid());

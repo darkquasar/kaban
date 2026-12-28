@@ -437,6 +437,25 @@ fn remember_symbol_derived_unique() {
     assert!(n.props.get("symbol").is_none(), "{}", n.props);
 }
 
+/// Spec 11 T17 END (M3): derivation reads the code of the workspace the note is written to: a
+/// `remember` into another workspace (an explicit `workspace_id`) stores no symbol derived from
+/// the default workspace's view.
+#[test]
+fn remember_symbol_not_derived_from_another_workspaces_code() {
+    let s = Scratch::new("kaban-cg51", "other-ws");
+    let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
+    let (store, api) = service(&s, true, Some(root));
+    let mut req = note(vec![wire()]);
+    req.workspace_id = Some("team-b".into());
+    let r = api.remember(req).unwrap();
+    let refs = coderefs_about(&store, &r.id);
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].props.get("symbol").is_none(), "{}", refs[0].props);
+    // the default workspace still derives it
+    let n = one_ref(&store, &api, wire());
+    assert_eq!(n.props["symbol"], json!(OPEN_KEY), "{}", n.props);
+}
+
 /// RU3-1 (G1-S1, G1-S4): the key `derive_symbol` returns is gated under the live policy as an
 /// explicit `refs.symbol` is. The fixture's `Leak` row was admitted at index time with a key
 /// carrying a credential-shaped term; the `remember` that derives it is refused by the gate's
