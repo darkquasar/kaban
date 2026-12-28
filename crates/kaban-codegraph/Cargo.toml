@@ -20,6 +20,7 @@ hmac.workspace = true       # `repo_id` HMAC-SHA256 over passed-in key bytes (§
 sha2.workspace = true       # idem
 zeroize.workspace = true    # `RepoIdKey` zeroed on drop (CG4.1)
 thiserror.workspace = true
+serde_json.workspace = true   # the code view's meta object (queries::SqliteCodeReader::at)
 
 [dev-dependencies]
 kaban-codegraph = { path = ".", features = ["instrumented"] }

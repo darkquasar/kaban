@@ -819,6 +819,9 @@ impl From<ReadError> for CodeError {
                 class: "out_of_range",
             },
             ReadError::Sql(_) => Self::Read { class: "sqlite" },
+            ReadError::Unavailable => Self::NoSnapshot,
+            ReadError::TooNew => Self::SnapshotTooNew,
+            ReadError::Store(_) => Self::Read { class: "store" },
             _ => Self::Read { class: "unknown" },
         }
     }

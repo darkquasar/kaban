@@ -191,7 +191,7 @@ fn legs(
 ) -> Result<(Vec<CodeNode>, Vec<CodeNode>), CodeError> {
     let depth = Depth::new(1, &Limits::DEFAULT).ok_or(CodeError::SelectorInvalid)?;
     let graph = reader
-        .neighbours_with(row.id, depth, &[EdgeType::References], false)
+        .neighbours_with(&row.id, depth, &[EdgeType::References], false)
         .map_err(CodeError::from)?;
     let by_ref: BTreeMap<&str, &NodeRow> =
         graph.nodes.iter().map(|n| (n.r#ref.as_str(), n)).collect();
@@ -225,12 +225,12 @@ fn tests(
     row: &NodeRow,
     inputs: &ranking::RankInputs,
 ) -> Result<Vec<TestLink>, CodeError> {
-    let form = match (&row.kind, row.file_id) {
-        (NodeKind::File, Some(file)) => TestsTarget::File(file),
-        _ => TestsTarget::Symbol(row.id),
+    let form = match (&row.kind, &row.file_id) {
+        (NodeKind::File, Some(file)) => TestsTarget::File(file.clone()),
+        _ => TestsTarget::Symbol(row.id.clone()),
     };
     let links: Vec<TestLink> = reader
-        .tests_for(form)
+        .tests_for(&form)
         .map_err(CodeError::from)?
         .into_iter()
         .map(|link| TestLink {

@@ -4,22 +4,26 @@
 //! `.git/HEAD`, so no file mtime is a safe key) and [`HeadCache`] memoises the one `git
 //! rev-list --max-count=200 <sha>` under that sha (the sha `rev-parse` returned, never `HEAD`
 //! again: a checkout between the two calls must not hand one sha the other's ancestry,
-//! RU3-5); both run through [`GitRunner`] (the only spawner); the provider then resolves the
-//! snapshot. [`HeadSource::head_input`] is the one head-fetch implementation: `code_*` tools
-//! through [`KabanApi::resolve_current`] and `remember`'s ref steps through `head_for_refs`.
+//! RU3-5); both run through [`GitRunner`] (the only spawner); the head's code view, else the
+//! nearest live ancestor's, is then read through [`SqliteCodeReader`].
+//! [`HeadSource::head_input`] is the one head-fetch implementation: `code_*` tools through
+//! [`KabanApi::resolve_current`] and `remember`'s ref steps through `head_for_refs`.
 //!
 //! ```text
-//!   provider? repo_root?  --no-->  NoSnapshot (traced no_provider | no_repo)
+//!   repo_root?  --no-->  NoSnapshot (traced no_repo)
 //!   pinned head? (KabanApi::with_pinned_head, the bench harness; CG7.3)  --yes-->  that head, no git
 //!   git rev-parse HEAD  (every call; not 40 hex => NoSnapshot, traced by class)
 //!     ==> HeadCache::get_or_refresh(sha, ancestors)   ancestors: rev-list <sha> (head excluded), once per sha
-//!     ==> provider.resolve(repo, head)   TooNewOnly => SnapshotTooNew, else NoSnapshot
+//!     ==> any code row at main?  --no-->  NoSnapshot
+//!     ==> SqliteCodeReader::at(code@<head>), then each ancestor's; the first live one answers
+//!         (exact for the head); a newer schema only => SnapshotTooNew, else NoSnapshot
 //! ```
 
 use std::path::Path;
 use std::sync::Arc;
 
-use kaban_codegraph::{HeadCache, HeadInput, NoSnapshot, Resolved};
+use kaban_codegraph::{HeadCache, HeadInput, ReadError, Resolved, SqliteCodeReader};
+use kaban_core::{CommitSha, ViewName};
 
 use super::CodeError;
 use crate::api::KabanApi;
@@ -134,18 +138,15 @@ impl HeadSource {
 }
 
 impl KabanApi {
-    /// The snapshot of the current `HEAD` (exact, else the nearest ancestor's) through this
-    /// process's provider (cg-join-v1 §4, §6).
+    /// The code view of the current `HEAD`: its own `code@<sha>` when live (`exact`), else the
+    /// nearest ancestor's in the 200-commit window, as a reader over the project database
+    /// (cg-join-v1 §4, §6; spec 11 T17).
     ///
     /// # Errors
-    /// [`CodeError::NoSnapshot`] without a provider or a repository root, when git cannot
-    /// name the head, or when the provider finds nothing; [`CodeError::SnapshotTooNew`] when
-    /// every candidate was written by a newer schema.
+    /// [`CodeError::NoSnapshot`] without a repository root, when git cannot name the head, or
+    /// when no candidate view is live and readable; [`CodeError::SnapshotTooNew`] when a
+    /// candidate's meta names a newer schema and none other resolved.
     pub fn resolve_current(&self) -> Result<Resolved, CodeError> {
-        let Some(provider) = self.snapshot_provider.as_ref() else {
-            tracing::debug!(class = "no_provider", "code graph not resolved");
-            return Err(CodeError::NoSnapshot);
-        };
         let Some(root) = self.config.repo_root.as_deref() else {
             tracing::debug!(class = "no_repo", "code graph not resolved");
             return Err(CodeError::NoSnapshot);
@@ -154,13 +155,36 @@ impl KabanApi {
             tracing::debug!(class = e.class(), "head not fetched; no snapshot");
             CodeError::NoSnapshot
         })?;
-        provider
-            .resolve(self.config.repo.as_deref().unwrap_or(""), &head)
-            .map_err(|reason| match reason {
-                NoSnapshot::TooNewOnly => CodeError::SnapshotTooNew,
-                NoSnapshot::NoDirectory | NoSnapshot::NoFile | NoSnapshot::CorruptOnly => {
-                    CodeError::NoSnapshot
+        match SqliteCodeReader::any_code(self.store.as_ref()) {
+            Ok(true) => {}
+            Ok(false) => return Err(CodeError::NoSnapshot),
+            Err(e) => {
+                tracing::debug!(error = %e, "code rows not read; no snapshot");
+                return Err(CodeError::NoSnapshot);
+            }
+        }
+        let mut too_new = false;
+        let candidates = std::iter::once(&head.commit).chain(&head.ancestors);
+        for (i, commit) in candidates.enumerate() {
+            let Some(sha) = CommitSha::parse(commit) else {
+                continue;
+            };
+            match SqliteCodeReader::at(Arc::clone(&self.store), ViewName::Code(sha)) {
+                Ok(reader) => {
+                    return Ok(Resolved {
+                        r#ref: reader.snapshot_ref(i == 0),
+                        snapshot: Arc::new(reader),
+                    });
                 }
-            })
+                Err(ReadError::Unavailable) => {}
+                Err(ReadError::TooNew) => too_new = true,
+                Err(e) => tracing::debug!(error = %e, "code view skipped"),
+            }
+        }
+        Err(if too_new {
+            CodeError::SnapshotTooNew
+        } else {
+            CodeError::NoSnapshot
+        })
     }
 }

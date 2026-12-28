@@ -1,8 +1,9 @@
 //! The reader contract (stage1-spec §6 method set plus `nodes_in_file` and `symbol_unique` for
 //! the join; cg-join-v1 §6, §9; stage1-plan CG2.2). Every list method returns the **complete**
 //! candidate set ordered by `(path, ref)` with no `LIMIT` inside the reader (RV-7): the list
-//! limit, `truncated` and the ranking of G1-F16 are the caller's step. The implementation over
-//! the project database's code view is spec 11 T17's.
+//! limit, `truncated` and the ranking of G1-F16 are the caller's step. Nodes and files are
+//! named by their rows' public ids ([`RowId`]); the one implementation runs named statements
+//! at a code view (`queries::SqliteCodeReader`, spec 11 T17).
 
 use std::collections::BTreeMap;
 
@@ -10,11 +11,16 @@ use crate::error::ReadError;
 use crate::limits::Depth;
 use crate::{EdgeType, NodeKind, Range};
 
-/// A graph-local node id: every edge endpoint, occurrence symbol and enclosing node (RS-4).
+/// The public id of a code row (`Symbol`, `CodeLocal` or `CodeFile`): how the reader names a
+/// node and a file (spec 11 T17 Q2).
+pub use kaban_core::NodeId as RowId;
+
+/// A producer-local node id of `kaban-index`'s rows: every edge endpoint, occurrence symbol and
+/// enclosing node (RS-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub i64);
 
-/// A graph-local file id.
+/// A producer-local file id of `kaban-index`'s rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId(pub i64);
 
@@ -72,11 +78,12 @@ pub fn reader_policy_flag(meta: &Meta, live_policy_version: &str) -> Policy {
 /// The `meta` table as a map; the keys of stage1-spec §4.1.
 pub type Meta = BTreeMap<String, String>;
 
-/// One `symbols` row joined with its file's path (a `CodeNode` card before projection).
+/// One code row at a view with its per-commit facts and its file's path (a `CodeNode` card
+/// before projection).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
-    /// `symbols.id`.
-    pub id: NodeId,
+    /// The row's public id.
+    pub id: RowId,
     /// `symbol | local | file`.
     pub kind: NodeKind,
     /// Exact row identity.
@@ -89,12 +96,12 @@ pub struct NodeRow {
     pub label: String,
     /// Display name.
     pub name: String,
-    /// The defining file.
-    pub file_id: Option<FileId>,
-    /// `files.path` of `file_id` (`None` for an external placeholder).
+    /// The defining file's row (a file node's own id).
+    pub file_id: Option<RowId>,
+    /// The defining file's path (`None` for an external placeholder).
     pub path: Option<String>,
-    /// `files.language` of `file_id` (`None` for an external placeholder or an empty value);
-    /// the `CodeNode.language` card field (stage1-spec §6, CG7.1).
+    /// The defining file's language at the view (`None` for an external placeholder or an
+    /// empty value); the `CodeNode.language` card field (stage1-spec §6, CG7.1).
     pub language: Option<String>,
     /// Definition range.
     pub def: Option<Range>,
@@ -108,10 +115,8 @@ pub struct NodeRow {
     pub snippet: Option<String>,
     /// Defined outside the repository.
     pub external: bool,
-    /// Defined in a test file.
+    /// A test item, or defined in a test file, at the view.
     pub is_test: bool,
-    /// The identifier split of cg-join-v1 §8.
-    pub ident_terms: String,
 }
 
 /// One reference site of `references` (stage1-spec §6 `ReferenceSite`).
@@ -194,12 +199,12 @@ pub struct TestLink {
 }
 
 /// The target of `tests_for`: a symbol (reference form) or a file (naming form).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TestsTarget {
     /// `code_tests_for(symbol)`.
-    Symbol(NodeId),
+    Symbol(RowId),
     /// `code_tests_for(path)`.
-    File(FileId),
+    File(RowId),
 }
 
 /// One edge of a `neighbours` result, by node refs (stage1-spec §6 `Edge`).
@@ -245,7 +250,7 @@ pub trait CodeGraphReader {
     ///
     /// # Errors
     /// [`ReadError`].
-    fn node_by_id(&self, id: NodeId) -> Result<Option<NodeRow>, ReadError>;
+    fn node_by_id(&self, id: &RowId) -> Result<Option<NodeRow>, ReadError>;
 
     /// The one `kind = 'symbol' AND external = 0` row with this key; `Ambiguous` when several
     /// share it (cg-join-v1 §6).
@@ -289,7 +294,7 @@ pub trait CodeGraphReader {
     /// [`ReadError`].
     fn nodes_in_ranges(
         &self,
-        file: FileId,
+        file: &RowId,
         ranges: &[(u32, u32)],
     ) -> Result<Vec<NodeRow>, ReadError>;
 
@@ -297,13 +302,13 @@ pub trait CodeGraphReader {
     ///
     /// # Errors
     /// [`ReadError`].
-    fn implementers(&self, id: NodeId, include_external: bool) -> Result<Vec<NodeRow>, ReadError>;
+    fn implementers(&self, id: &RowId, include_external: bool) -> Result<Vec<NodeRow>, ReadError>;
 
     /// Direct `CONTAINS` children of `id`, restricted to `labels` when non-empty, by `(path, ref)`.
     ///
     /// # Errors
     /// [`ReadError`].
-    fn members(&self, id: NodeId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError>;
+    fn members(&self, id: &RowId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError>;
 
     /// The top-level symbols of `file` (G3): `kind = 'symbol'` rows defined in it with no
     /// `CONTAINS` parent among the other symbols of the same file, restricted to `labels` when
@@ -311,21 +316,21 @@ pub trait CodeGraphReader {
     ///
     /// # Errors
     /// [`ReadError`].
-    fn file_members(&self, file: FileId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError>;
+    fn file_members(&self, file: &RowId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError>;
 
     /// Reference sites of `id` (occurrences without the definition role) grouped by enclosing
     /// node, groups by `(path, ref)`; sites in test files only when asked.
     ///
     /// # Errors
     /// [`ReadError`].
-    fn references(&self, id: NodeId, include_tests: bool)
+    fn references(&self, id: &RowId, include_tests: bool)
     -> Result<Vec<ReferenceGroup>, ReadError>;
 
     /// `TESTED_BY` targets of a symbol (reference form) or a file (naming form), by `(path, ref)`.
     ///
     /// # Errors
     /// [`ReadError`].
-    fn tests_for(&self, target: TestsTarget) -> Result<Vec<TestLink>, ReadError>;
+    fn tests_for(&self, target: &TestsTarget) -> Result<Vec<TestLink>, ReadError>;
 
     /// The `via` tier (TESTS-1): the `TESTED_BY` targets of the first `intermediates` callers
     /// of `id` (non-test, non-external functions or methods with a `REFERENCES` edge to it, by
@@ -334,7 +339,7 @@ pub trait CodeGraphReader {
     ///
     /// # Errors
     /// [`ReadError`].
-    fn tests_via(&self, id: NodeId, intermediates: usize) -> Result<Vec<TestLink>, ReadError>;
+    fn tests_via(&self, id: &RowId, intermediates: usize) -> Result<Vec<TestLink>, ReadError>;
 
     /// The `textual` tier (TESTS-1): test functions and methods whose path or stored snippet
     /// contain every one of `words` (ASCII case-insensitive), by `(path, ref)`; `matched_by:
@@ -356,7 +361,7 @@ pub trait CodeGraphReader {
     /// `Limits::depth_max` (RG2-4); [`ReadError`] otherwise.
     fn neighbours_with(
         &self,
-        id: NodeId,
+        id: &RowId,
         depth: Depth,
         edge_types: &[EdgeType],
         include_locals: bool,
@@ -369,7 +374,7 @@ pub trait CodeGraphReader {
     /// As `neighbours_with`.
     fn neighbours(
         &self,
-        id: NodeId,
+        id: &RowId,
         depth: Depth,
         edge_types: &[EdgeType],
     ) -> Result<NeighbourGraph, ReadError> {

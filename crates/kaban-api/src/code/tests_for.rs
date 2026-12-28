@@ -58,9 +58,9 @@ impl KabanApi {
         let targets = selection.into_rows();
         let forms: Vec<TestsTarget> = targets
             .iter()
-            .map(|t| match (&t.kind, t.file_id) {
-                (NodeKind::File, Some(file)) => TestsTarget::File(file),
-                _ => TestsTarget::Symbol(t.id),
+            .map(|t| match (&t.kind, &t.file_id) {
+                (NodeKind::File, Some(file)) => TestsTarget::File(file.clone()),
+                _ => TestsTarget::Symbol(t.id.clone()),
             })
             .collect();
         // a tier is complete over every target before the next tier starts: with two targets,
@@ -69,14 +69,14 @@ impl KabanApi {
         let mut seen = BTreeSet::new();
         let mut direct = Vec::new();
         for form in &forms {
-            let links = reader.tests_for(*form).map_err(CodeError::from)?;
+            let links = reader.tests_for(form).map_err(CodeError::from)?;
             direct.extend(project(links, &mut seen, req.include_snippets));
         }
         let mut via = Vec::new();
         for form in &forms {
             if let TestsTarget::Symbol(id) = form {
                 let links = reader
-                    .tests_via(*id, VIA_INTERMEDIATES)
+                    .tests_via(id, VIA_INTERMEDIATES)
                     .map_err(CodeError::from)?;
                 via.extend(project(links, &mut seen, req.include_snippets));
             }

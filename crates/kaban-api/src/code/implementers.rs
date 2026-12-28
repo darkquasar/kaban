@@ -42,7 +42,7 @@ impl KabanApi {
         let mut rows = Vec::new();
         for t in &targets {
             for row in reader
-                .implementers(t.id, req.include_external)
+                .implementers(&t.id, req.include_external)
                 .map_err(CodeError::from)?
             {
                 if seen.insert(row.r#ref.clone()) {
