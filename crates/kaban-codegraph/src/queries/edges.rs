@@ -115,11 +115,14 @@ pub(super) fn file_members(
             (Some(_), None) => false,
         })
     };
-    let mut out: Vec<NodeRow> = symbols
-        .iter()
-        .filter(|s| labelled(s, labels) && !nested(s))
-        .cloned()
-        .collect();
+    // the scan is quadratic in the file's symbols: it polls the request's deadline as it goes
+    let mut out = Vec::new();
+    for s in &symbols {
+        reader.within_deadline()?;
+        if labelled(s, labels) && !nested(s) {
+            out.push(s.clone());
+        }
+    }
     out.sort_by(|a, b| {
         let at = |r: &NodeRow| r.def.map(|d| (d.sl, d.sc));
         at(a).cmp(&at(b)).then_with(|| a.r#ref.cmp(&b.r#ref))

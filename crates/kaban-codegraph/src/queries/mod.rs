@@ -10,8 +10,11 @@
 //! A list is the complete candidate set (RV-7): a statement cut by the row ceiling is paged
 //! with its offset until a page is not cut. One reader is one request (M5): its pages share
 //! one deadline and one memory allowance (the rows already read are charged against it), and
-//! a read of more than one page runs against the view generation the reader opened
-//! (`code_meta().generation`, compared after its last page) or is refused.
+//! it reads one state of the database or is refused (`generation`): the store's change head
+//! (`changes_head`, which a child import's row upserts advance though the view's extents stay)
+//! is pinned before the reader opens and compared after every read but the request's first
+//! single-page one, and a read of more than one page also compares the view's generation
+//! (`code_meta().generation`, which a purge or fold of the view changes).
 
 /// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
 /// `(path, ref, id, $extra..)` order (total, so pages never overlap or skip a tie) from the
@@ -112,9 +115,10 @@ pub mod nodes;
 pub mod references;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use kaban_core::query_budget::{BudgetExceeded, Limit};
 use kaban_core::{GraphStore, QueryLimits, RowSet, SqlValue, Statement, StoreError, ViewName};
 
 use crate::error::ReadError;
@@ -152,6 +156,10 @@ pub struct SqliteCodeReader {
     retained: AtomicU64,
     /// The view's generation when the reader opened it: every page of the request reads it.
     generation: Option<i64>,
+    /// The store's change head before the reader opened: every read of the request reads it.
+    head: u64,
+    /// The reads this request has finished.
+    reads: AtomicUsize,
 }
 
 impl std::fmt::Debug for SqliteCodeReader {
@@ -171,6 +179,7 @@ impl SqliteCodeReader {
     /// dot-separated digits (`schema_version`) or an isolation tier outside its closed set
     /// (`isolation`); [`ReadError::Store`] otherwise (an older fact format among them).
     pub fn at(store: Arc<dyn GraphStore>, view: ViewName) -> Result<Self, ReadError> {
+        let head = store.changes_head().map_err(ReadError::Store)?;
         let mut reader = Self {
             store,
             view,
@@ -180,6 +189,8 @@ impl SqliteCodeReader {
             deadline: Instant::now() + REQUEST_TIME,
             retained: AtomicU64::new(0),
             generation: None,
+            head,
+            reads: AtomicUsize::new(0),
         };
         let rows = reader.run(nodes::META, Vec::new())?;
         if let Some(SqlValue::Text(json)) = rows.rows.first().and_then(|row| row.first()) {
@@ -249,6 +260,22 @@ impl SqliteCodeReader {
         query(self.store.as_ref(), sql, params, self.view.clone(), limits)
     }
 
+    /// Whether the request's deadline is still ahead, for Rust-side work after its statements:
+    /// past it, the store's own time refusal.
+    fn within_deadline(&self) -> Result<(), ReadError> {
+        let now = Instant::now();
+        if now < self.deadline {
+            return Ok(());
+        }
+        let elapsed = REQUEST_TIME + now.saturating_duration_since(self.deadline);
+        Err(ReadError::Store(StoreError::BudgetExceeded(
+            BudgetExceeded {
+                limit: Limit::Time,
+                value: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            },
+        )))
+    }
+
     /// The view's generation now (`None` for a view without meta).
     fn current_generation(&self) -> Result<Option<i64>, ReadError> {
         let rows = self.run(GENERATION, Vec::new())?;
@@ -258,8 +285,9 @@ impl SqliteCodeReader {
     /// Every row of a statement with `args` from `?2`, paged by its `?1` offset, each read by
     /// `read` and charged to the request; the flag says a bound inside the statement (an
     /// `expand` cap) cut it, a cut the paging cannot recover. After the last page of a read of
-    /// more than one, the view's generation is compared with the one the reader opened: the
-    /// pages read one generation (a generation never comes back), or the read is refused.
+    /// more than one, or of any read but the request's first, the store's change head (and for
+    /// more than one page the view's generation) is compared with the one the reader opened:
+    /// the request read one state (neither ever comes back), or the read is refused.
     fn page<T>(
         &self,
         sql: &str,
@@ -281,8 +309,15 @@ impl SqliteCodeReader {
             for row in &page.rows {
                 out.push(read(row)?);
             }
+            if !last {
+                #[cfg(any(test, feature = "instrumented"))]
+                testing::page_read();
+            }
             if last {
-                if pages > 1 && self.current_generation()? != self.generation {
+                let composed = self.reads.fetch_add(1, Ordering::Relaxed) > 0;
+                let head_moved = (pages > 1 || composed)
+                    && self.store.changes_head().map_err(ReadError::Store)? != self.head;
+                if head_moved || (pages > 1 && self.current_generation()? != self.generation) {
                     return Err(ReadError::Store(StoreError::QueryRefused {
                         construct: "generation".to_owned(),
                         reason: "the code view changed while it was read".to_owned(),
@@ -307,6 +342,42 @@ impl SqliteCodeReader {
 
     fn one(&self, sql: &str, args: &[SqlValue]) -> Result<Option<NodeRow>, ReadError> {
         Ok(self.rows(sql, args)?.into_iter().next())
+    }
+}
+
+/// Test-only interleaving of a write between the pages of a read: the hook runs on this
+/// thread after each page that is not a read's last, until its guard drops.
+#[cfg(any(test, feature = "instrumented"))]
+pub mod testing {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BETWEEN_PAGES: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs the hook between pages on the current thread until dropped.
+    #[derive(Debug)]
+    pub struct Hook(());
+
+    /// Run `f` after every page of a read on this thread that is not its last.
+    #[must_use]
+    pub fn between_pages(f: impl FnMut() + 'static) -> Hook {
+        BETWEEN_PAGES.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+        Hook(())
+    }
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            BETWEEN_PAGES.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn page_read() {
+        BETWEEN_PAGES.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f();
+            }
+        });
     }
 }
 
