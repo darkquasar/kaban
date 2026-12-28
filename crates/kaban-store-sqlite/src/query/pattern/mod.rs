@@ -132,8 +132,9 @@ impl Clause {
             let Some(&c) = b.get(at) else {
                 return Err(refused("GRAPH_TABLE", "unbalanced brackets"));
             };
-            if c.is_ascii_whitespace() {
-                at += 1;
+            let blank = space(b, at);
+            if blank > 0 {
+                at += blank;
                 continue;
             }
             tokens += 1;
@@ -210,6 +211,23 @@ impl Clause {
     }
 }
 
+/// The byte length of the whitespace character at `at`, 0 when there is none: Cypher separates
+/// tokens at Unicode whitespace, a nonbreaking space included.
+fn space(b: &[u8], at: usize) -> usize {
+    let len = match b.get(at) {
+        None => return 0,
+        Some(c) if c.is_ascii() => return usize::from(c.is_ascii_whitespace()),
+        Some(0xc0..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(_) => 4,
+    };
+    b.get(at..at + len)
+        .and_then(|c| std::str::from_utf8(c).ok())
+        .and_then(|c| c.chars().next())
+        .filter(|c| c.is_whitespace())
+        .map_or(0, |_| len)
+}
+
 fn comment(token: &[u8]) -> bool {
     matches!(token, [b'/', b'/' | b'*', ..])
 }
@@ -221,7 +239,13 @@ fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
     let unterminated = || refused("GRAPH_TABLE", "unterminated string, name or comment");
     let mut i = at + 1;
     Ok(match b[at] {
-        c if word_byte(c) => at + b[at..].iter().take_while(|c| word_byte(**c)).count(),
+        c if word_byte(c) => {
+            let mut end = at;
+            while b.get(end).is_some_and(|c| word_byte(*c)) && space(b, end) == 0 {
+                end += 1;
+            }
+            end
+        }
         q @ (b'\'' | b'"' | b'`') => loop {
             match (b.get(i), b.get(i + 1)) {
                 (None, _) => return Err(unterminated()),
@@ -263,8 +287,9 @@ fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
 /// The first byte after `at` that is neither whitespace nor inside a Cypher comment.
 fn next_significant(b: &[u8], mut at: usize) -> Result<Option<u8>> {
     while let Some(&c) = b.get(at) {
-        if c.is_ascii_whitespace() {
-            at += 1;
+        let blank = space(b, at);
+        if blank > 0 {
+            at += blank;
             continue;
         }
         let end = cypher_token(b, at)?;

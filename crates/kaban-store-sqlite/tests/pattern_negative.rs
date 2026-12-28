@@ -97,6 +97,20 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
         "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH (a){} COLUMNS (a.id AS x))",
         "-[:RELATES_TO]->()".repeat(400)
     );
+    // A nonbreaking space separates Cypher tokens as any other whitespace does.
+    let spaced = format!(
+        "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE {} COLUMNS (a.summary AS x))",
+        vec!["true"; 3000].join("\u{a0}OR\u{a0}")
+    );
+    // A same-type OPTIONAL chain copies its uniqueness filters a fixed number of times, each
+    // copy charged before it is built.
+    let optional_chain = |hops: usize| {
+        format!(
+            "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH (a) OPTIONAL MATCH (a){} \
+             COLUMNS (a.id AS x))",
+            "-[:RELATES_TO]->()".repeat(hops)
+        )
+    };
     let long = |n: usize| {
         format!(
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE a.summary <> '{}' \
@@ -365,8 +379,47 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             memory_bytes: Some(4 << 20),
             outcome: Limit("memory_bytes"),
         },
+        case(&spaced, Limit("pattern_tokens")),
+        Case {
+            statement: optional_chain(10),
+            memory_bytes: Some(4 << 20),
+            outcome: Rows(&["5"]),
+        },
+        Case {
+            statement: optional_chain(400),
+            memory_bytes: Some(4 << 20),
+            outcome: Limit("memory_bytes"),
+        },
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (a.summary AS x LIMIT -1))",
+            Refused("LIMIT"),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WITH a SKIP -1 COLUMNS (a.summary AS x))",
+            Refused("SKIP"),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) COLUMNS (count(*) > t.ms AS x))",
+            Refused("COLUMNS"),
+        ),
     ];
-    let wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();
+    let mut wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();
+    // A bound SKIP or LIMIT below zero is refused, never read as no limit.
+    for (sql, param, rows) in [
+        ("COLUMNS (a.summary AS x LIMIT $1)", "-1", None),
+        ("COLUMNS (a.summary AS x SKIP $1)", "-1", None),
+        ("COLUMNS (a.summary AS x LIMIT $1)", "1", Some(1)),
+    ] {
+        let statement = Statement {
+            view: ViewName::Main,
+            sql: format!("SELECT x FROM GRAPH_TABLE(kaban MATCH (a) {sql})"),
+            params: vec![SqlValue::Text(param.into())],
+        };
+        let result = store.query(&statement, &QueryLimits::default());
+        if result.as_ref().ok().map(|r| r.rows.len()) != rows {
+            wrong.push(format!("{sql} with {param}: {result:?}"));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

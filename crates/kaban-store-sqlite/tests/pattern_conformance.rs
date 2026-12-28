@@ -15,7 +15,7 @@ struct Case {
     expected: &'static [&'static [&'static str]],
 }
 
-/// Rows as text (NULL as `-`), sorted: every case here is order-free.
+/// Rows as text (NULL as `-`), in arrival order when the statement says ORDER BY, else sorted.
 fn rows(
     store: &kaban_store_sqlite::SqliteStore,
     view: &ViewName,
@@ -43,7 +43,9 @@ fn rows(
                 .collect()
         })
         .collect();
-    rows.sort();
+    if !sql.contains("ORDER BY") {
+        rows.sort();
+    }
     Ok(rows)
 }
 
@@ -560,7 +562,7 @@ const SHAPING: &[Case] = &[
                       COLUMNS (a.summary AS s ORDER BY s DESC LIMIT 2))",
         hand_sql: "SELECT summary FROM nodes ORDER BY summary DESC LIMIT 2",
         params: &[],
-        expected: &[&["parse"], &["sed call"]],
+        expected: &[&["sed call"], &["parse"]],
     },
     Case {
         name: "WITH orders, skips and limits before the next clause",
@@ -577,6 +579,84 @@ const SHAPING: &[Case] = &[
         hand_sql: "SELECT tool, n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id",
         params: &[],
         expected: &[&["grep", "grep call"], &["sed", "sed call"]],
+    },
+    Case {
+        name: "a mandatory MATCH of a node an OPTIONAL MATCH left null drops the row",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) \
+                      OPTIONAL MATCH (a)-[:RELATES_TO]->(b) WITH b MATCH (b) COLUMNS (b.summary AS b)) \
+                      UNION ALL SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) \
+                      OPTIONAL MATCH (a)-[:RELATES_TO]->(b) MATCH (b) COLUMNS (b.summary AS b))",
+        hand_sql: "SELECT d.summary FROM RELATES_TO r JOIN nodes s ON s.id = r.src \
+                   JOIN nodes d ON d.id = r.dst, (SELECT 1 UNION ALL SELECT 2) WHERE s.label = 'Entity'",
+        params: &[],
+        expected: &[&["log"], &["log"]],
+    },
+    Case {
+        name: "a traversal from a node an earlier OPTIONAL MATCH left null is null",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) OPTIONAL MATCH (a)-[:RELATES_TO]->(b) \
+                      OPTIONAL MATCH shortestPath((b)-[:RELATES_TO*..2]->(c)) \
+                      COLUMNS (a.summary AS a, c.summary AS c))",
+        hand_sql: "SELECT s.summary, (SELECT d.summary FROM RELATES_TO r, \
+                   expand(r.dst, 'RELATES_TO', 2, 1500) x JOIN nodes d ON d.id = x.id \
+                   WHERE r.src = s.id AND x.kind = 'node') FROM nodes s",
+        params: &[],
+        expected: &[
+            &["grep call", "-"],
+            &["harbor", "log"],
+            &["log", "-"],
+            &["parse", "-"],
+            &["sed call", "-"],
+        ],
+    },
+    Case {
+        name: "an OPTIONAL MATCH adding a label reads the label's columns in its WHERE",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t) OPTIONAL MATCH (t:ToolCall)-->(b) \
+                      WHERE t.tool = 'grep' COLUMNS (t.summary AS t, b.summary AS b))",
+        hand_sql: "SELECT s.summary, (SELECT d.summary FROM ToolCall c JOIN edges e ON e.src = c.id \
+                   JOIN nodes d ON d.id = e.dst WHERE c.id = s.id AND c.tool = 'grep') FROM nodes s",
+        params: &[],
+        expected: &[
+            &["grep call", "parse"],
+            &["harbor", "-"],
+            &["log", "-"],
+            &["parse", "-"],
+            &["sed call", "-"],
+        ],
+    },
+    Case {
+        name: "sum over no rows is 0 and a literal item groups as one value",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) WHERE t.ms > 100 \
+                      COLUMNS (sum(t.ms) AS s, count(*) AS n)) UNION ALL SELECT * FROM \
+                      GRAPH_TABLE(kaban MATCH (a:Entity) COLUMNS (42 AS k, count(*) AS n))",
+        hand_sql: "SELECT 0, 0 UNION ALL SELECT 42, count(*) FROM nodes WHERE label = 'Entity'",
+        params: &[],
+        expected: &[&["0", "0"], &["42", "2"]],
+    },
+    Case {
+        name: "ORDER BY after WITH reads a renamed node",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) WITH t AS n \
+                      ORDER BY n.tool DESC LIMIT 1 COLUMNS (n.tool AS a, n.summary AS b))",
+        hand_sql: "SELECT t.tool, n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id \
+                   ORDER BY t.tool DESC LIMIT 1",
+        params: &[],
+        expected: &[&["sed", "sed call"]],
+    },
+    Case {
+        name: "absent values sort last ascending and first descending",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+                      OPTIONAL MATCH (a)-[:RELATES_TO]->(b) \
+                      COLUMNS (b.summary AS b, a.summary AS a ORDER BY b, a DESC))",
+        hand_sql: "SELECT d.summary AS b, s.summary AS a FROM nodes s \
+                   LEFT JOIN RELATES_TO r ON r.src = s.id LEFT JOIN nodes d ON d.id = r.dst \
+                   ORDER BY b NULLS LAST, a DESC",
+        params: &[],
+        expected: &[
+            &["log", "parse"],
+            &["parse", "harbor"],
+            &["-", "sed call"],
+            &["-", "log"],
+            &["-", "grep call"],
+        ],
     },
 ];
 

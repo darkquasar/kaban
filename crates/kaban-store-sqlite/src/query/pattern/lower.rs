@@ -177,6 +177,9 @@ enum Carry {
     Value(String),
 }
 
+/// A well-formed node id no node holds (version 7, time zero).
+const NO_NODE: &str = "00000000-0000-7000-8000-000000000000";
+
 /// The `expand` columns a [`Role::Path`] variable reads.
 const PATH_COLUMNS: [&str; 5] = ["id", "depth", "kind", "from_id", "rel"];
 
@@ -230,6 +233,9 @@ struct Lowering<'a> {
     optional: bool,
     /// Inside a projection item: whether an aggregate was lowered; `None` where none may be.
     aggregates: Option<bool>,
+    /// Variable and property reads lowered so far, outside aggregate arguments: an item holding
+    /// an aggregate reads none of its own.
+    references: usize,
 }
 
 fn text(v: &Value) -> Option<&str> {
@@ -260,6 +266,7 @@ impl<'a> Lowering<'a> {
             branches: Vec::new(),
             optional: false,
             aggregates: None,
+            references: 0,
         })
     }
 
@@ -342,6 +349,9 @@ impl<'a> Lowering<'a> {
             ));
         }
         self.optional = m.optional;
+        // Inside the branch a variable gaining a label reads the labelled source; after it the
+        // variables bound before it read their own sources again.
+        let outer = m.optional.then(|| self.vars.clone());
         if let Some(mode) = &m.mode {
             return Err(refused(
                 match mode.kind {
@@ -383,6 +393,7 @@ impl<'a> Lowering<'a> {
                 end,
                 filters,
             });
+            self.vars.extend(outer.unwrap_or_default());
             self.optional = false;
         }
         Ok(())
@@ -504,6 +515,12 @@ impl<'a> Lowering<'a> {
             Some(labels) => Some(single_label(labels)?),
         };
         let n = if let Some(n) = self.bind(node.variable.as_ref(), Role::Node)? {
+            // A mandatory MATCH of a node that may be null (an OPTIONAL MATCH left it so) keeps
+            // only the rows where it is present.
+            if !self.optional && self.sources[n].join != Join::Inner {
+                let filter = present(&self.sources[n]);
+                self.filters.push(filter);
+            }
             match label {
                 Some(label) if self.sources[n].object != ("label", label.to_owned()) => {
                     if self.sources[n].object.0 == "label" {
@@ -519,9 +536,7 @@ impl<'a> Lowering<'a> {
                         self.sources[labelled].alias, self.sources[n].alias
                     );
                     self.sources[labelled].on.push(on);
-                    if !self.optional
-                        && let Some(variable) = &node.variable
-                    {
+                    if let Some(variable) = &node.variable {
                         self.vars.insert(name(variable)?.to_owned(), labelled);
                     }
                     labelled
@@ -693,8 +708,9 @@ impl<'a> Lowering<'a> {
             _ => return Err(refused("relationship direction", "not supported")),
         };
         let l = self.sources[left].alias.clone();
+        // A start an OPTIONAL MATCH left null reads as a node no store holds: no rows.
         let call = format!(
-            "expand({l}.\"id\", {}, {upper}, {ROW_CEILING}, '{dir}')",
+            "expand(coalesce({l}.\"id\", '{NO_NODE}'), {}, {upper}, {ROW_CEILING}, '{dir}')",
             literal(&rels)
         );
         let n = self.push(Role::Path, "", ("view", "expand".to_owned()));
@@ -834,6 +850,7 @@ impl<'a> Lowering<'a> {
             },
             ExprKind::Variable(v) => {
                 let var = name(v)?;
+                self.references += 1;
                 if let Some(value) = self.values.get(var) {
                     return Ok(value.clone());
                 }
@@ -855,6 +872,7 @@ impl<'a> Lowering<'a> {
                 let Some(&n) = self.vars.get(var) else {
                     return Err(refused(var, "unknown variable"));
                 };
+                self.references += 1;
                 self.property(n, name(key)?)?
             }
             ExprKind::Parenthesized(inner) => sub(inner, self)?,
@@ -1009,15 +1027,21 @@ impl<'a> Lowering<'a> {
             }
             [argument] => {
                 self.aggregates = None;
-                self.expr(argument, nesting + 1)?
+                let references = self.references;
+                let argument = self.expr(argument, nesting + 1)?;
+                self.references = references;
+                argument
             }
             _ => return Err(refused(function, "takes one argument")),
         };
         self.aggregates = Some(true);
-        Ok(if sql == "json_group_array" {
-            format!("json_group_array({distinct}{argument}) FILTER (WHERE {argument} IS NOT NULL)")
-        } else {
-            format!("{sql}({distinct}{argument})")
+        Ok(match sql {
+            "json_group_array" => format!(
+                "json_group_array({distinct}{argument}) FILTER (WHERE {argument} IS NOT NULL)"
+            ),
+            // Cypher sums no values to 0.
+            "sum" => format!("coalesce(sum({distinct}{argument}), 0)"),
+            _ => format!("{sql}({distinct}{argument})"),
         })
     }
 
@@ -1085,6 +1109,7 @@ impl<'a> Lowering<'a> {
             s.join = Join::Outer;
         }
         body(&mut child)?;
+        self.references += child.references;
         // A core field of an outer source read inside joins its core row outside.
         for (outer, inner) in self.sources.iter_mut().zip(&child.sources) {
             if outer.core.is_none() {
@@ -1147,6 +1172,8 @@ impl<'a> Lowering<'a> {
         let (mut items, mut keys, mut names, mut carried) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut aggregated = false;
+        // Each item's name, SQL and node source, in scope again for ORDER BY.
+        let mut projected = Vec::new();
         for (i, item) in p.items.iter().enumerate() {
             let ProjectionItemKind::Expression { expression, alias } = &item.kind else {
                 return Err(refused(
@@ -1166,14 +1193,22 @@ impl<'a> Lowering<'a> {
                 return Err(refused(clause, "each alias names one column"));
             }
             self.aggregates = Some(false);
+            let references = self.references;
             let value = self.expr(expression, 0);
             let aggregate = self.aggregates == Some(true);
             self.aggregates = None;
             let value = value?;
             if aggregate {
+                if self.references != references {
+                    return Err(refused(
+                        clause,
+                        "an item holding an aggregate reads variables only inside it",
+                    ));
+                }
                 aggregated = true;
             } else {
-                keys.push(value.clone());
+                // By position: a literal key is no column ordinal.
+                keys.push((i + 1).to_string());
             }
             let column = if with {
                 format!("w{i}")
@@ -1182,8 +1217,10 @@ impl<'a> Lowering<'a> {
             };
             // Only a WITH item carries a node (`variable` is none in COLUMNS); `expr` refused a
             // relationship variable: it is read by its properties.
-            carried.push(match variable.and_then(|v| self.vars.get(v)) {
-                Some(&n) => {
+            let node = variable.and_then(|v| self.vars.get(v)).copied();
+            projected.push((out.to_owned(), value.clone(), node));
+            carried.push(match node {
+                Some(n) => {
                     let (kind, declared) = &self.sources[n].object;
                     Carry::Node(out.to_owned(), (*kind == "label").then(|| declared.clone()))
                 }
@@ -1197,6 +1234,17 @@ impl<'a> Lowering<'a> {
             let _ = write!(tail, " GROUP BY {}", keys.join(", "));
         }
         if let Some(order) = &p.order_by {
+            // Sort expressions read the projected names over the scope's own.
+            let scope = (self.vars.clone(), self.values.clone());
+            for (out, value, node) in projected {
+                if let Some(n) = node {
+                    self.values.remove(&out);
+                    self.vars.insert(out, n);
+                } else {
+                    self.vars.remove(&out);
+                    self.values.insert(out, value);
+                }
+            }
             let mut terms = Vec::with_capacity(order.items.len());
             for item in &order.items {
                 let projected = match &item.expression.kind {
@@ -1219,18 +1267,24 @@ impl<'a> Lowering<'a> {
                     Some(_) => return Err(refused("sort direction", "ASC or DESC")),
                 };
                 let nulls = match item.nulls.as_ref().map(|d| d.kind) {
-                    None => "",
-                    Some(NullOrder::First) => " NULLS FIRST",
+                    // Cypher sorts null after every value.
+                    None if direction.is_empty() => " NULLS LAST",
+                    None | Some(NullOrder::First) => " NULLS FIRST",
                     Some(NullOrder::Last) => " NULLS LAST",
                     Some(_) => return Err(refused("null order", "NULLS FIRST or NULLS LAST")),
                 };
                 terms.push(format!("{term}{direction}{nulls}"));
             }
             let _ = write!(tail, " ORDER BY {}", terms.join(", "));
+            (self.vars, self.values) = scope;
         }
         let skip = p.skip.as_ref().or(p.offset.as_ref());
-        let skip = skip.map(|e| self.expr(e, 0)).transpose()?;
-        let limit = p.limit.as_ref().map(|e| self.expr(e, 0)).transpose()?;
+        let skip = skip.map(|e| self.page(e, "SKIP")).transpose()?;
+        let limit = p
+            .limit
+            .as_ref()
+            .map(|e| self.page(e, "LIMIT"))
+            .transpose()?;
         match (limit, skip) {
             (Some(l), Some(s)) => _ = write!(tail, " LIMIT {l} OFFSET {s}"),
             (Some(l), None) => _ = write!(tail, " LIMIT {l}"),
@@ -1242,13 +1296,50 @@ impl<'a> Lowering<'a> {
         Ok((sql, carried))
     }
 
+    /// A `SKIP` or `LIMIT` count: an integer literal, or a parameter that fails the statement
+    /// when it is negative or no number (SQLite reads a NULL count as a type mismatch).
+    fn page(&mut self, e: &Expr, clause: &str) -> Result<String> {
+        match &e.kind {
+            ExprKind::Literal(l) if matches!(l.kind, LiteralKind::Integer(_)) => self.expr(e, 0),
+            ExprKind::Parameter(_) => {
+                let p = self.expr(e, 0)?;
+                Ok(format!("(CASE WHEN {p} + 0 >= 0 THEN {p} END)"))
+            }
+            _ => Err(refused(clause, "a nonnegative integer or a parameter")),
+        }
+    }
+
     /// `head`, the scope's sources and filters, then `tail`, each piece charged before it is
-    /// appended. An OPTIONAL branch is one unit: each of its sources joins only rows that
-    /// complete the branch, so it matches whole or leaves every variable of it null.
+    /// appended. An OPTIONAL branch is one unit: its first source joins only rows that complete
+    /// the branch, and a row taking that source but not all of the rest is dropped, so it
+    /// matches whole or leaves every variable of it null. Its filters are copied twice.
     fn render(&mut self, head: String, tail: &str) -> Result<String> {
         charge(&mut self.lease, head.len() as u64)?;
-        let mut sql = head;
         let mut filters = self.filters.clone();
+        for branch in &self.branches {
+            let sources = &self.sources[branch.first..branch.end];
+            let size = sources
+                .iter()
+                .map(|s| {
+                    s.view.len() + 2 * s.alias.len() + s.on.iter().map(String::len).sum::<usize>()
+                })
+                .chain(branch.filters.iter().map(String::len))
+                .sum::<usize>()
+                + 64 * (sources.len() + branch.filters.len());
+            charge(&mut self.lease, 2 * size as u64)?;
+            if let [first, rest @ ..] = sources
+                && !rest.is_empty()
+            {
+                let mut whole: Vec<String> = rest.iter().map(present).collect();
+                whole.extend(branch.filters.iter().cloned());
+                filters.push(format!(
+                    "(NOT {} OR ({}))",
+                    present(first),
+                    whole.join(" AND ")
+                ));
+            }
+        }
+        let mut sql = head;
         let mut first = true;
         for (i, s) in self.sources.iter().enumerate() {
             let mut on = s.on.clone();
@@ -1263,10 +1354,11 @@ impl<'a> Lowering<'a> {
                 Join::Carried => "LEFT JOIN",
                 Join::Optional(b) => {
                     let branch = &self.branches[b];
-                    if i > branch.first {
+                    if i == branch.first {
+                        on.extend(self.completes(branch));
+                    } else {
                         on.push(present(&self.sources[branch.first]));
                     }
-                    on.extend(self.completes(branch, i));
                     "LEFT JOIN"
                 }
             };
@@ -1296,12 +1388,12 @@ impl<'a> Lowering<'a> {
         Ok(sql)
     }
 
-    /// The condition that `branch`'s sources after `j`, and its filters, complete a match
-    /// from the sources up to `j`: copies under the same aliases shadow the outer ones.
-    fn completes(&self, branch: &Branch, j: usize) -> Option<String> {
+    /// The condition that `branch`'s other sources and its filters complete a match from its
+    /// first source: copies under the same aliases shadow the outer ones.
+    fn completes(&self, branch: &Branch) -> Option<String> {
         let mut from = Vec::new();
         let mut on = Vec::new();
-        for (i, s) in self.sources[j..branch.end].iter().enumerate() {
+        for (i, s) in self.sources[branch.first..branch.end].iter().enumerate() {
             if i > 0 {
                 from.push(format!("{} AS {}", s.view, s.alias));
                 on.extend(s.on.iter().cloned());
