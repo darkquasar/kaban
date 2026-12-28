@@ -242,7 +242,8 @@ impl Rows {
     /// a node keyed by its stable key (a symbol by its normalised key, a file by its path, a
     /// local by its file and definition position), its occurrences and snippet attached, and
     /// every edge between two keys. `repo` is the indexed repository's identity, `parent` the
-    /// commit whose view the layer goes over and `committed_at_ms` the commit time.
+    /// commit whose view the layer goes over, `committed_at_ms` the commit time and `meta` the
+    /// view's meta rows ([`Self::meta_rows`]).
     #[must_use]
     pub fn code_layer(
         &self,
@@ -250,6 +251,7 @@ impl Rows {
         commit: &Commit,
         parent: Option<&Commit>,
         committed_at_ms: i64,
+        meta: Vec<(String, String)>,
     ) -> kaban_core::CodeLayerInput {
         use kaban_codegraph::schema::NodeKind;
         use kaban_core::{CodeKind, CodeNode, CodeOccurrence, CodeRange};
@@ -345,6 +347,7 @@ impl Rows {
             committed_at_ms,
             nodes,
             edges,
+            meta,
         }
     }
 

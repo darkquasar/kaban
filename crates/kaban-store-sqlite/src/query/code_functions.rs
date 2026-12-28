@@ -6,17 +6,18 @@
 //! ```text
 //!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles
 //!   code_nodes_in_file(path) => every present node defined in the file `path`, in id order
+//!   code_meta()              => one row: the view's meta as a JSON object (Q4), none if absent
 //! ```
 
 use kaban_core::query_budget::QueryBudget;
-use kaban_core::{CodeKind, CodeRange, Result};
+use kaban_core::{CodeKind, CodeRange, Result, ViewName};
 use kaban_index_graph::{LocalId, View};
 use kaban_vtab::{Arg, ColumnDef, ColumnKind, Value};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::functions::Out;
 use super::refused;
-use crate::catalog::code_class::{DEFINITION, Definition};
+use crate::catalog::code_class::{DEFINITION, Definition, meta_key};
 use crate::catalog::graph_class::graph_error;
 use crate::sql_error::SqlResultExt;
 
@@ -64,20 +65,37 @@ pub(super) const CODE_NODE: &[ColumnDef] =
 pub(super) const CODE_NODES_IN_FILE: &[ColumnDef] =
     fact_columns!(column("id", Text, false), column("path", Text, true));
 
+/// `code_meta()`.
+pub(super) const CODE_META: &[ColumnDef] = &[column("meta", Text, false)];
+
 /// Whether `name` is a code function.
 pub(super) fn is_code(name: &str) -> bool {
-    matches!(name, "code_node" | "code_nodes_in_file")
+    matches!(name, "code_node" | "code_nodes_in_file" | "code_meta")
+}
+
+/// The meta of `view` (`code_meta()`), read in the pin's transaction `rows`.
+///
+/// # Errors
+/// SQLite errors.
+pub(super) fn meta(rows: &Connection, view: &ViewName) -> Result<Option<String>> {
+    rows.query_row(
+        "SELECT value FROM main.cat_meta WHERE key = ?1",
+        [meta_key(view)],
+        |r| r.get(0),
+    )
+    .optional()
+    .sql()
 }
 
 /// The rows of the code function `name` over `graph` (the statement's code view), with `file`
-/// for a path's file node ([`file_rid`] under the guard) and `node` for a `NodeId` argument.
+/// for a path's file rows ([`file_rids`] under the guard) and `node` for a `NodeId` argument.
 ///
 /// # Errors
 /// Wrong arguments refuse by name; the graph's, the fact format's and SQLite's errors.
 pub(super) fn rows(
     name: &str,
     args: &[Value],
-    file: impl Fn(&str) -> Result<Option<LocalId>>,
+    file: impl Fn(&str) -> Result<Vec<LocalId>>,
     graph: &View<'_>,
     node: impl Fn(&str) -> Result<Option<LocalId>>,
     budget: &QueryBudget,
@@ -93,7 +111,8 @@ pub(super) fn rows(
             Ok(vec![row(Out::Integer(1), definition(graph, n)?)])
         }
         ("code_nodes_in_file", [Value::Text(path)]) => {
-            let Some(file) = file(path)? else {
+            // the path's file in this view: rows of other tenants or commits are not in it
+            let Some(file) = file(path)?.into_iter().find(|f| graph.contains(*f)) else {
                 return Ok(Vec::new());
             };
             let mut out = Vec::new();
@@ -110,20 +129,27 @@ pub(super) fn rows(
     }
 }
 
-/// The local id of the file row of `path` in the pin's transaction `rows`.
+/// The local ids of the file rows of `path` in the pin's transaction `rows`, one per
+/// workspace that imported it; the caller keeps the one its view holds.
 ///
 /// # Errors
 /// SQLite errors.
-pub(super) fn file_rid(rows: &Connection, path: &str) -> Result<Option<LocalId>> {
-    let rid: Option<i64> = rows
-        .query_row(
+pub(super) fn file_rids(rows: &Connection, path: &str) -> Result<Vec<LocalId>> {
+    let mut stmt = rows
+        .prepare_cached(
             "SELECT rid FROM main.node WHERE kind = ?1 AND dup_key = ?2 AND lifecycle <> 'purged'",
-            [CodeKind::File.stored(), path],
-            |r| r.get(0),
         )
-        .optional()
         .sql()?;
-    Ok(rid.and_then(|r| u32::try_from(r).ok()).map(LocalId))
+    let rids = stmt
+        .query_map([CodeKind::File.stored(), path], |r| r.get::<_, i64>(0))
+        .sql()?;
+    let mut out = Vec::new();
+    for rid in rids {
+        if let Ok(rid) = u32::try_from(rid.sql()?) {
+            out.push(LocalId(rid));
+        }
+    }
+    Ok(out)
 }
 
 fn definition(graph: &View<'_>, n: LocalId) -> Result<Definition> {

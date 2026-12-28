@@ -187,6 +187,10 @@ impl Guard {
                         // `kind` and `dup_key`: a code file's row by its path (code_functions)
                         matches!(column_name, "id" | "rid" | "lifecycle" | "kind" | "dup_key")
                     }
+                    // a code view's meta by its fixed key (code_functions)
+                    (ID_LOOKUP, Some("main"), "cat_meta", None) => {
+                        matches!(column_name, "key" | "value")
+                    }
                     (BODY_LOOKUP, Some("main"), "node", None) => {
                         matches!(column_name, "id" | "lifecycle" | "text")
                     }

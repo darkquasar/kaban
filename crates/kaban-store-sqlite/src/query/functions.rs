@@ -247,6 +247,7 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
         "code_nodes_in_file",
         super::code_functions::CODE_NODES_IN_FILE,
     ),
+    ("code_meta", super::code_functions::CODE_META),
 ];
 /// What each table function returns, published as the `description` of its `model()` column
 /// rows (QRY-05). A response's `truncated` reports any cut: the final row cap, `k` or a `cap`.
@@ -333,6 +334,10 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "code_nodes_in_file",
         "The nodes defined in the file path at the statement's code view, with their ranges and roles.",
+    ),
+    (
+        "code_meta",
+        "One row: the statement's code view's meta (the producer's policy, coverage and counts) as a JSON object.",
     ),
 ];
 /// The syntax of each argument name, published as the `description` of its `model()` row.
@@ -1018,6 +1023,20 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         if !matches!(self.view, ViewName::Code(_)) {
             return Err(refused(name, "code functions read a code@ view"));
         }
+        if name == "code_meta" {
+            let meta = self
+                .guard
+                .id_lookup(|| super::code_functions::meta(self.tx, self.view))?;
+            let meta = match meta {
+                Some(m) => {
+                    let mut lease = budget.reserve(0)?;
+                    super::charge(&mut lease, m.len() as u64)?;
+                    Some((m, lease))
+                }
+                None => None,
+            };
+            return Ok(Data::Body(meta));
+        }
         let graph = self
             .graph
             .get()
@@ -1028,7 +1047,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             args,
             |path| {
                 self.guard
-                    .id_lookup(|| super::code_functions::file_rid(self.tx, path))
+                    .id_lookup(|| super::code_functions::file_rids(self.tx, path))
             },
             &view,
             |id| self.node(graph, id, "n", budget),

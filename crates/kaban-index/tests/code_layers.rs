@@ -147,7 +147,8 @@ fn commits() -> Vec<CodeLayerInput> {
             file("a.go"),
             sym("a", "a.go", 4),
             sym("b", "a.go", 9),
-            sym("c", "a.go", 12),
+            // c moves file and loses its ranges, occurrences and snippet (facts cleared)
+            node("c", CodeKind::Symbol, "c", Some("a.go"), None),
             ext,
         ],
         vec![
@@ -172,16 +173,25 @@ fn commits() -> Vec<CodeLayerInput> {
             committed_at_ms: 1_700_000_000_000 + i64::from(i),
             nodes,
             edges,
+            meta: vec![
+                ("coverage:files".into(), format!("{i}")),
+                ("policy_version".into(), "test".into()),
+            ],
         })
         .collect()
 }
 
 fn import(store: &SqliteStore, input: CodeLayerInput) -> kaban_core::Result<()> {
+    import_report(store, input).map(|_| ())
+}
+
+fn import_report(
+    store: &SqliteStore,
+    input: CodeLayerInput,
+) -> kaban_core::Result<kaban_core::BatchReport> {
     let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
     batch.code_layer = Some(input);
-    store
-        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
-        .map(|_| ())
+    store.apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
 }
 
 fn every_key() -> BTreeSet<String> {
@@ -307,6 +317,19 @@ fn a_chained_code_view_answers_as_the_commit_imported_alone() {
             "chain and standalone at {}",
             input.commit
         );
+        // the view's meta is the producer's, as imported (Q4)
+        let view = ViewName::Code(input.commit.clone());
+        let rows = query(&p, &view, "SELECT meta FROM code_meta()", &[]);
+        let [row] = rows.as_slice() else {
+            panic!("one meta row at {}: {rows:?}", input.commit)
+        };
+        let SqlValue::Text(json) = &row[0] else {
+            panic!("meta text at {}: {row:?}", input.commit)
+        };
+        let meta: serde_json::Value = serde_json::from_str(json).unwrap();
+        for (k, v) in &input.meta {
+            assert_eq!(meta[k], *v, "meta {k} at {}", input.commit);
+        }
     }
 }
 
@@ -334,4 +357,111 @@ fn a_reimport_keeps_every_view_and_another_repository_is_refused() {
         .collect::<Vec<_>>()
         .join(": ");
     assert!(refused.contains("foreign_repository"), "{refused}");
+}
+
+/// Every code row's id, kind, text and props, by stable key.
+fn rows(store: &SqliteStore) -> BTreeMap<String, (String, String, String, serde_json::Value)> {
+    every_key()
+        .into_iter()
+        .filter_map(|key| {
+            let rows = store
+                .find_dup_key(WorkspaceId::default().as_str(), &key)
+                .unwrap();
+            rows.into_iter()
+                .next()
+                .map(|n| (key, (n.id, n.kind, n.text, n.props)))
+        })
+        .collect()
+}
+
+fn refusal(e: &kaban_core::StoreError) -> String {
+    std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+#[test]
+fn rows_keep_their_id_and_first_seen_and_a_replay_writes_no_row() {
+    let chain = Scratch::new("rows");
+    let p = chain.open();
+    let commits = commits();
+    let mut seen = Vec::new();
+    for input in &commits {
+        let report = import_report(&p, input.clone()).unwrap();
+        // the code rows' changes are the batch's outbox range
+        assert!(report.outbox_first_seq.is_some() && report.outbox_last_seq.is_some());
+        seen.push(rows(&p));
+    }
+    // a per-commit relation is never a row edge: code relations live in code views only
+    let id = |k: &str| kaban_core::NodeId::parse(&seen[2][k].0).unwrap();
+    let ctx = WriteCtx::new(WorkspaceId::default(), Actor::Agent);
+    let e = p
+        .link(
+            &id("a"),
+            &id("b"),
+            CodeRel::References.stored(),
+            None,
+            None,
+            &ctx,
+        )
+        .unwrap_err();
+    assert!(refusal(&e).contains("per_commit_rel"), "{}", refusal(&e));
+    let first_seen =
+        |at: usize, key: &str| seen[at][key].3["first_seen"].as_str().unwrap().to_owned();
+    // one id per stable key across commits, first-seen kept (Q5)
+    for key in ["a", "a.go", "fmt Println"] {
+        assert_eq!(seen[0][key].0, seen[2][key].0, "id of {key}");
+        assert_eq!(
+            first_seen(2, key),
+            sha(1).to_string(),
+            "first_seen of {key}"
+        );
+    }
+    assert_eq!(first_seen(1, "c"), sha(2).to_string());
+    assert_eq!(
+        seen[0]["b"].0, seen[2]["b"].0,
+        "a returning key keeps its id"
+    );
+    assert_eq!(first_seen(2, "b"), sha(1).to_string());
+    assert_eq!(seen[2]["c"].3["path"], "a.go", "c moved at commit 3");
+    // replaying commit 2 (c in c.go) leaves every row as commit 3 left it (F1)
+    import(&p, commits[1].clone()).unwrap();
+    assert_eq!(rows(&p), seen[2], "a replay of a live commit writes no row");
+}
+
+#[test]
+fn a_self_parent_and_a_dangling_endpoint_are_refused_and_leave_nothing() {
+    let s = Scratch::new("refused");
+    let p = s.open();
+    let mut own = commits()[0].clone();
+    own.parent = Some(own.commit.clone());
+    let e = import(&p, own).unwrap_err();
+    assert!(refusal(&e).contains("self_parent"), "{}", refusal(&e));
+    let mut dangling = commits()[0].clone();
+    dangling
+        .edges
+        .push(edge("a", CodeRel::References, "nowhere"));
+    let e = import(&p, dangling.clone()).unwrap_err();
+    assert!(
+        refusal(&e).contains("unresolved_endpoint"),
+        "{}",
+        refusal(&e)
+    );
+    // the refused import rolled back whole: no row, no view, no repository binding
+    assert!(rows(&p).is_empty(), "no code row survives a refused import");
+    let statement = Statement {
+        view: ViewName::Code(dangling.commit.clone()),
+        sql: "SELECT present FROM code_node('x')".into(),
+        params: Vec::new(),
+    };
+    assert!(
+        p.query(&statement, &QueryLimits::default()).is_err(),
+        "no view"
+    );
+    let other = CodeLayerInput {
+        repo: "another-repo".into(),
+        ..commits()[0].clone()
+    };
+    import(&p, other).unwrap();
 }

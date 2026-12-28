@@ -19,7 +19,8 @@
 //! [`DEFINITION`] (file, definition and enclosing range, roles), [`OCCURRENCES`] and
 //! [`SNIPPET`], each in the one versioned encoding of this module ([`FACT_VERSION`], Wave 2
 //! 7.7: a change bumps it, no reader for an old one). An edge carries `Attr::weight` = the site
-//! count times 1e6 and `Attr::ts` = the time of the commit that introduced it with that weight.
+//! count times 1e6 and `Attr::ts` = 0: a layered and a standalone view of one commit agree, and
+//! a layer rewrites no unchanged edge.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -80,6 +81,12 @@ pub(crate) enum CodeRefused {
     LocalIdRange,
     /// A stored code fact this build does not read.
     FactFormat,
+    /// The input names its own commit as its parent.
+    SelfParent,
+    /// A node has more occurrences than one fact counts.
+    TooLarge,
+    /// A row edge on a per-commit relation: code relations exist only in code views.
+    PerCommitRel,
 }
 
 impl From<CodeRefused> for StoreError {
@@ -92,6 +99,9 @@ impl From<CodeRefused> for StoreError {
             CodeRefused::ParentChanged => "parent_changed",
             CodeRefused::LocalIdRange => "local_id_range",
             CodeRefused::FactFormat => "fact_format",
+            CodeRefused::SelfParent => "self_parent",
+            CodeRefused::TooLarge => "too_large",
+            CodeRefused::PerCommitRel => "per_commit_rel",
         })
     }
 }
@@ -188,8 +198,9 @@ impl CodeClass {
     /// Import `input` in the writer transaction `txn` (workspace `ws`, database file `db`):
     /// bind the project to the input's repository, upsert every node's row through `upsert`
     /// (keyed by kind and stable key), then publish `code@<commit>` over the parent's live view,
-    /// leaving the parent's chain as it was. A commit whose view is live is not published again
-    /// (its rows are still upserted); one marked `needs_reimport` is published afresh.
+    /// leaving the parent's chain as it was, with the input's meta stored for the view. A
+    /// commit whose view is live is a no-op (no row is written: a replay never moves a row
+    /// back); one marked `needs_reimport` is published afresh.
     ///
     /// # Errors
     /// [`CodeRefused`] by name; the upsert's, the budget's, the container's and SQLite's errors.
@@ -205,17 +216,23 @@ impl CodeClass {
         if catalog.container.is_none() {
             return Err(CodeRefused::NoContainer.into());
         }
+        if input.parent.as_ref() == Some(&input.commit) {
+            return Err(CodeRefused::SelfParent.into());
+        }
         bind_repository(txn.conn(), &input.repo)?;
-        let rids = upsert_rows(txn.conn(), ws, input, upsert)?;
         let view = ViewName::Code(input.commit.clone());
         if view_state(txn.conn(), &view)?.as_deref() == Some("live") {
             return Ok(());
         }
+        // a parent that is not imported (or not live) makes the commit a base
         let parent = match &input.parent {
-            Some(p) => Some(ViewName::Code(p.clone()))
-                .filter(|p| matches!(view_state(txn.conn(), p), Ok(Some(s)) if s == "live")),
+            Some(p) => {
+                let p = ViewName::Code(p.clone());
+                (view_state(txn.conn(), &p)?.as_deref() == Some("live")).then_some(p)
+            }
             None => None,
         };
+        let rids = upsert_rows(txn.conn(), ws, input, upsert)?;
         let maintenance = catalog.maintenance_budget();
         let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
         let reader =
@@ -227,11 +244,11 @@ impl CodeClass {
             let child = resolve(input, &rids, |rel| loaded.rel_id(rel))?;
             let chain = chain_ids(pin, tx, source)?;
             if parent.is_none() {
-                let records = base_records(&child, input.committed_at_ms);
+                let records = base_records(&child);
                 return Ok((ExtentClass::CodeBase, build_base(&records, 0), chain));
             }
             let graph = loaded.view(&budget)?;
-            let records = diff(&graph, &child, input.committed_at_ms, &budget)?;
+            let records = diff(&graph, &child, &budget)?;
             Ok((ExtentClass::CodeLayer, seal(&graph, &records), chain))
         })?;
         let conn = txn.conn();
@@ -255,10 +272,30 @@ impl CodeClass {
             )
             .sql()?;
         }
+        let meta: BTreeMap<&str, &str> = input
+            .meta
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let meta = serde_json::to_string(&meta).map_err(|e| StoreError::Backend {
+            source: BackendSource::new(e),
+        })?;
+        conn.execute(
+            "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![meta_key(&view), meta],
+        )
+        .sql()?;
         let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;
         txn.publish(extent, std::slice::from_ref(&view))?;
         Ok(())
     }
+}
+
+/// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts),
+/// a JSON object of text values.
+pub(crate) fn meta_key(view: &ViewName) -> String {
+    format!("code_meta:{view}")
 }
 
 fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
@@ -272,10 +309,13 @@ fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
 }
 
 /// Record the project's repository on its first code import; refuse another one.
+/// The value is stored as `repo:<repo>`, text whatever the repository id looks like (the
+/// column's affinity would read a numeric id back as an integer).
 fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
+    let repo = format!("repo:{repo}");
     conn.execute(
         "INSERT INTO cat_meta(key, value) VALUES ('code_repo', ?1) ON CONFLICT(key) DO NOTHING",
-        [repo],
+        [&repo],
     )
     .sql()?;
     let bound: String = conn
@@ -403,7 +443,7 @@ fn resolve(
         } else {
             let mut out = Vec::with_capacity(5 + n.occurrences.len() * 28);
             out.push(FACT_VERSION);
-            let count = u32::try_from(n.occurrences.len()).unwrap_or(u32::MAX);
+            let count = u32::try_from(n.occurrences.len()).map_err(|_| CodeRefused::TooLarge)?;
             out.extend_from_slice(&count.to_le_bytes());
             for o in &n.occurrences {
                 out.extend_from_slice(&id(&o.file)?.0.to_le_bytes());
@@ -436,7 +476,7 @@ fn resolve(
 }
 
 /// Every node, fact and edge of `child` added: a base's records.
-fn base_records(child: &Child, ts: i64) -> Records {
+fn base_records(child: &Child) -> Records {
     let mut r = Records::default();
     for n in &child.nodes {
         r.nodes.push(NodeOp {
@@ -460,7 +500,7 @@ fn base_records(child: &Child, ts: i64) -> Records {
             rel,
             dst,
             kind: OpKind::Add,
-            attr: Attr { weight, ts },
+            attr: Attr { weight, ts: 0 },
         });
     }
     r
@@ -470,7 +510,7 @@ fn base_records(child: &Child, ts: i64) -> Records {
 /// vanished node is removed (its edges and facts go with it), a cleared fact and a vanished
 /// edge between surviving nodes are removed, a new or changed one is added; an edge whose
 /// weight is unchanged keeps the parent's attributes.
-fn diff(parent: &View<'_>, child: &Child, ts: i64, budget: &QueryBudget) -> Result<Records> {
+fn diff(parent: &View<'_>, child: &Child, budget: &QueryBudget) -> Result<Records> {
     let mut r = Records::default();
     let present: HashSet<LocalId> = child.nodes.iter().map(|n| n.node).collect();
     for n in parent.nodes(budget) {
@@ -535,7 +575,7 @@ fn diff(parent: &View<'_>, child: &Child, ts: i64, budget: &QueryBudget) -> Resu
                 rel,
                 dst,
                 kind: OpKind::Add,
-                attr: Attr { weight, ts },
+                attr: Attr { weight, ts: 0 },
             });
         }
     }

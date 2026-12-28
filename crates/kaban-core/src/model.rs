@@ -1040,12 +1040,17 @@ pub struct CodeLayerInput {
     /// The parent commit whose view the layer goes over (`None`, or one not imported: a base).
     #[serde(with = "commit_text::option")]
     pub parent: Option<crate::CommitSha>,
-    /// The commit time in epoch milliseconds: the timestamp of the edges it introduces.
+    /// The commit time in epoch milliseconds (code edges carry no time: a layered and a
+    /// standalone view of the commit agree).
     pub committed_at_ms: i64,
     /// The nodes present at `commit`.
     pub nodes: Vec<CodeNode>,
     /// The edges present at `commit`.
     pub edges: Vec<CodeEdge>,
+    /// The view's meta (`(key, value)`, sorted by key): the producer's policy, coverage and
+    /// counts, read back at `code@<commit>` beside the store's import report.
+    #[serde(default)]
+    pub meta: Vec<(String, String)>,
 }
 
 /// The end-of-batch edge diff rule (engine-spec EN-E4; docs-ingest-spec D5 [A-3]; OWN-83
