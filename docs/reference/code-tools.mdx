@@ -115,6 +115,7 @@ Each failure is a fixed first sentence that never echoes a request value:
 | `ref_invalid` | target.ref is not a scip:, local: or file: ref |
 | `unknown_symbol` | no node matches the target in the resolved snapshot; then `did_you_mean: [...]` when there are same-named rows of other labels |
 | `ambiguous_symbol` | several nodes match the target; select by ref; then `candidates: [...]` and `candidates_total: <n>` |
+| `out_of_range` | the request exceeds the `<argument>` bound; narrow it (`<argument>` is the fixed bound name, `rows` or `depth`) |
 
 ## The `kaban://code-index` resource
 
