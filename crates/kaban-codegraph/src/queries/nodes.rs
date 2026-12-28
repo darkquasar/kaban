@@ -7,42 +7,6 @@
 //! A row's per-commit answer never reads the row's latest `path`: the file comes from the
 //! view's `code_node` fact. Exact-name lookups use the indexed `name` and `key` columns.
 
-/// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
-/// `(path, ref)` order from the page offset `?1`; `$filter` narrows the projected rows further
-/// (`c` is the node's `code_node` row, `TRUE` for none).
-macro_rules! node_rows {
-    ($source:literal, $filter:literal) => {
-        concat!(
-            "SELECT src.id, ",
-            "CASE WHEN s.id IS NOT NULL THEN 'symbol' WHEN l.id IS NOT NULL THEN 'local' ",
-            "ELSE 'file' END AS kind, ",
-            "coalesce(s.key, l.key, f.key) AS key, ",
-            "CASE WHEN s.id IS NOT NULL THEN s.label WHEN l.id IS NOT NULL THEN l.label ",
-            "ELSE 'File' END AS label, ",
-            "coalesce(s.name, l.name, f.name) AS name, s.signature, s.doc, ",
-            "coalesce(s.external, 0) AS external, f.id AS file_id, f.path AS path, ",
-            "c.def_start_line, c.def_start_col, c.def_end_line, c.def_end_col, ",
-            "c.enc_start_line, c.enc_start_col, c.enc_end_line, c.enc_end_col, ",
-            "c.raw, fc.language, c.is_test, sn.snippet, ",
-            "CASE WHEN s.id IS NOT NULL THEN 'scip:' || c.raw ",
-            "WHEN l.id IS NOT NULL THEN 'local:' || f.path || ':' || c.raw ",
-            "ELSE 'file:' || f.path END AS ref ",
-            "FROM (",
-            $source,
-            ") AS src ",
-            "JOIN code_node(src.id) AS c ",
-            "LEFT JOIN \"code:Symbol\" AS s ON s.id = src.id ",
-            "LEFT JOIN \"code:CodeLocal\" AS l ON l.id = src.id ",
-            "LEFT JOIN \"code:CodeFile\" AS f ON f.id = coalesce(c.file, src.id) ",
-            "LEFT JOIN code_node(coalesce(c.file, src.id)) AS fc ",
-            "LEFT JOIN code_snippet(src.id) AS sn ",
-            "WHERE c.present = 1 AND (",
-            $filter,
-            ") ORDER BY path, ref LIMIT -1 OFFSET ?1"
-        )
-    };
-}
-
 /// The symbol whose normalised key is `?2` and whose raw SCIP symbol at the view is `?3`
 /// (`node` for a `scip:` ref: the indexed key, then the view's exact raw).
 pub const NODE_BY_SCIP: &str = node_rows!(

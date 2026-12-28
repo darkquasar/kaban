@@ -23,13 +23,12 @@ use super::{KabanServer, gate_text, gated_resource, output_schema};
 /// The resolved snapshot's meta (stage1-spec G1-F18).
 pub(super) const CODE_INDEX_URI: &str = "kaban://code-index";
 
-/// Warm the code graph once the transport is up (backlog G6): resolve the current snapshot on
-/// the blocking pool so that admission (`PRAGMA quick_check` once per process and file
-/// generation, half a second on an 83 MB snapshot) and the head's `rev-list` are paid before
-/// the first `code_*` call, not by it. The lease is dropped at once (RG2-6); the provider's
-/// cache keeps the snapshot open. Nothing is created, nothing is logged but the outcome: one
-/// `info` line with the duration when a snapshot resolved, a `debug` line with the fixed class
-/// text when none did (no provider, no repository, no snapshot: the tools say the same later).
+/// Warm the code graph once the transport is up (backlog G6): resolve the current code view on
+/// the blocking pool so that the head's `rev-list` and the view's first read are paid before
+/// the first `code_*` call, not by it. The lease is dropped at once (RG2-6). Nothing is
+/// created, nothing is logged but the outcome: one `info` line with the duration when a view
+/// resolved, a `debug` line with the fixed class text when none did (no repository, no code
+/// view: the tools say the same later).
 pub(super) fn spawn_warmup(api: KabanApi) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let started = Instant::now();
@@ -67,7 +66,7 @@ impl KabanServer {
 #[tool_router(router = code_router, vis = "pub(super)")]
 impl KabanServer {
     #[tool(
-        description = "Implementers of an interface or type in the code-graph snapshot of the current commit: the target is exactly one of symbol (the normalised SCIP key), ref (an exact row ref), {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates to pick a ref from; an external trait or interface answers by name too, target_note.external true) or {path, line}; results are CodeNode cards sorted by path then ref (default 50, max 200, truncated flag), external implementers only with include_external.",
+        description = "Implementers of an interface or type in the code-graph snapshot of the current commit: the target is exactly one of symbol (the normalised SCIP key), ref (an exact row ref), {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates to pick a ref from; an external trait or interface answers by name too, target_note.external true) or {path, line}; results are CodeNode cards sorted by path then ref (default 50, max 1500, truncated flag), external implementers only with include_external.",
         output_schema = output_schema::<CodeListResponse>(),
         annotations(
             title = "Code implementers",
@@ -86,7 +85,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "Direct members (CONTAINS children) of a symbol or file in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates, never a merged list), {path, line} or path (the file node); labels keeps only members with those SCIP kind names (for example [\"Method\"]); results are CodeNode cards sorted by path then ref (default 50, max 200, truncated flag).",
+        description = "Direct members (CONTAINS children) of a symbol or file in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates, never a merged list), {path, line} or path (the file node); labels keeps only members with those SCIP kind names (for example [\"Method\"]); results are CodeNode cards sorted by path then ref (default 50, max 1500, truncated flag).",
         output_schema = output_schema::<CodeListResponse>(),
         annotations(
             title = "Code members",
@@ -121,7 +120,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "Reference sites of a symbol or file in the code-graph snapshot, grouped by enclosing node (a symbol, or the file node when the site has no enclosing symbol): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; sites in test files only with include_tests; groups come by path then ref with their sites in range order and SCIP SymbolRole names, and the limit counts sites (default 50, max 200, truncated flag).",
+        description = "Reference sites of a symbol or file in the code-graph snapshot, grouped by enclosing node (a symbol, or the file node when the site has no enclosing symbol): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; sites in test files only with include_tests; groups come by path then ref with their sites in range order and SCIP SymbolRole names, and the limit counts sites (default 50, max 1500, truncated flag).",
         output_schema = output_schema::<CodeReferencesResponse>(),
         annotations(
             title = "Code references",
@@ -140,7 +139,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "Tests linked to a symbol or file in the code-graph snapshot, in three labelled tiers (how): direct = the target's own TESTED_BY links (a symbol target takes the reference form, matched_by reference; a path target or file: ref the file's naming form, matched_by naming, heuristic true); via = the TESTED_BY links of the target's callers, one REFERENCES hop, the first 50 callers by path, each row naming its caller in via (tests reached only through a wrapper function); textual = only when direct and via are both empty, a heuristic (matched_by naming, heuristic true): test functions whose path or snippet spell every word of the target's name (black-box tests that spawn the binary for a CLI handler). The target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; rows are ranked by path then ref within their tier, tiers in order, then cut (default 50, max 200, truncated flag).",
+        description = "Tests linked to a symbol or file in the code-graph snapshot, in three labelled tiers (how): direct = the target's own TESTED_BY links (a symbol target takes the reference form, matched_by reference; a path target or file: ref the file's naming form, matched_by naming, heuristic true); via = the TESTED_BY links of the target's callers, one REFERENCES hop, the first 50 callers by path, each row naming its caller in via (tests reached only through a wrapper function); textual = only when direct and via are both empty, a heuristic (matched_by naming, heuristic true): test functions whose path or snippet spell every word of the target's name (black-box tests that spawn the binary for a CLI handler). The target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; rows are ranked by path then ref within their tier, tiers in order, then cut (default 50, max 1500, truncated flag).",
         output_schema = output_schema::<CodeTestsForResponse>(),
         annotations(
             title = "Code tests for",
@@ -159,7 +158,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "The neighbourhood of exactly one node in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); depth is 1 to 3 hops in both directions, edge_types keeps only those edge types (CONTAINS, DEFINED_IN, IMPLEMENTS, IMPLEMENTS_MEMBER, REFERENCES, TESTED_BY, TYPE_OF; empty keeps every type); document-local symbols (parameters and variables) are hidden and counted in locals_hidden unless include_locals; nodes come start first then by depth and ref, the limit cuts the nodes after the start (default 50, max 200), edges are kept when both ends survive, and truncated also reports the 200-per-hub and 500-total traversal bounds.",
+        description = "The neighbourhood of exactly one node in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); depth is 1 to 3 hops in both directions, edge_types keeps only those edge types (CONTAINS, DEFINED_IN, IMPLEMENTS, IMPLEMENTS_MEMBER, REFERENCES, TESTED_BY, TYPE_OF; empty keeps every type); document-local symbols (parameters and variables) are hidden and counted in locals_hidden unless include_locals; nodes come start first then by depth and ref, the limit cuts the nodes after the start (default 50, max 1500), edges are kept when both ends survive, and truncated also reports the 1500-per-hub and 1500-total traversal bounds.",
         output_schema = output_schema::<CodeNeighboursResponse>(),
         annotations(
             title = "Code neighbours",

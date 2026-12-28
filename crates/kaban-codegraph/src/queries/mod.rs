@@ -10,7 +10,52 @@
 //! A list is the complete candidate set (RV-7): a statement cut by the row ceiling is paged
 //! with its offset until a page is not cut.
 
+/// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
+/// `(path, ref)` order from the page offset `?1`; `$filter` narrows the projected rows further
+/// (`c` is the node's `code_node` row, `TRUE` for none); `$extra`, when given, appends
+/// columns of the source after the projection (`, src.<column>, ..`).
+macro_rules! node_rows {
+    ($source:literal, $filter:literal) => {
+        node_rows!($source, $filter, "")
+    };
+    ($source:literal, $filter:literal, $extra:literal) => {
+        concat!(
+            "SELECT src.id, ",
+            "CASE WHEN s.id IS NOT NULL THEN 'symbol' WHEN l.id IS NOT NULL THEN 'local' ",
+            "ELSE 'file' END AS kind, ",
+            "coalesce(s.key, l.key, f.key) AS key, ",
+            "CASE WHEN s.id IS NOT NULL THEN s.label WHEN l.id IS NOT NULL THEN l.label ",
+            "ELSE 'File' END AS label, ",
+            "coalesce(s.name, l.name, f.name) AS name, s.signature, s.doc, ",
+            "coalesce(s.external, 0) AS external, f.id AS file_id, f.path AS path, ",
+            "c.def_start_line, c.def_start_col, c.def_end_line, c.def_end_col, ",
+            "c.enc_start_line, c.enc_start_col, c.enc_end_line, c.enc_end_col, ",
+            "c.raw, fc.language, c.is_test, sn.snippet, ",
+            "CASE WHEN s.id IS NOT NULL THEN 'scip:' || c.raw ",
+            "WHEN l.id IS NOT NULL THEN 'local:' || f.path || ':' || c.raw ",
+            "ELSE 'file:' || f.path END AS ref",
+            $extra,
+            " ",
+            "FROM (",
+            $source,
+            ") AS src ",
+            "JOIN code_node(src.id) AS c ",
+            "LEFT JOIN \"code:Symbol\" AS s ON s.id = src.id ",
+            "LEFT JOIN \"code:CodeLocal\" AS l ON l.id = src.id ",
+            "LEFT JOIN \"code:CodeFile\" AS f ON f.id = coalesce(c.file, src.id) ",
+            "LEFT JOIN code_node(coalesce(c.file, src.id)) AS fc ",
+            "LEFT JOIN code_snippet(src.id) AS sn ",
+            "WHERE c.present = 1 AND (",
+            $filter,
+            ") ORDER BY path, ref LIMIT -1 OFFSET ?1"
+        )
+    };
+}
+
+pub mod edges;
+pub mod neighbours;
 pub mod nodes;
+pub mod references;
 
 use std::sync::Arc;
 
@@ -18,9 +63,9 @@ use kaban_core::{GraphStore, QueryLimits, RowSet, SqlValue, Statement, StoreErro
 
 use crate::error::ReadError;
 use crate::limits::Depth;
-use crate::provider::{IsolationTier, SnapshotRef};
 use crate::reader::{
-    CodeGraphReader, Meta, NeighbourGraph, NodeRow, ReferenceGroup, RowId, TestLink, TestsTarget,
+    CodeGraphReader, How, IsolationTier, MatchedBy, Meta, NeighbourGraph, NodeRow, ReferenceGroup,
+    RowId, SnapshotRef, TestLink, TestsTarget,
 };
 use crate::r#ref::{Ref, parse_ref};
 use crate::{EdgeType, NodeKind, Range};
@@ -125,8 +170,15 @@ impl SqliteCodeReader {
         )
     }
 
-    /// Every row of a `nodes::*` statement with `args` from `?2`, paged by its `?1` offset.
-    fn rows(&self, sql: &str, args: &[SqlValue]) -> Result<Vec<NodeRow>, ReadError> {
+    /// Every row of a statement with `args` from `?2`, paged by its `?1` offset, each read by
+    /// `read`; the flag says a bound inside the statement (an `expand` cap) cut it, a cut the
+    /// paging cannot recover.
+    fn page<T>(
+        &self,
+        sql: &str,
+        args: &[SqlValue],
+        read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
+    ) -> Result<(Vec<T>, bool), ReadError> {
         let mut out = Vec::new();
         loop {
             let offset = i64::try_from(out.len()).unwrap_or(i64::MAX);
@@ -134,11 +186,24 @@ impl SqliteCodeReader {
             params.extend_from_slice(args);
             let page = self.run(sql, params)?;
             for row in &page.rows {
-                out.push(node_row(row)?);
+                out.push(read(row)?);
             }
-            if !page.truncated || page.rows.is_empty() {
-                return Ok(out);
+            let full = page.rows.len() >= PAGE_ROWS as usize;
+            if !page.truncated || !full {
+                return Ok((out, page.truncated));
             }
+        }
+    }
+
+    /// Every row of a `node_rows!` statement with `args` from `?2`.
+    ///
+    /// # Errors
+    /// [`ReadError::OutOfRange`] (`rows`) when a bound inside the statement cut it: a one-step
+    /// walk reaching more than 1500 nodes is refused, never answered in part (RV-7).
+    fn rows(&self, sql: &str, args: &[SqlValue]) -> Result<Vec<NodeRow>, ReadError> {
+        match self.page(sql, args, node_row)? {
+            (_, true) => Err(ReadError::OutOfRange { argument: "rows" }),
+            (rows, false) => Ok(rows),
         }
     }
 
@@ -221,8 +286,15 @@ fn row_id(v: &SqlValue, column: &'static str) -> Result<RowId, ReadError> {
         .ok_or(ReadError::Malformed { column })
 }
 
-/// One row of a `nodes::*` projection (its column order).
+/// The cells of a `node_rows!` projection before its extra columns.
+const NODE_CELLS: usize = 23;
+
+/// One row of a `node_rows!` projection (its column order); extra columns after it are left
+/// to the caller.
 fn node_row(row: &[SqlValue]) -> Result<NodeRow, ReadError> {
+    let Some((row, _)) = row.split_at_checked(NODE_CELLS) else {
+        return Err(ReadError::Malformed { column: "row" });
+    };
     let [
         id,
         kind,
@@ -290,13 +362,6 @@ fn node_row(row: &[SqlValue]) -> Result<NodeRow, ReadError> {
 
 fn text_arg(s: &str) -> SqlValue {
     SqlValue::Text(s.to_owned())
-}
-
-/// What a method T17's later allocations turn into named statements answers until then.
-fn pending() -> ReadError {
-    ReadError::Malformed {
-        column: "pending_named_statement",
-    }
 }
 
 impl CodeGraphReader for SqliteCodeReader {
@@ -373,49 +438,100 @@ impl CodeGraphReader for SqliteCodeReader {
         Ok(out)
     }
 
-    fn implementers(
-        &self,
-        _id: &RowId,
-        _include_external: bool,
-    ) -> Result<Vec<NodeRow>, ReadError> {
-        Err(pending())
+    fn implementers(&self, id: &RowId, include_external: bool) -> Result<Vec<NodeRow>, ReadError> {
+        let mut rows = self.rows(edges::IMPLEMENTERS, &[text_arg(id.as_str())])?;
+        rows.retain(|r| include_external || !r.external);
+        Ok(rows)
     }
 
-    fn members(&self, _id: &RowId, _labels: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
-        Err(pending())
+    fn members(&self, id: &RowId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
+        let mut rows = self.rows(edges::MEMBERS, &[text_arg(id.as_str())])?;
+        rows.retain(|r| labelled(r, labels));
+        Ok(rows)
     }
 
-    fn file_members(&self, _file: &RowId, _labels: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
-        Err(pending())
+    fn file_members(&self, file: &RowId, labels: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
+        edges::file_members(self, file, labels)
     }
 
     fn references(
         &self,
-        _id: &RowId,
-        _include_tests: bool,
+        id: &RowId,
+        include_tests: bool,
     ) -> Result<Vec<ReferenceGroup>, ReadError> {
-        Err(pending())
+        references::references(self, id, include_tests)
     }
 
-    fn tests_for(&self, _target: &TestsTarget) -> Result<Vec<TestLink>, ReadError> {
-        Err(pending())
+    fn tests_for(&self, target: &TestsTarget) -> Result<Vec<TestLink>, ReadError> {
+        let (id, matched_by) = match target {
+            TestsTarget::Symbol(id) => (id, MatchedBy::Reference),
+            TestsTarget::File(id) => (id, MatchedBy::Naming),
+        };
+        let rows = self.rows(edges::TESTED_BY, &[text_arg(id.as_str())])?;
+        Ok(rows
+            .into_iter()
+            .map(|test| TestLink {
+                test,
+                matched_by,
+                heuristic: matched_by == MatchedBy::Naming,
+                how: How::Direct,
+                via: None,
+            })
+            .collect())
     }
 
-    fn tests_via(&self, _id: &RowId, _intermediates: usize) -> Result<Vec<TestLink>, ReadError> {
-        Err(pending())
+    fn tests_via(&self, id: &RowId, intermediates: usize) -> Result<Vec<TestLink>, ReadError> {
+        let callers = self.rows(edges::CALLERS, &[text_arg(id.as_str())])?;
+        let mut links = Vec::new();
+        for caller in callers.into_iter().take(intermediates) {
+            for mut link in self.tests_for(&TestsTarget::Symbol(caller.id.clone()))? {
+                link.how = How::Via;
+                link.via = Some(caller.clone());
+                links.push(link);
+            }
+        }
+        Ok(links)
     }
 
-    fn tests_textual(&self, _words: &[&str]) -> Result<Vec<TestLink>, ReadError> {
-        Err(pending())
+    fn tests_textual(&self, words: &[&str]) -> Result<Vec<TestLink>, ReadError> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+        let mut rows = self.rows(edges::TEST_CALLABLES, &[])?;
+        rows.retain(|r| {
+            let text = format!(
+                "{} {}",
+                r.path.as_deref().unwrap_or_default(),
+                r.snippet.as_deref().unwrap_or_default()
+            )
+            .to_ascii_lowercase();
+            words.iter().all(|w| text.contains(w.as_str()))
+        });
+        Ok(rows
+            .into_iter()
+            .map(|test| TestLink {
+                test,
+                matched_by: MatchedBy::Naming,
+                heuristic: true,
+                how: How::Textual,
+                via: None,
+            })
+            .collect())
     }
 
     fn neighbours_with(
         &self,
-        _id: &RowId,
-        _depth: Depth,
-        _edge_types: &[EdgeType],
-        _include_locals: bool,
+        id: &RowId,
+        depth: Depth,
+        edge_types: &[EdgeType],
+        include_locals: bool,
     ) -> Result<NeighbourGraph, ReadError> {
-        Err(pending())
+        neighbours::neighbours(self, id, depth, edge_types, include_locals)
     }
+}
+
+/// Whether `row`'s label is one of `labels` (any label when empty).
+fn labelled(row: &NodeRow, labels: &[&str]) -> bool {
+    labels.is_empty() || labels.contains(&row.label.as_str())
 }

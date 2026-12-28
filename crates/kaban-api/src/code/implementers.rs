@@ -33,6 +33,7 @@ impl KabanApi {
             return Err(CodeError::SelectorInvalid.into());
         }
         let inputs = ranking::RankInputs::checked(current_path)?;
+        ranking::check_limit(req.limit)?;
         let resolved = self.resolve_current()?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
