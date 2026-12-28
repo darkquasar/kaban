@@ -590,27 +590,33 @@ fn the_import_report_lists_new_rekeyed_and_removed_keys_without_locals() {
     };
     let one = vec![
         file("a.go"),
+        file("b.go"),
         sym("old f", "f", 1),
         sym("h", "h", 5),
+        sym("d one", "d", 7),
         local(2),
     ];
-    // f moves (a new key of the same kind, name and label), g is new, h and the local go
+    // f moves (a new key of the same kind, name and label), g and c.go are new; `d one` and
+    // its two successors share a name and label (ambiguous: no pair); h, b.go and the local go
     let two = vec![
         file("a.go"),
+        file("c.go"),
         sym("new f", "f", 1),
         sym("g", "g", 9),
+        sym("d two", "d", 7),
+        sym("d three", "d", 8),
         local(3),
     ];
     import(&p, input(1, one)).unwrap();
     import(&p, input(2, two)).unwrap();
     let base = meta(&p, &sha(1));
     assert_eq!(
-        base["import:new"], "3",
+        base["import:new"], "5",
         "a base reports its keys as new: {base}"
     );
     assert_eq!(base["import:rekeyed"], "0", "{base}");
     assert_eq!(
-        base["import:new_keys"], r#"["a.go","old f","h"]"#,
+        base["import:new_keys"], r#"["a.go","b.go","old f","h","d one"]"#,
         "a base lists its new keys, locals excluded: {base}"
     );
     assert_eq!(base["import:rekeyed_keys"], "[]", "{base}");
@@ -624,16 +630,19 @@ fn the_import_report_lists_new_rekeyed_and_removed_keys_without_locals() {
         "the producer's meta is kept: {base}"
     );
     let layer = meta(&p, &sha(2));
-    assert_eq!(layer["import:new"], "1", "{layer}");
-    assert_eq!(layer["import:new_keys"], r#"["g"]"#, "{layer}");
+    assert_eq!(layer["import:new"], "4", "{layer}");
+    assert_eq!(
+        layer["import:new_keys"], r#"["c.go","d two","d three","g"]"#,
+        "files are new, never paired; an ambiguous group is new: {layer}"
+    );
     assert_eq!(layer["import:rekeyed"], "1", "{layer}");
     assert_eq!(
         layer["import:rekeyed_keys"], r#"[["old f","new f"]]"#,
         "{layer}"
     );
     assert_eq!(
-        layer["import:removed"], "1",
-        "locals are not counted: {layer}"
+        layer["import:removed"], "3",
+        "h, b.go and `d one`; locals are not counted: {layer}"
     );
     assert_eq!(layer["policy_version"], "test", "{layer}");
 }

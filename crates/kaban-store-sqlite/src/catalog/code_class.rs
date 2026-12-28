@@ -14,12 +14,13 @@
 //!     => P's chain unchanged in the writer txn, else refused
 //!     => cat_view code@C (parent P) = P's chain + the new extent, published in this commit
 //!     => cat_meta code_meta:C = the producer's meta + the import report (COD-04: new,
-//!        rekeyed and removed keys from the records, locals excluded)
+//!        rekeyed and removed keys from the records, a removed symbol's name and label from
+//!        P's SYMBOL fact, locals excluded)
 //! ```
 //!
 //! Mapping, fixed here: a node's local id is its row's `rid` (PC-1), as on `main`. Facts:
-//! [`DEFINITION`] (file, definition and enclosing range, roles), [`OCCURRENCES`] and
-//! [`SNIPPET`], each in the one versioned encoding of this module ([`FACT_VERSION`], Wave 2
+//! [`DEFINITION`] (file, definition and enclosing range, roles), [`OCCURRENCES`], [`SNIPPET`]
+//! and [`SYMBOL`] (a symbol's name and label), each in the one versioned encoding of this module ([`FACT_VERSION`], Wave 2
 //! 7.7: a change bumps it, no reader for an old one). An edge carries `Attr::weight` = the site
 //! count times 1e6 and `Attr::ts` = 0 in storage: a layered and a standalone view of one commit
 //! agree, and a layer rewrites no unchanged edge. A query reads a code edge's time as its view's
@@ -54,14 +55,17 @@ use crate::sql_error::SqlResultExt;
 pub(crate) const CLASSES: &[ExtentClass] = &[ExtentClass::CodeLayer, ExtentClass::CodeBase];
 
 /// The version byte every code fact starts with.
-const FACT_VERSION: u8 = 1;
+const FACT_VERSION: u8 = 2;
 /// Fact key: the defining file, the definition and enclosing ranges and the roles.
 pub(crate) const DEFINITION: u8 = 1;
 /// Fact key: the occurrences.
 pub(crate) const OCCURRENCES: u8 = 2;
 /// Fact key: the snippet.
 pub(crate) const SNIPPET: u8 = 3;
-const FACT_KEYS: [u8; 3] = [DEFINITION, OCCURRENCES, SNIPPET];
+/// Fact key: a symbol's name and label (files and locals have none), what the import report
+/// pairs a removed symbol by at a later child.
+const SYMBOL: u8 = 4;
+const FACT_KEYS: [u8; 4] = [DEFINITION, OCCURRENCES, SNIPPET, SYMBOL];
 
 /// The code graph's class.
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,6 +96,9 @@ pub(crate) enum CodeRefused {
     PerCommitRel,
     /// A producer meta key under the import report's reserved `import:` prefix.
     ReservedMeta,
+    /// The parent view predates this build's fact format (a removed symbol has no
+    /// [`SYMBOL`] fact): re-import it.
+    Reimport,
 }
 
 impl From<CodeRefused> for StoreError {
@@ -108,6 +115,7 @@ impl From<CodeRefused> for StoreError {
             CodeRefused::TooLarge => "too_large",
             CodeRefused::PerCommitRel => "per_commit_rel",
             CodeRefused::ReservedMeta => "reserved_meta_key",
+            CodeRefused::Reimport => "parent_needs_reimport",
         })
     }
 }
@@ -219,6 +227,34 @@ pub(crate) fn decode_snippet(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(text).map_err(|_| CodeRefused::FactFormat.into())
 }
 
+/// A [`SYMBOL`] fact: the name's length, the name, the label.
+fn encode_symbol(name: &str, label: &str) -> Result<Vec<u8>> {
+    let len = u32::try_from(name.len()).map_err(|_| CodeRefused::TooLarge)?;
+    let mut out = Vec::with_capacity(5 + name.len() + label.len());
+    out.push(FACT_VERSION);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(label.as_bytes());
+    Ok(out)
+}
+
+/// Decode a [`SYMBOL`] fact: the name and the label.
+///
+/// # Errors
+/// [`CodeRefused::FactFormat`] for another version, a short fact or text that is not UTF-8.
+fn decode_symbol(bytes: &[u8]) -> Result<(&str, &str)> {
+    let [FACT_VERSION, rest @ ..] = bytes else {
+        return Err(CodeRefused::FactFormat.into());
+    };
+    let (len, text) = rest.split_at_checked(4).ok_or(CodeRefused::FactFormat)?;
+    let len = usize::try_from(word(len, 0)).map_err(|_| CodeRefused::FactFormat)?;
+    let (name, label) = text.split_at_checked(len).ok_or(CodeRefused::FactFormat)?;
+    match (std::str::from_utf8(name), std::str::from_utf8(label)) {
+        (Ok(name), Ok(label)) => Ok((name, label)),
+        _ => Err(CodeRefused::FactFormat.into()),
+    }
+}
+
 /// The little-endian word at `at` (0 past the end: callers check the length first).
 fn word(bytes: &[u8], at: usize) -> u32 {
     bytes
@@ -248,15 +284,15 @@ fn put_range(out: &mut Vec<u8>, r: Option<CodeRange>) {
 /// One node of the input in local ids, with its three facts encoded.
 struct Resolved {
     node: LocalId,
-    facts: [Option<Vec<u8>>; 3],
+    facts: [Option<Vec<u8>>; 4],
 }
 
-/// A removed node's stored row: what its report entry names.
+/// A removed node: its row's kind and stable key, and a symbol's name and label at the
+/// parent view.
 struct Prior {
     kind: String,
     key: String,
-    name: String,
-    label: Option<String>,
+    symbol: Option<(String, String)>,
 }
 
 /// The input in local ids: what `code@C` holds.
@@ -313,7 +349,6 @@ impl CodeClass {
         };
         let maintenance = catalog.maintenance_budget();
         let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
-        let (rids, _rids) = upsert_rows(txn.conn(), ws, input, upsert, &budget)?;
         let reader =
             Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).sql()?;
         let (class, bytes, chain, (report, mut lease)) =
@@ -321,40 +356,61 @@ impl CodeClass {
                 // a view not yet published loads empty: its relation dictionary serves a base
                 let source = parent.as_ref().unwrap_or(&view);
                 let loaded = load_view(tx, pin, source, CLASSES, &budget)?;
+                let graph = parent.as_ref().map(|_| loaded.view(&budget)).transpose()?;
+                // the snapshot predates the rows written here
+                let in_parent = |n: LocalId| graph.as_ref().is_some_and(|g| g.contains(n));
+                let (rids, _rids) = upsert_rows(txn.conn(), ws, input, upsert, in_parent, &budget)?;
                 let child = resolve(input, &rids, |rel| loaded.rel_id(rel))?;
                 let chain = chain_ids(pin, tx, source)?;
-                if parent.is_none() {
+                let Some(graph) = graph else {
                     let records = base_records(&child);
-                    let report = report(input, &rids, None, |_| Ok(None), &budget)?;
+                    let report = report(input, &rids, None, |_, _| Ok(None), &budget)?;
                     return Ok((
                         ExtentClass::CodeBase,
                         build_base(&records, 0),
                         chain,
                         report,
                     ));
-                }
-                let graph = loaded.view(&budget)?;
+                };
                 let records = diff(&graph, &child, &budget)?;
-                // the snapshot predates this import's rows: a removed node's row as stored
+                // a removed node's kind and key from its row (both fixed per row), a symbol's
+                // name and label from the parent view (a row holds only its latest ones)
                 let mut stmt = tx
                     .prepare(
-                        "SELECT kind, dup_key, coalesce(json_extract(props, '$.name'), dup_key),
-                                json_extract(props, '$.label') FROM node
+                        "SELECT kind, dup_key FROM node
                          WHERE rid = ?1 AND workspace_id = ?2 AND dup_key IS NOT NULL
                            AND lifecycle <> 'purged'",
                     )
                     .sql()?;
-                let removed = |node: LocalId| {
-                    stmt.query_row(rusqlite::params![node.0, ws], |r| {
-                        Ok(Prior {
-                            kind: r.get(0)?,
-                            key: r.get(1)?,
-                            name: r.get(2)?,
-                            label: r.get(3)?,
-                        })
-                    })
-                    .optional()
-                    .sql()
+                let symbol = CodeKind::Symbol.stored();
+                let removed = |node: LocalId, lease: &mut BudgetLease| {
+                    let mut rows = stmt.query(rusqlite::params![node.0, ws]).sql()?;
+                    let Some(r) = rows.next().sql()? else {
+                        return Ok(None);
+                    };
+                    let text = |i: usize| -> Result<&str> {
+                        r.get_ref(i)
+                            .sql()?
+                            .as_str()
+                            .map_err(|e| StoreError::Backend {
+                                source: BackendSource::new(e),
+                            })
+                    };
+                    let (kind, key) = (text(0)?, text(1)?);
+                    let named = if kind == symbol {
+                        let fact = graph.fact(node, SYMBOL).ok_or(CodeRefused::Reimport)?;
+                        Some(decode_symbol(fact)?)
+                    } else {
+                        None
+                    };
+                    // charged before the copies
+                    let named_len = named.map_or(0, |(n, l)| n.len() + l.len());
+                    grow(lease, kind.len() + key.len() + named_len)?;
+                    Ok(Some(Prior {
+                        kind: kind.to_owned(),
+                        key: key.to_owned(),
+                        symbol: named.map(|(n, l)| (n.to_owned(), l.to_owned())),
+                    }))
                 };
                 let report = report(input, &rids, Some(&records), removed, &budget)?;
                 Ok((
@@ -396,7 +452,7 @@ impl CodeClass {
             .collect();
         let text = meta
             .iter()
-            .map(|(k, v)| k.len() + v.len() + 6)
+            .map(|(k, v)| escaped(k) + escaped(v) + 6)
             .sum::<usize>()
             + 2;
         let meta = json(text, &mut lease, |out| serde_json::to_writer(out, &meta))?;
@@ -456,24 +512,25 @@ pub(crate) fn view_info<T>(
 }
 
 /// The import report (COD-04), locals excluded: the keys new at the commit and the rekeyed
-/// pairs (a removed key and a new key of one kind, name and label, each the only one of that
-/// triple among the removed and the new), then the other removed keys by count. A base (no
-/// imported parent) reports every key as new, in input order, and none rekeyed
-/// (`import:new_keys`, `import:rekeyed_keys`: JSON arrays). A removed node's kind, name and
-/// label come from `removed_row` (one call per removed node); the report's maps and JSON are
-/// charged on `budget`, and the returned lease holds the report's charge.
+/// pairs (a removed and a new symbol of one name and label, each the only one with them among
+/// the removed and the new; a file is new or removed, never paired), then the other removed
+/// keys by count. A base (no imported parent) reports every key as new, in input order, and
+/// none rekeyed (`import:new_keys`, `import:rekeyed_keys`: JSON arrays). A removed node comes
+/// from `removed_row` (one call per removed node, charging its copy on the lease it gets); the
+/// report's maps and JSON are charged on `budget` before they are allocated, and the returned
+/// lease holds the report's charge.
 fn report<'a>(
     input: &'a CodeLayerInput,
     rids: &HashMap<&'a str, LocalId>,
     records: Option<&Records>,
-    mut removed_row: impl FnMut(LocalId) -> Result<Option<Prior>>,
+    mut removed_row: impl FnMut(LocalId, &mut BudgetLease) -> Result<Option<Prior>>,
     budget: &QueryBudget,
 ) -> Result<(Vec<(String, String)>, BudgetLease)> {
-    /// A key's kind, name and label.
-    type Triple<'a> = (&'a str, &'a str, Option<&'a str>);
-    /// A key list's JSON length before escapes: quotes and a comma per key, the brackets.
+    /// A key's kind, and a symbol's name and label.
+    type Group<'a> = (&'a str, Option<(&'a str, &'a str)>);
+    /// A key list's JSON length: each escaped key, its quotes and a comma, the brackets.
     fn listed<'k>(keys: impl Iterator<Item = &'k str>) -> usize {
-        keys.map(|k| k.len() + 3).sum::<usize>() + 2
+        keys.map(|k| escaped(k) + 3).sum::<usize>() + 2
     }
     let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
     let mut lease = budget.reserve(0)?;
@@ -516,30 +573,35 @@ fn report<'a>(
     let mut gone = Vec::with_capacity(removals);
     for op in records.nodes.iter().filter(|op| op.kind == OpKind::Remove) {
         budget.check()?;
-        if let Some(p) = removed_row(op.node)? {
-            let held = p.kind.len() + p.key.len() + p.name.len();
-            grow(&mut lease, held + p.label.as_ref().map_or(0, String::len))?;
+        if let Some(p) = removed_row(op.node, &mut lease)? {
             gone.push(p);
         }
     }
-    let mut added: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
-    let mut removed: BTreeMap<Triple<'_>, Vec<&str>> = BTreeMap::new();
+    let mut added: BTreeMap<Group<'_>, Vec<&str>> = BTreeMap::new();
+    let mut removed: BTreeMap<Group<'_>, Vec<&str>> = BTreeMap::new();
     let local = CodeKind::Local.stored();
     for op in records.nodes.iter().filter(|op| op.kind == OpKind::Add) {
         if let Some(n) = by_rid.get(&op.node).filter(|n| n.kind != CodeKind::Local) {
-            let triple = (n.kind.stored(), n.name.as_str(), Some(n.label.as_str()));
-            added.entry(triple).or_default().push(&n.key);
+            let symbol =
+                (n.kind == CodeKind::Symbol).then_some((n.name.as_str(), n.label.as_str()));
+            added
+                .entry((n.kind.stored(), symbol))
+                .or_default()
+                .push(&n.key);
         }
     }
     for p in gone.iter().filter(|p| p.kind != local) {
-        let triple = (p.kind.as_str(), p.name.as_str(), p.label.as_deref());
-        removed.entry(triple).or_default().push(&p.key);
+        let symbol = p.symbol.as_ref().map(|(n, l)| (n.as_str(), l.as_str()));
+        removed
+            .entry((p.kind.as_str(), symbol))
+            .or_default()
+            .push(&p.key);
     }
     let mut new_keys = Vec::new();
     let mut rekeyed = Vec::new();
-    for (triple, keys) in &added {
-        match (keys.as_slice(), removed.get(triple).map(Vec::as_slice)) {
-            ([new], Some([old])) => rekeyed.push([*old, *new]),
+    for (group, keys) in &added {
+        match (keys.as_slice(), removed.get(group).map(Vec::as_slice)) {
+            ([new], Some([old])) if group.1.is_some() => rekeyed.push([*old, *new]),
             _ => new_keys.extend(keys.iter().copied()),
         }
     }
@@ -576,8 +638,20 @@ fn grow(lease: &mut BudgetLease, bytes: usize) -> Result<()> {
         })
 }
 
-/// The JSON `write` produces, charged on `lease`: `estimate` bytes before it is written, any
-/// escapes past it after.
+/// The length of `s` as JSON string content: `serde_json`'s escapes (`\"`, `\\`, the short
+/// control escapes, `\u00XX` for the other control characters) counted.
+fn escaped(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The JSON `write` produces, charged on `lease` by capacity before it is allocated
+/// (`estimate`, the escaped length's bound), any growth past it after.
 fn json(
     estimate: usize,
     lease: &mut BudgetLease,
@@ -588,7 +662,7 @@ fn json(
     write(&mut out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
     })?;
-    grow(lease, out.len().saturating_sub(estimate))?;
+    grow(lease, out.capacity().saturating_sub(estimate))?;
     // serde_json writes UTF-8
     String::from_utf8(out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
@@ -629,39 +703,46 @@ fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
 }
 
 /// Upsert every node's row: an existing row of the same kind and stable key keeps its id and
-/// its first-seen commit, a new key gets a fresh id. Returns the local id of every key, the map
-/// charged on `budget`.
+/// its first-seen commit, a new key gets a fresh id. Of several rows of a key, the one in the
+/// parent view (`in_parent`) wins, else the lowest row id: a sibling's row would remove and
+/// re-add the parent's node. Returns the local id of every key, the map charged on `budget`.
 fn upsert_rows<'a>(
     conn: &Connection,
     ws: &str,
     input: &'a CodeLayerInput,
     upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
+    in_parent: impl Fn(LocalId) -> bool,
     budget: &QueryBudget,
 ) -> Result<(HashMap<&'a str, LocalId>, BudgetLease)> {
     let lease = budget.reserve(u64::try_from(input.nodes.len() * 32).unwrap_or(u64::MAX))?;
-    // an active row first (the partial dup_key index), then an archived or tombstoned one
+    // the active rows (the partial dup_key index), then the archived or tombstoned ones
     let mut known = conn
         .prepare(
-            "SELECT id, json_extract(props, '$.first_seen') FROM node
+            "SELECT rid, id, json_extract(props, '$.first_seen') FROM node
              WHERE workspace_id = ?1 AND dup_key = ?2 AND kind = ?3 AND lifecycle = 'active'
              UNION ALL
-             SELECT id, json_extract(props, '$.first_seen') FROM node
+             SELECT rid, id, json_extract(props, '$.first_seen') FROM node
              WHERE kind = ?3 AND lifecycle IN ('archived', 'tombstoned') AND workspace_id = ?1
-               AND dup_key = ?2
-             LIMIT 1",
+               AND dup_key = ?2",
         )
         .sql()?;
     let mut rids = HashMap::with_capacity(input.nodes.len());
     for node in &input.nodes {
         budget.check()?;
-        let found: Option<(String, Option<String>)> = known
-            .query_row(rusqlite::params![ws, node.key, node.kind.stored()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
+        let mut found: Option<((bool, i64), String, Option<String>)> = None;
+        let mut rows = known
+            .query(rusqlite::params![ws, node.key, node.kind.stored()])
             .sql()?;
+        while let Some(r) = rows.next().sql()? {
+            let rid: i64 = r.get(0).sql()?;
+            let rank = (!local(rid).is_ok_and(&in_parent), rid);
+            if found.as_ref().is_none_or(|(best, _, _)| rank < *best) {
+                found = Some((rank, r.get(1).sql()?, r.get(2).sql()?));
+            }
+        }
+        drop(rows);
         let (id, first_seen) = match found {
-            Some((id, first)) => (
+            Some((_, id, first)) => (
                 NodeId::parse(&id).map_err(|e| StoreError::Backend {
                     source: BackendSource::new(e),
                 })?,
@@ -758,9 +839,12 @@ fn resolve(
             out.extend_from_slice(s.as_bytes());
             out
         });
+        let symbol = (n.kind == CodeKind::Symbol)
+            .then(|| encode_symbol(&n.name, &n.label))
+            .transpose()?;
         nodes.push(Resolved {
             node: id(&n.key)?,
-            facts: [Some(definition.encode()), occurrences, snippet],
+            facts: [Some(definition.encode()), occurrences, snippet, symbol],
         });
     }
     let mut edges = BTreeMap::new();
@@ -1223,6 +1307,186 @@ mod tests {
             .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
             .unwrap_err();
         assert!(matches!(err, StoreError::BudgetExceeded(_)), "{err}");
+    }
+
+    /// Symbol `key` named `name` with `label`, defined at line `def`.
+    fn described(key: &str, name: &str, label: &str, def: u32) -> CodeNode {
+        CodeNode {
+            name: name.into(),
+            label: label.into(),
+            ..node(key, CodeKind::Symbol, Some(def))
+        }
+    }
+
+    /// Commit `i` over `parent`: the file and `symbols`, no edges.
+    fn symbols(i: u8, parent: Option<u8>, symbols: Vec<CodeNode>) -> CodeLayerInput {
+        let mut input = commit(i, parent, &[]);
+        input.nodes.extend(symbols);
+        input
+    }
+
+    fn import(store: &SqliteStore, input: CodeLayerInput) -> Result<()> {
+        let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+        batch.code_layer = Some(input);
+        store.apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))?;
+        Ok(())
+    }
+
+    /// The import report of `code@<commit i>` as stored (a query's value limit would refuse
+    /// a long one): its new keys, rekeyed count, rekeyed pairs and removed count.
+    fn report_of(store: &SqliteStore, i: u8) -> [String; 4] {
+        let meta: String = store
+            .lock()
+            .query_row(
+                "SELECT value FROM cat_meta WHERE key = ?1",
+                [meta_key(&ViewName::Code(sha(i)))],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        ["new_keys", "rekeyed", "rekeyed_keys", "removed"]
+            .map(|k| meta[format!("import:{k}")].as_str().unwrap().to_owned())
+    }
+
+    /// P = c3 (over c2 over c1) holds `old` labelled A and `x`; `x` gets a second, active
+    /// row; the sibling c4 relabels `old` B (its row now says B) and P replays live; then c5 replaces `old` by `new` labelled A and c6 by
+    /// `new` labelled B, both over P.
+    fn rekeyed_over_a_relabelled_parent(name: &str, folded: bool) {
+        let dir =
+            std::env::temp_dir().join(format!("kaban-code-rekey-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = Fixture {
+            store: open(&dir, fold_cfg()),
+            dir: Scratch(dir),
+        };
+        let at = |i: u8, parent: Option<u8>, key: &str, label: &str| {
+            symbols(
+                i,
+                parent,
+                vec![
+                    described(key, "f", label, 1),
+                    described("x", "x", "Function", 3 + u32::from(i)),
+                ],
+            )
+        };
+        import(&f.store, at(1, None, "old", "A")).unwrap();
+        import(&f.store, at(2, Some(1), "old", "A")).unwrap();
+        import(&f.store, at(3, Some(2), "old", "A")).unwrap();
+        if folded {
+            f.store.compact().unwrap();
+            assert_eq!(chain(&f.store, 3).len(), 1, "P folded to one extent");
+        }
+        // P's row of `x` archived and another active row of its key (a sibling's): P's stays
+        // (a raw connection: the store's writer refuses a commit it did not open)
+        let raw = Connection::open(f.dir.0.join("kaban.db")).unwrap();
+        crate::stamp::bind(&raw, &kaban_core::ActorId::default()).unwrap();
+        raw.execute_batch(&format!(
+            "UPDATE node SET lifecycle = 'archived' WHERE dup_key = 'x';
+                 INSERT INTO node(id, kind, text, created_at, updated_at, workspace_id, props,
+                                  content_hash, dup_key)
+                 SELECT '{}', kind, text, created_at, updated_at, workspace_id, props,
+                        content_hash || '-sibling', dup_key FROM node WHERE dup_key = 'x';",
+            NodeId::new()
+        ))
+        .unwrap();
+        import(&f.store, at(4, Some(3), "old", "B")).unwrap();
+        import(&f.store, at(3, Some(2), "old", "A")).unwrap();
+        import(&f.store, at(5, Some(3), "new", "A")).unwrap();
+        import(&f.store, at(6, Some(3), "new", "B")).unwrap();
+        assert_eq!(
+            report_of(&f.store, 5),
+            ["[]", "1", r#"[["old","new"]]"#, "0"].map(String::from),
+            "P's `old` is labelled A: one rekey"
+        );
+        assert_eq!(
+            report_of(&f.store, 6),
+            [r#"["new"]"#, "0", "[]", "1"].map(String::from),
+            "P's `old` is labelled A, `new` B: one new, one removed, no pair"
+        );
+    }
+
+    #[test]
+    fn a_rekey_pairs_against_the_parent_view_not_a_sibling_relabelled_row() {
+        rekeyed_over_a_relabelled_parent("layered", false);
+    }
+
+    #[test]
+    fn a_rekey_pairs_against_a_folded_parent_view() {
+        rekeyed_over_a_relabelled_parent("folded", true);
+    }
+
+    /// The rows, the catalog meta and the views, as text.
+    fn stored(store: &SqliteStore) -> Vec<String> {
+        let conn = store.lock();
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT rid || id || kind || dup_key || props || lifecycle FROM node ORDER BY rid",
+            "SELECT key || value FROM cat_meta ORDER BY key",
+            "SELECT name || coalesce(parent, '') || state FROM cat_view ORDER BY name",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            out.extend(
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(std::result::Result::unwrap),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn a_layer_whose_escaped_report_passes_the_memory_refuses_and_a_retry_reports_it() {
+        let dir = std::env::temp_dir().join(format!("kaban-code-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = |mib: u64| CatalogCfg {
+            maintenance_memory_mib: mib,
+            ..CatalogCfg::default()
+        };
+        let f = Fixture {
+            store: open(&dir, cfg(16)),
+            dir: Scratch(dir),
+        };
+        import(
+            &f.store,
+            symbols(1, None, vec![described("old", "f", "A", 1)]),
+        )
+        .unwrap();
+        // three keys of 1 Mi control characters: 3 MiB raw, six times that escaped
+        let long = |p: &str| format!("{p}{}", "\u{1}".repeat(1 << 20));
+        let child = || {
+            symbols(
+                2,
+                Some(1),
+                vec![
+                    described(&long("n"), "f", "A", 1),
+                    described(&long("b"), "g2", "A", 2),
+                    described(&long("a"), "g1", "A", 3),
+                ],
+            )
+        };
+        let before = stored(&f.store);
+        let err = import(&f.store, child()).unwrap_err();
+        assert!(matches!(err, StoreError::BudgetExceeded(_)), "{err}");
+        assert_eq!(stored(&f.store), before, "rows, meta and views unchanged");
+        let child_view = format!("code@{}", sha(2));
+        assert!(
+            !before.iter().any(|v| v.starts_with(&child_view)),
+            "no child view"
+        );
+        let f = f.reopen(cfg(256));
+        import(&f.store, child()).unwrap();
+        let escaped = |p: &str| format!("{p}{}", r"\u0001".repeat(1 << 20));
+        assert_eq!(
+            report_of(&f.store, 2),
+            [
+                format!(r#"["{}","{}"]"#, escaped("a"), escaped("b")),
+                "1".into(),
+                format!(r#"[["old","{}"]]"#, escaped("n")),
+                "0".into(),
+            ]
+        );
     }
 
     #[test]
