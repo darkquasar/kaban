@@ -379,14 +379,7 @@ impl IndexClass for GraphClass {
         if extents.len() < 2 || chain.get(..extents.len()) != Some(extents) {
             return Ok(None);
         }
-        let opened = read::Opened::open(pin, extents, budget)?;
-        let _engine = reserve_engine(budget, opened.records())?;
-        let empty = PreparedSediment::empty();
-        let view = opened.view(&empty, budget)?;
-        budget.check()?;
-        let base = fold(&view, &[]);
-        budget.check()?;
-        Ok(Some(base))
+        fold_run(pin, extents, budget).map(Some)
     }
 
     /// `extent` rewritten without the purged `rids` (explicit omission, amendment 7.8) when it
@@ -490,6 +483,24 @@ impl From<GraphRefused> for StoreError {
             source: BackendSource::new(e),
         }
     }
+}
+
+/// The run `extents` (oldest first, starting at a base) folded into one base: the merged
+/// view exactly, with no sediment. The fold's working set is reserved on `budget` before it
+/// runs ([`ENGINE_BYTES_PER_RECORD`] per record of the extents). The graph's and the code
+/// graph's folds share it.
+///
+/// # Errors
+/// The budget's, the container's and the graph's errors.
+pub(crate) fn fold_run(pin: &Pin, extents: &[ExtentRef], budget: &QueryBudget) -> Result<Vec<u8>> {
+    let opened = read::Opened::open(pin, extents, budget)?;
+    let _engine = reserve_engine(budget, opened.records())?;
+    let empty = PreparedSediment::empty();
+    let view = opened.view(&empty, budget)?;
+    budget.check()?;
+    let base = fold(&view, &[]);
+    budget.check()?;
+    Ok(base)
 }
 
 /// `e` as the store's error; a budget refusal is the store's own

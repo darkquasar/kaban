@@ -42,7 +42,7 @@ use super::Catalog;
 use super::capture::BatchChanges;
 use super::class::{ExtentClass, IndexClass};
 use super::commit::{Stage, Txn};
-use super::graph_class::{graph_error, load_view};
+use super::graph_class::{fold_run, graph_error, load_view};
 use super::pin::Pin;
 use super::pins::MaintenanceHold;
 use super::tables::{ExtentId, ExtentRef, SedimentRow, uint};
@@ -725,13 +725,19 @@ impl IndexClass for CodeClass {
         Ok(None)
     }
     /// Folds nothing yet (the depth and ratio policy comes with the fold work).
+    /// A code view's run from its base folded into one base (the merged view, exactly);
+    /// `None` for a run that does not start at a base (a layer is never folded alone).
+    /// Compaction chooses the run (`fold_view`: from the base, by the depth and ratio policy).
     fn fold(
         &self,
-        _pin: &Pin,
-        _extents: &[ExtentRef],
-        _budget: &QueryBudget,
+        pin: &Pin,
+        extents: &[ExtentRef],
+        budget: &QueryBudget,
     ) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        if extents.len() < 2 || extents[0].class != ExtentClass::CodeBase {
+            return Ok(None);
+        }
+        fold_run(pin, extents, budget).map(Some)
     }
     /// Purges nothing yet (the purge work folds the views holding a purged rid).
     fn purge(
@@ -746,5 +752,287 @@ impl IndexClass for CodeClass {
     /// Rebuilds nothing yet (the rebuild work marks code views `needs_reimport`).
     fn rebuild(&self, _catalog: &Catalog, _rows: &mut Connection) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Folding code views (COD-03): a folded view answers as the merged view it replaces, a
+    //! fold starts at the view's base whatever other views share, an extent another view
+    //! holds stays live, and a reader pinned before the fold keeps its graph.
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test assertions
+
+    use kaban_core::config::CatalogCfg;
+    use kaban_core::{
+        Actor, CodeEdge, CodeOccurrence, CodeRel, CommitSha, IngestStore, MemoryStore, QueryLimits,
+        SqlValue, Statement, WorkspaceId, WriteBatch, WriteCtx,
+    };
+
+    use super::*;
+    use crate::SqliteStore;
+
+    fn sha(i: u8) -> CommitSha {
+        format!("{:040x}", u128::from(i) + 0xf01d).parse().unwrap()
+    }
+
+    fn range(l: u32) -> CodeRange {
+        CodeRange {
+            sl: l,
+            sc: 0,
+            el: l + 1,
+            ec: 1,
+        }
+    }
+
+    fn node(key: &str, kind: CodeKind, def: Option<u32>) -> CodeNode {
+        let file = (kind != CodeKind::File).then(|| "a.go".to_owned());
+        CodeNode {
+            key: key.into(),
+            kind,
+            name: key.into(),
+            label: "Function".into(),
+            path: Some("a.go".into()),
+            signature: None,
+            doc: None,
+            external: false,
+            file: file.clone(),
+            def: def.map(range),
+            enclosing: def.map(range),
+            roles: 1,
+            occurrences: file
+                .zip(def)
+                .map(|(f, l)| CodeOccurrence {
+                    file: f,
+                    range: range(l),
+                    roles: 1,
+                    enclosing: None,
+                })
+                .into_iter()
+                .collect(),
+            snippet: def.map(|l| format!("{key} at {l}")),
+        }
+    }
+
+    /// Commit `i` over `parent`: the file and the symbols `(key, definition line)`, each
+    /// contained in the file and referencing the next.
+    fn commit(i: u8, parent: Option<u8>, symbols: &[(&str, Option<u32>)]) -> CodeLayerInput {
+        let mut nodes = vec![node("a.go", CodeKind::File, None)];
+        let mut edges = Vec::new();
+        for (at, &(key, def)) in symbols.iter().enumerate() {
+            nodes.push(node(key, CodeKind::Symbol, def));
+            edges.push(CodeEdge {
+                src: "a.go".into(),
+                rel: CodeRel::Contains,
+                dst: key.into(),
+                weight: 1,
+            });
+            if let Some(&(next, _)) = symbols.get(at + 1) {
+                edges.push(CodeEdge {
+                    src: key.into(),
+                    rel: CodeRel::References,
+                    dst: next.into(),
+                    weight: u32::from(i),
+                });
+            }
+        }
+        CodeLayerInput {
+            repo: "fold-repo".into(),
+            commit: sha(i),
+            parent: parent.map(sha),
+            committed_at_ms: 1_700_000_000_000 + i64::from(i),
+            nodes,
+            edges,
+            meta: vec![("commit".into(), i.to_string())],
+        }
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        store: SqliteStore,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// c1 <- c2 <- c3 <- c4 and the fork c2 <- c5, folding at depth 2: c3, c4 and c5 each hold
+    /// a base and a layer other views share under their own deltas.
+    fn fixture(name: &str) -> Fixture {
+        let dir =
+            std::env::temp_dir().join(format!("kaban-code-fold-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = CatalogCfg {
+            fold_depth: 2,
+            fold_delta_ratio: 1000.0,
+            view_retention: 100,
+            ..CatalogCfg::default()
+        };
+        let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))
+            .unwrap()
+            .with_catalog_config(cfg)
+            .unwrap();
+        let commits = [
+            commit(1, None, &[("s1", Some(1)), ("s2", Some(5))]),
+            // s2 vanishes, s3 arrives, s1 moves
+            commit(2, Some(1), &[("s1", Some(2)), ("s3", Some(9))]),
+            // s2 returns, s1 loses its ranges, occurrences and snippet
+            commit(
+                3,
+                Some(2),
+                &[("s1", None), ("s3", Some(9)), ("s2", Some(6))],
+            ),
+            commit(4, Some(3), &[("s3", Some(8)), ("s2", Some(6))]),
+            commit(5, Some(2), &[("s1", Some(2)), ("s4", Some(3))]),
+        ];
+        for input in commits {
+            let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+            batch.code_layer = Some(input);
+            store
+                .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+                .unwrap();
+        }
+        Fixture { dir, store }
+    }
+
+    const LIVE: [u8; 5] = [1, 2, 3, 4, 5];
+
+    /// Every code function's and `expand`'s answer at each live view, for every code row.
+    fn answers(store: &SqliteStore) -> Vec<Vec<Vec<SqlValue>>> {
+        let ids: Vec<String> = {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM node WHERE kind IN (?1, ?2) ORDER BY id")
+                .unwrap();
+            stmt.query_map([CodeKind::Symbol.stored(), CodeKind::File.stored()], |r| {
+                r.get(0)
+            })
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+        };
+        let mut out = Vec::new();
+        for i in LIVE {
+            let view = ViewName::Code(sha(i));
+            let ask = |sql: &str, params: Vec<SqlValue>| {
+                let statement = Statement {
+                    view: view.clone(),
+                    sql: sql.into(),
+                    params,
+                };
+                store
+                    .query(&statement, &QueryLimits::default())
+                    .unwrap_or_else(|e| panic!("{sql} at {view}: {e}"))
+                    .rows
+            };
+            out.push(ask("SELECT meta FROM code_meta()", Vec::new()));
+            out.push(ask(
+                "SELECT id FROM code_nodes_in_file('a.go') ORDER BY id",
+                Vec::new(),
+            ));
+            for id in &ids {
+                let p = || vec![SqlValue::Text(id.clone())];
+                out.push(ask("SELECT * FROM code_node(?1)", p()));
+                out.push(ask("SELECT * FROM code_occurrences(?1)", p()));
+                out.push(ask("SELECT * FROM code_snippet(?1)", p()));
+                out.push(ask(
+                    "SELECT id, kind, from_id, rel FROM expand(?1, 'code:CONTAINS,code:REFERENCES', 2, 100) ORDER BY 1, 2, 3, 4",
+                    p(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// `view`'s chain as (extent id, class), and whether each extent is dead.
+    fn chain(store: &SqliteStore, i: u8) -> Vec<(i64, String, bool)> {
+        let conn = store.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.id, e.class, e.dead_since IS NOT NULL FROM cat_view_extent v
+                 JOIN cat_extent e ON e.id = v.extent_id WHERE v.view = ?1 ORDER BY v.position",
+            )
+            .unwrap();
+        stmt.query_map([format!("code@{}", sha(i))], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect()
+    }
+
+    fn dead(store: &SqliteStore, id: i64) -> bool {
+        store
+            .lock()
+            .query_row(
+                "SELECT dead_since IS NOT NULL FROM cat_extent WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_folded_code_view_answers_as_the_merged_view_and_keeps_held_extents() {
+        let f = fixture("fold");
+        let merged = answers(&f.store);
+        let before: Vec<_> = (1..=5).map(|i| chain(&f.store, i)).collect();
+        assert_eq!(before[3].len(), 4, "c4: a base and three layers");
+        f.store.compact().unwrap();
+        assert_eq!(answers(&f.store), merged, "folded = merged at every view");
+        // c3, c4 and the fork c5 are one base each; c1 and c2 keep their chains
+        for i in [3, 4, 5] {
+            let c = chain(&f.store, i);
+            assert_eq!(c.len(), 1, "c{i} folded to one extent: {c:?}");
+            assert!(!c[0].2, "c{i}'s base is live");
+        }
+        assert_eq!(chain(&f.store, 1), before[0]);
+        assert_eq!(chain(&f.store, 2), before[1]);
+        // the base and layer c1 and c2 hold stay live; the layers no view holds any more die
+        // (c3's layer only once c4 switched too)
+        for (id, _, _) in &before[1] {
+            assert!(!dead(&f.store, *id), "extent {id} another view holds");
+        }
+        for (id, _, _) in before[3][2..].iter().chain(&before[4][2..]) {
+            assert!(dead(&f.store, *id), "extent {id} no view holds");
+        }
+    }
+
+    #[test]
+    fn a_reader_pinned_before_a_fold_keeps_its_graph() {
+        let f = fixture("pinned");
+        let view = ViewName::Code(sha(4));
+        let budget = QueryBudget::new(64 << 20, None);
+        let nodes = |pin: &Pin| {
+            let conn = f.store.lock();
+            let tx = conn.unchecked_transaction().unwrap();
+            let loaded = load_view(&tx, pin, &view, CLASSES, &budget).unwrap();
+            let graph = loaded.view(&budget).unwrap();
+            graph
+                .nodes(&budget)
+                .map(|n| {
+                    let n = n.unwrap();
+                    (n, graph.fact(n, DEFINITION).map(<[u8]>::to_vec))
+                })
+                .collect::<Vec<_>>()
+        };
+        let pin = {
+            let conn = f.store.lock();
+            f.store
+                .catalog()
+                .pin(&conn, &budget, &[(view.clone(), CLASSES)])
+                .unwrap()
+        };
+        let held = nodes(&pin);
+        assert_ne!(held, Vec::new(), "the pinned view holds nodes");
+        f.store.compact().unwrap();
+        assert_eq!(chain(&f.store, 4).len(), 1, "c4 folded under the pin");
+        assert_eq!(
+            nodes(&pin),
+            held,
+            "the pinned reader's graph after the fold"
+        );
     }
 }

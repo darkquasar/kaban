@@ -324,6 +324,17 @@ impl Catalog {
                     )
                     .sql()?;
             }
+            // a replaced extent that no view holds after the switches is dead now (a code
+            // fold retires nothing explicitly: other views may still hold its inputs)
+            for id in views.iter().flat_map(|v| &v.replaced) {
+                txn.conn()
+                    .execute(
+                        "UPDATE cat_extent SET dead_since = ?1 WHERE id = ?2 AND dead_since IS NULL
+                           AND NOT EXISTS (SELECT 1 FROM cat_view_extent WHERE extent_id = ?2)",
+                        rusqlite::params![g, sql_int(id.0).sql()?],
+                    )
+                    .sql()?;
+            }
             for seq in &sediment_consumed {
                 let marked = txn
                     .conn()
@@ -558,7 +569,7 @@ impl Catalog {
     ///   maintenance hold (shared) => pin every view
     ///   per class: seal  main's pending rows once seal_due(rows, seal_ops) (rows: n, n/2 .. 1)
     ///              fold  a view's class run past fold_depth or the delta ratio
-    ///                    (the newest k of its unshared run: k, k/2 .. 2)
+    ///                    (the newest k of its unshared run, a code view's oldest k: k, k/2 .. 2)
     ///   each unit: claim => merge under its budget => append => publish (one ViewSwitch)
     ///   => retention (views past view_retention: needs_reimport, their extents retire)
     ///   => reclaim => bounded incremental vacuum => checkpoint tick once its interval elapsed
@@ -810,8 +821,8 @@ impl Catalog {
     }
 
     /// Fold `class`'s run in `view` once its layers reach the fold depth or outweigh the base
-    /// by the delta ratio: the newest k extents of the run no other view holds, k halving on
-    /// each budget refusal down to two.
+    /// by the delta ratio: the newest k extents of the run no other view holds (for a code view,
+    /// the oldest k from its base), k halving on each budget refusal down to two.
     fn fold_view(
         &self,
         conn: &Mutex<Connection>,
@@ -846,7 +857,15 @@ impl Catalog {
                 .iter()
                 .any(|v| !std::ptr::eq(v.as_ref(), view) && v.chain().contains(e))
         };
-        let first = own.iter().rposition(|e| shared(e)).map_or(0, |p| p + 1);
+        // A code view folds from its base, whatever other views share (a shared base under
+        // private deltas folds too): it switches alone, and a replaced extent dies once no view
+        // holds it (`publish`). Another class folds the newest run no other view holds.
+        let from_base = own[0].class == ExtentClass::CodeBase;
+        let first = if from_base {
+            0
+        } else {
+            own.iter().rposition(|e| shared(e)).map_or(0, |p| p + 1)
+        };
         let run = &own[first..];
         if run.len() < 2 {
             return Ok(());
@@ -855,10 +874,16 @@ impl Catalog {
         let mut k = run.len();
         let mut refused = false;
         loop {
+            // a retry from the base keeps the base: the oldest k
+            let part = if from_base {
+                &run[..k]
+            } else {
+                &run[run.len() - k..]
+            };
             let unit = Unit {
                 class,
                 kind: WorkKind::Fold,
-                extents: run[run.len() - k..].iter().map(|e| (*e).clone()).collect(),
+                extents: part.iter().map(|e| (*e).clone()).collect(),
                 rows: Vec::new(),
             };
             let ids: Vec<ExtentId> = unit.extents.iter().map(|e| e.id).collect();
@@ -874,7 +899,7 @@ impl Catalog {
                             replaced: ids.clone(),
                             added: vec![0],
                         }],
-                        retired: ids.clone(),
+                        retired: if from_base { Vec::new() } else { ids.clone() },
                         sediment: Vec::new(),
                     }))
             })?;
