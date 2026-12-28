@@ -69,7 +69,7 @@ const NAMESPACES: [&str; 3] = ["Package", "Module", "Namespace"];
 /// The top-level symbols of `file` (G3): its symbols with no other symbol of the file whose
 /// enclosing range holds their definition (and whose definition does not), and no
 /// `CONTAINS` parent in the file without an enclosing range but a namespace; in definition
-/// range order.
+/// range order. A `CONTAINS` walk cut by its cap is [`ReadError::OutOfRange`] (`rows`).
 pub(super) fn file_members(
     reader: &SqliteCodeReader,
     file: &RowId,
@@ -81,10 +81,14 @@ pub(super) fn file_members(
         .into_iter()
         .filter(|r| r.kind == NodeKind::Symbol)
         .collect();
-    let (contains, _) = reader.page(FILE_CONTAINS, &args, |row| match row {
+    let (contains, cut) = reader.page(FILE_CONTAINS, &args, |row| match row {
         [from, to, ..] => Ok((text(from), text(to))),
         _ => Err(ReadError::Malformed { column: "row" }),
     })?;
+    // an edge the walk left out could hide a nested member as top-level: refused (RV-7)
+    if cut {
+        return Err(ReadError::OutOfRange { argument: "rows" });
+    }
     let contains: HashSet<(String, String)> = contains
         .into_iter()
         .filter_map(|(from, to)| Some((from?, to?)))
