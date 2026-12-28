@@ -83,6 +83,18 @@ impl Guard {
             .ok_or_else(|| super::refused("model", "missing model"))
     }
 
+    /// Refuses rewritten SQL that names this guard's private prefix: only the stored
+    /// projections may supply it.
+    pub(super) fn admit(&self, sql: &str, budget: &QueryBudget) -> Result<()> {
+        if contains_identifier(sql.as_bytes(), self.private.as_bytes(), budget)? {
+            return Err(super::refused(
+                "GRAPH_TABLE",
+                "the rewrite names a private object",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn user<T>(&self, f: impl FnOnce() -> T) -> T {
         self.during(USER, f)
     }

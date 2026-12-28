@@ -3,6 +3,7 @@ mod declarations;
 mod functions;
 mod guard;
 mod model;
+mod pattern;
 
 use crate::SqliteStore;
 use functions::Payload;
@@ -118,10 +119,6 @@ fn execute(
     if s.sql.as_bytes().contains(&0) {
         return Err(refused("statement", "embedded NUL"));
     }
-    // The pattern hook (T15 replaces this refusal with its rewrite).
-    if names_word(&s.sql, "graph_table") {
-        return Err(refused("GRAPH_TABLE", "patterns are not delivered yet"));
-    }
     functions::register(&conn).map_err(|_| refused("model", "cannot register functions"))?;
     let guard = Guard::install(&mut conn, &s.sql, budget)?;
     let result = store.catalog().with_snapshot(&conn, budget, |tx, pin| {
@@ -136,6 +133,11 @@ fn execute(
             return Err(refused("database", "database identity changed"));
         }
         let model = guard.install_model(tx, budget)?;
+        // GRAPH_TABLE clauses lower to plain SQL over this statement's own model and view.
+        let (sql, _rewritten) = pattern::rewrite(&s.sql, model, &s.view, budget)?;
+        if let std::borrow::Cow::Owned(sql) = &sql {
+            guard.admit(sql, budget)?;
+        }
         let payload = Payload::new(tx, pin, &s.view, store, &guard, model, limits.value_bytes)?;
         let plan = |name, input: &kaban_vtab::PlanInput<'_>, _: &QueryBudget| {
             Ok(payload.plan(name, input))
@@ -171,7 +173,7 @@ fn execute(
                 let length = rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH;
                 let public_limit = i32::try_from(limits.value_bytes).unwrap_or(i32::MAX);
                 let catalog_limit = conn.set_limit(length, public_limit).map_err(error)?;
-                let mut batch = Batch::new(tx, &s.sql);
+                let mut batch = Batch::new(tx, &sql);
                 let mut stmt = batch
                     .next()
                     .map_err(error)?
@@ -215,18 +217,6 @@ fn execute(
     result.map(|(rows, _storage)| rows)
 }
 
-/// Whether `sql` holds `word` (ASCII, any case) as a whole identifier-like token.
-fn names_word(sql: &str, word: &str) -> bool {
-    let (sql, word) = (sql.as_bytes(), word.as_bytes());
-    let part_of_name = |b: Option<&u8>| {
-        b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$' || !b.is_ascii())
-    };
-    sql.windows(word.len()).enumerate().any(|(at, part)| {
-        part.eq_ignore_ascii_case(word)
-            && !part_of_name(at.checked_sub(1).and_then(|before| sql.get(before)))
-            && !part_of_name(sql.get(at + word.len()))
-    })
-}
 fn check_size(v: ValueRef<'_>, limits: &QueryLimits) -> Result<usize> {
     let size = match v {
         ValueRef::Text(s) | ValueRef::Blob(s) => s.len(),
