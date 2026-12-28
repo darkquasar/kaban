@@ -122,6 +122,18 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 /// The service over `catalog`, bound to `repo_root`, with a git deadline no loaded host misses.
 fn service(catalog: Arc<Recorder>, repo_root: Option<&Path>) -> KabanApi {
+    service_with(
+        catalog,
+        repo_root,
+        GitRunner {
+            timeout: Duration::from_secs(10),
+            ..GitRunner::default()
+        },
+    )
+}
+
+/// [`service`] running `git` as given.
+fn service_with(catalog: Arc<Recorder>, repo_root: Option<&Path>, git: GitRunner) -> KabanApi {
     let store = Arc::new(SqliteStore::open_memory().unwrap());
     let signer = store.signer();
     let config = ApiConfig {
@@ -129,10 +141,7 @@ fn service(catalog: Arc<Recorder>, repo_root: Option<&Path>) -> KabanApi {
         ..ApiConfig::default()
     };
     KabanApi::with_config(store, kaban_policy::Policy::empty(), signer, config)
-        .with_git(GitRunner {
-            timeout: Duration::from_secs(10),
-            ..GitRunner::default()
-        })
+        .with_git(git)
         .with_catalog(catalog)
 }
 
@@ -172,5 +181,47 @@ fn compaction_keeps_the_git_live_commits_and_skips_retention_when_the_refs_canno
         let report = service(Arc::clone(&catalog), root).compact().unwrap();
         assert!(report.retention_skipped.is_some(), "{root:?}: {report:?}");
         assert_eq!(catalog.0.lock().unwrap().pop(), Some(None), "{root:?}");
+    }
+}
+
+#[test]
+fn an_incomplete_worktree_enumeration_skips_retention() {
+    let scratch = common::Scratch::new("kaban-git-live", "incomplete");
+    let sha = "1111111111111111111111111111111111111111";
+    // a record without its `HEAD`, one without its `worktree` line, and no record at all: each
+    // is an enumeration git did not finish, never a smaller live set
+    let listings = [
+        format!("worktree /a\nHEAD {sha}\nbranch refs/heads/main\n\nworktree /b\ndetached\n"),
+        format!("worktree /a\nHEAD {sha}\n\nHEAD {sha}\n"),
+        String::new(),
+    ];
+    for (i, listing) in listings.iter().enumerate() {
+        let wrapper = scratch.0.join(format!("git-{i}.sh"));
+        // `$6` is the subcommand after `--no-pager -C <root> -c core.fsmonitor=false`
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \"$6\" in\n  for-each-ref) echo '{sha} ' ;;\n  worktree) printf '{listing}' ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let git = GitRunner {
+            program: wrapper,
+            timeout: Duration::from_secs(10),
+        };
+        let catalog = Arc::new(Recorder::default());
+        let report = service_with(Arc::clone(&catalog), Some(&scratch.0), git)
+            .compact()
+            .unwrap();
+        assert!(
+            report.retention_skipped.is_some(),
+            "{listing:?}: {report:?}"
+        );
+        assert_eq!(catalog.0.lock().unwrap().pop(), Some(None), "{listing:?}");
     }
 }
