@@ -203,6 +203,16 @@ impl SqliteStore {
         let ws = batch.workspace_id.clone();
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
+            // the outbox head before the batch, read only when code rows follow its body
+            let before: i64 = match &code {
+                Some(_) => txn
+                    .conn()
+                    .query_row("SELECT COALESCE(max(seq), 0) FROM changes", [], |r| {
+                        r.get(0)
+                    })
+                    .sql()?,
+                None => 0,
+            };
             let mut report = self.apply_batch_body(txn.conn(), batch)?;
             if report.stale_source == 0 {
                 if let Some(code) = &code {
@@ -221,6 +231,17 @@ impl SqliteStore {
                         },
                         hold,
                     )?;
+                    // the code rows' changes join the batch's outbox range
+                    let (first, last): (Option<i64>, Option<i64>) = txn
+                        .conn()
+                        .query_row(
+                            "SELECT min(seq), max(seq) FROM changes WHERE seq > ?",
+                            [before],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .sql()?;
+                    report.outbox_first_seq = first.and_then(|v| u64::try_from(v).ok());
+                    report.outbox_last_seq = last.and_then(|v| u64::try_from(v).ok());
                 }
                 crate::changelog::record_terminal(txn.conn(), ctx)?;
             }
