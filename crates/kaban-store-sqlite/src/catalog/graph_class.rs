@@ -487,14 +487,18 @@ impl From<GraphRefused> for StoreError {
 
 /// The run `extents` (oldest first, starting at a base) folded into one base: the merged
 /// view exactly, with no sediment. The fold's working set is reserved on `budget` before it
-/// runs ([`ENGINE_BYTES_PER_RECORD`] per record of the extents). The graph's and the code
-/// graph's folds share it.
+/// runs: [`ENGINE_BYTES_PER_RECORD`] per record of the extents, and their length twice, since a
+/// fact's payload is copied into a section buffer and then into the output. The graph's and
+/// the code graph's folds share it.
 ///
 /// # Errors
 /// The budget's, the container's and the graph's errors.
 pub(crate) fn fold_run(pin: &Pin, extents: &[ExtentRef], budget: &QueryBudget) -> Result<Vec<u8>> {
     let opened = read::Opened::open(pin, extents, budget)?;
     let _engine = reserve_engine(budget, opened.records())?;
+    let _payload = budget
+        .reserve(opened.bytes().saturating_mul(2))
+        .map_err(budget_exceeded)?;
     let empty = PreparedSediment::empty();
     let view = opened.view(&empty, budget)?;
     budget.check()?;

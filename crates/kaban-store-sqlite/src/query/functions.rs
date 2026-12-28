@@ -16,7 +16,7 @@ use kaban_vtab::{
     Arg, ColumnDef, ColumnKind, ConstraintOp, ExecutionPayload, FnError, Plan, PlanInput,
     QueryConnection, Scan, Value,
 };
-use rusqlite::{ErrorCode, OptionalExtension, Transaction, types::ValueRef};
+use rusqlite::{ErrorCode, OptionalExtension, Transaction, limits::Limit, types::ValueRef};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -438,6 +438,8 @@ pub(super) struct Payload<'a, 'conn> {
     graph: OnceCell<graph_class::LoadedView<'a>>,
     /// The largest value a statement may produce (QRY-06): a body above it is not decoded.
     value_bytes: u64,
+    /// The catalog's SQLite length limit, read before the public one (`value_bytes`) is set.
+    catalog_length: i32,
     uses_search: Cell<bool>,
     uses_graph: Cell<bool>,
     /// Each `search(q, k)` ranking this statement computed, kept for its point lookups.
@@ -486,6 +488,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .sql()?;
+        let catalog_length = tx.limit(Limit::SQLITE_LIMIT_LENGTH).sql()?;
         Ok(Self {
             tx,
             pin,
@@ -498,6 +501,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             text: OnceCell::new(),
             graph: OnceCell::new(),
             value_bytes: u64::from(value_bytes),
+            catalog_length,
             uses_search: Cell::new(false),
             uses_graph: Cell::new(false),
             ranked: RefCell::new(Vec::new()),
@@ -902,12 +906,20 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                         // the window moves by that time
                         let at = match self.view {
                             ViewName::Code(_) => self
-                                .guard
-                                .id_lookup(|| code_class::view_info(self.tx, self.view))?
-                                .map_or(0, |(at, _)| at),
+                                .internal(|| {
+                                    code_class::view_info(self.tx, self.view, |at, _| Ok(at))
+                                })?
+                                .unwrap_or(0),
                             _ => 0,
                         };
-                        let window = (a.window.0.saturating_sub(at), a.window.1.saturating_sub(at));
+                        // bounds are checked as given: a reversed window goes through unshifted
+                        // (saturation could equalise it) and is refused as such
+                        let (since, until) = a.window;
+                        let window = if since > until {
+                            a.window
+                        } else {
+                            (since.saturating_sub(at), until.saturating_sub(at))
+                        };
                         g::time_window_expand(v, &src, rels, window, caps, budget)
                     }
                     _ => g::closure(v, &src, rels, caps, budget),
@@ -1075,7 +1087,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         }
         if name == "code_meta" {
             let key = code_class::meta_key(self.view);
-            return Ok(Data::Body(self.guard.id_lookup(|| {
+            return Ok(Data::Body(self.internal(|| {
                 self.value(
                     "SELECT value FROM main.cat_meta WHERE key = ?1",
                     &key,
@@ -1091,9 +1103,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         let rows = super::code_functions::rows(
             name,
             args,
-            |path| {
-                self.guard
-                    .id_lookup(|| super::code_functions::file_rid(self.tx, self.view, path))
+            |path, viewed| {
+                self.internal(|| super::code_functions::file_rid(self.tx, self.view, path, viewed))
             },
             &view,
             |id| self.node(graph, id, "n", budget),
@@ -1122,6 +1133,15 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             }
         };
         Ok(Data::Table(table))
+    }
+    /// `f`, the fixed lookup of a code view's internal keys, under the catalog's length limit:
+    /// `value_bytes` bounds what a statement returns (the caller checks it), not those keys.
+    fn internal<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let length = Limit::SQLITE_LIMIT_LENGTH;
+        let public = self.tx.set_limit(length, self.catalog_length).sql()?;
+        let out = self.guard.id_lookup(f);
+        self.tx.set_limit(length, public).sql()?;
+        out
     }
     /// The present nodes the comma-separated `NodeId`s of `argument` name; others are left out.
     fn nodes(

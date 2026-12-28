@@ -19,7 +19,7 @@
 //! ```
 //!
 //! A path names the file row of the workspace that imported the view (`view_info`), and every
-//! row is charged on the statement's budget before it is kept. Lines are 0-based as stored and
+//! row's allocation is charged on the statement's budget before it grows. Lines are 0-based as stored and
 //! a range is end-exclusive: `[sl:sc, el:ec)` touches `sl..=el` when `ec > 0`, else `sl..el`;
 //! an inverted line interval touches nothing.
 
@@ -157,7 +157,7 @@ pub(super) enum Rows<'v> {
 pub(super) fn rows<'v>(
     name: &str,
     args: &[Value],
-    file: impl Fn(&str) -> Result<Option<LocalId>>,
+    file: impl Fn(&str, &dyn Fn(LocalId) -> bool) -> Result<Option<LocalId>>,
     graph: &'v View<'_>,
     node: impl Fn(&str) -> Result<Option<LocalId>>,
     local: impl Fn(LocalId) -> Result<bool>,
@@ -181,15 +181,14 @@ pub(super) fn rows<'v>(
         }
         ("code_nodes_in_file", [Value::Text(path)]) => {
             let mut out = Vec::new();
-            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+            let Some(file) = file(path, &|f| graph.contains(f))? else {
                 return Ok(Rows::Facts(out, lease));
             };
             for n in graph.nodes(budget) {
                 let n = n.map_err(graph_error)?;
                 let d = definition(graph, n)?;
                 if d.file == Some(file) && n != file {
-                    super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
-                    out.push(row(Out::Node(n), d));
+                    push(&mut out, row(Out::Node(n), d), &mut lease)?;
                 }
             }
             Ok(Rows::Facts(out, lease))
@@ -200,7 +199,7 @@ pub(super) fn rows<'v>(
         ) => {
             let enclosing = name == "code_nodes_enclosing";
             let mut out = Vec::new();
-            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+            let Some(file) = file(path, &|f| graph.contains(f))? else {
                 return Ok(Rows::Facts(out, lease));
             };
             let mut spans = Vec::new();
@@ -214,27 +213,22 @@ pub(super) fn rows<'v>(
                 if d.file != Some(file) || n == file || (enclosing && local(n)?) {
                     continue;
                 }
-                super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
-                spans.push(span);
-                out.push(row(Out::Node(n), d));
+                push(&mut spans, span, &mut lease)?;
+                push(&mut out, row(Out::Node(n), d), &mut lease)?;
             }
             if enclosing {
                 // a span holding another candidate's is its parent: dropped
-                let parent: Vec<bool> = spans
-                    .iter()
-                    .map(|s| spans.iter().any(|o| o != s && holds(*s, *o)))
-                    .collect();
-                out = out
-                    .into_iter()
-                    .zip(parent)
-                    .filter_map(|(r, parent)| (!parent).then_some(r))
-                    .collect();
+                let mut at = spans.iter();
+                out.retain(|_| {
+                    at.next()
+                        .is_some_and(|s| !spans.iter().any(|o| o != s && holds(*s, *o)))
+                });
             }
             Ok(Rows::Facts(out, lease))
         }
         ("code_occurrences_in_file", [Value::Text(path)]) => {
             let mut out = Vec::new();
-            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+            let Some(file) = file(path, &|f| graph.contains(f))? else {
                 return Ok(Rows::Occurrences(out, lease));
             };
             for n in graph.nodes(budget) {
@@ -244,8 +238,7 @@ pub(super) fn rows<'v>(
                 };
                 for o in Occurrence::decode_all(fact)? {
                     if o.file == file {
-                        super::charge(&mut lease, size_of::<[Out; OCCURRENCE_WIDTH]>() as u64)?;
-                        out.push(occurrence(Out::Node(n), &o));
+                        push(&mut out, occurrence(Out::Node(n), &o), &mut lease)?;
                     }
                 }
             }
@@ -257,8 +250,7 @@ pub(super) fn rows<'v>(
                 return Ok(Rows::Occurrences(out, lease));
             };
             for o in Occurrence::decode_all(fact)? {
-                super::charge(&mut lease, size_of::<[Out; OCCURRENCE_WIDTH]>() as u64)?;
-                out.push(occurrence(Out::Node(o.file), &o));
+                push(&mut out, occurrence(Out::Node(o.file), &o), &mut lease)?;
             }
             Ok(Rows::Occurrences(out, lease))
         }
@@ -270,25 +262,35 @@ pub(super) fn rows<'v>(
     }
 }
 
-/// The local id of the file row of `path` that the workspace importing `view` holds, in the
-/// pin's transaction `rows` (one row at most: the kind and stable key are unique there).
+/// The local id of the first file row of `path` that the workspace importing `view` holds and
+/// `viewed` accepts (the view's graph holds it), in the pin's transaction `rows`: rows of one
+/// path can share a workspace, and only the view's own one answers.
 ///
 /// # Errors
 /// SQLite errors.
-pub(super) fn file_rid(rows: &Connection, view: &ViewName, path: &str) -> Result<Option<LocalId>> {
-    let Some((_, ws)) = view_info(rows, view)? else {
-        return Ok(None);
-    };
-    let rid: Option<i64> = rows
-        .prepare_cached(
-            "SELECT rid FROM main.node WHERE workspace_id = ?1 AND kind = ?2 AND dup_key = ?3
-               AND lifecycle <> 'purged' LIMIT 1",
-        )
-        .sql()?
-        .query_row([ws.as_str(), CodeKind::File.stored(), path], |r| r.get(0))
-        .optional()
-        .sql()?;
-    Ok(rid.and_then(|r| u32::try_from(r).ok()).map(LocalId))
+pub(super) fn file_rid(
+    rows: &Connection,
+    view: &ViewName,
+    path: &str,
+    viewed: &dyn Fn(LocalId) -> bool,
+) -> Result<Option<LocalId>> {
+    view_info(rows, view, |_, ws| {
+        let mut stmt = rows
+            .prepare_cached(
+                "SELECT rid FROM main.node WHERE workspace_id = ?1 AND kind = ?2 AND dup_key = ?3
+                   AND lifecycle <> 'purged'",
+            )
+            .sql()?;
+        let mut found = stmt.query([ws, CodeKind::File.stored(), path]).sql()?;
+        while let Some(row) = found.next().sql()? {
+            let rid = u32::try_from(row.get::<_, i64>(0).sql()?).ok().map(LocalId);
+            if let Some(rid) = rid.filter(|r| viewed(*r)) {
+                return Ok(Some(rid));
+            }
+        }
+        Ok(None)
+    })
+    .map(Option::flatten)
 }
 
 /// Whether the row of `n` is a code local, in the pin's transaction `rows`.
@@ -319,6 +321,17 @@ fn touches(r: CodeRange, from: i64, to: i64) -> bool {
 /// Whether the range `outer` holds `inner` (positions compared as (line, column)).
 fn holds(outer: CodeRange, inner: CodeRange) -> bool {
     (outer.sl, outer.sc) <= (inner.sl, inner.sc) && (inner.el, inner.ec) <= (outer.el, outer.ec)
+}
+
+/// Push `row` onto `out`, its allocation's growth charged on `lease` before it happens.
+fn push<T>(out: &mut Vec<T>, row: T, lease: &mut BudgetLease) -> Result<()> {
+    if out.len() == out.capacity() {
+        let more = out.capacity().max(4);
+        super::charge(lease, (more * size_of::<T>()) as u64)?;
+        out.reserve_exact(more);
+    }
+    out.push(row);
+    Ok(())
 }
 
 /// An occurrence row led by `first`: range, roles and enclosing node.

@@ -179,11 +179,11 @@ impl Occurrence {
     /// File, range, roles, enclosing (0: none; a row id is never 0).
     const BYTES: usize = 4 + 16 + 4 + 4;
 
-    /// Decode an [`OCCURRENCES`] fact.
+    /// Decode an [`OCCURRENCES`] fact lazily, entry by entry, once its length is validated.
     ///
     /// # Errors
     /// [`CodeRefused::FactFormat`] for another version or a length its count does not match.
-    pub(crate) fn decode_all(bytes: &[u8]) -> Result<Vec<Self>> {
+    pub(crate) fn decode_all(bytes: &[u8]) -> Result<impl Iterator<Item = Self> + '_> {
         let [FACT_VERSION, rest @ ..] = bytes else {
             return Err(CodeRefused::FactFormat.into());
         };
@@ -196,17 +196,12 @@ impl Occurrence {
         {
             return Err(CodeRefused::FactFormat.into());
         }
-        Ok(body
-            .as_chunks::<{ Self::BYTES }>()
-            .0
-            .iter()
-            .map(|o| Self {
-                file: LocalId(word(o, 0)),
-                range: range_at(o, 4),
-                roles: word(o, 20),
-                enclosing: Some(word(o, 24)).filter(|&e| e != 0).map(LocalId),
-            })
-            .collect())
+        Ok(body.as_chunks::<{ Self::BYTES }>().0.iter().map(|o| Self {
+            file: LocalId(word(o, 0)),
+            range: range_at(o, 4),
+            roles: word(o, 20),
+            enclosing: Some(word(o, 24)).filter(|&e| e != 0).map(LocalId),
+        }))
     }
 }
 
@@ -410,24 +405,29 @@ pub(crate) fn view_key(view: &ViewName) -> String {
     format!("code_view:{view}")
 }
 
-/// The commit time (epoch milliseconds) and the importing workspace of `view`, read in the
-/// pin's transaction `rows`; `None` for a view without them.
+/// `f` of the commit time (epoch milliseconds) and the importing workspace of `view`, read in
+/// the pin's transaction `rows` and borrowed from the stored value (no copy); `None` for a
+/// view without them.
 ///
 /// # Errors
-/// SQLite errors.
-pub(crate) fn view_info(rows: &Connection, view: &ViewName) -> Result<Option<(i64, String)>> {
-    let value: Option<String> = rows
-        .query_row(
-            "SELECT value FROM main.cat_meta WHERE key = ?1",
-            [view_key(view)],
-            |r| r.get(0),
-        )
-        .optional()
+/// SQLite errors and `f`'s.
+pub(crate) fn view_info<T>(
+    rows: &Connection,
+    view: &ViewName,
+    f: impl FnOnce(i64, &str) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut stmt = rows
+        .prepare_cached("SELECT value FROM main.cat_meta WHERE key = ?1")
         .sql()?;
-    Ok(value.and_then(|v| {
-        let (at, ws) = v.split_once(':')?;
-        Some((at.parse().ok()?, ws.to_owned()))
-    }))
+    let mut found = stmt.query([view_key(view)]).sql()?;
+    let Some(row) = found.next().sql()? else {
+        return Ok(None);
+    };
+    let value = row.get_ref(0).sql()?.as_str().ok();
+    let Some((at, ws)) = value.and_then(|v| v.split_once(':')) else {
+        return Ok(None);
+    };
+    at.parse().ok().map(|at| f(at, ws)).transpose()
 }
 
 /// The import report (COD-04), locals excluded: the keys new at the commit and the rekeyed

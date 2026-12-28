@@ -157,6 +157,8 @@ impl Rels {
 pub(super) struct Opened {
     base: Option<Base>,
     layers: Vec<Layer>,
+    /// The extents' total length.
+    bytes: u64,
     _charge: Option<BudgetLease>,
 }
 
@@ -170,8 +172,10 @@ impl Opened {
         let charge = budget.reserve(charge as u64).map_err(budget_exceeded)?;
         let mut base = None;
         let mut layers = Vec::with_capacity(chain.len().saturating_sub(1));
+        let mut total = 0_u64;
         for (i, e) in chain.iter().enumerate() {
             let bytes = pin.bytes(e)?;
+            total = total.saturating_add(bytes.len() as u64);
             if i == 0 {
                 base = Some(Base::open(bytes, budget).map_err(graph_error)?);
             } else {
@@ -181,6 +185,7 @@ impl Opened {
         Ok(Self {
             base,
             layers,
+            bytes: total,
             _charge: Some(charge),
         })
     }
@@ -194,6 +199,11 @@ impl Opened {
     pub(super) fn records(&self) -> u64 {
         self.base.as_ref().map_or(0, Base::records)
             + self.layers.iter().map(Layer::records).sum::<u64>()
+    }
+
+    /// The extents' total length: a bound on the payload bytes they hold.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// Whether any of these extents names `n` (a removal included).

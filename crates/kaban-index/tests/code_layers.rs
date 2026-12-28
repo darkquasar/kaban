@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use kaban_core::{
     Actor, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence, CodeRange, CodeRel,
-    CommitSha, IngestStore, MemoryStore, QueryLimits, SqlValue, Statement, ViewName, WorkspaceId,
-    WriteBatch, WriteCtx,
+    CommitSha, IngestStore, MemoryStore, NewNode, QueryLimits, SqlValue, Statement, ViewName,
+    WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_store_sqlite::SqliteStore;
 
@@ -730,4 +730,81 @@ fn hunk_ranges_resolve_to_defined_and_innermost_enclosing_nodes_and_file_occurre
     );
     assert_eq!(occurrences("n.go"), ["inner 12"]);
     assert_eq!(occurrences("none.go"), Vec::<String>::new());
+}
+
+#[test]
+fn view_keys_sit_outside_value_bytes_a_shared_file_key_finds_the_viewed_row_and_reversed_windows_refuse()
+ {
+    let s = Scratch::new("limits");
+    let p = s.open();
+    let commits = commits();
+    import(&p, commits[0].clone()).unwrap();
+    // a second file row of the same path: the next import keeps it, not the first one
+    let write = WriteCtx::new(WorkspaceId::default(), Actor::Agent);
+    p.remember(
+        NewNode {
+            kind: CodeKind::File.stored().into(),
+            text: "a.go".into(),
+            workspace_id: Some(WorkspaceId::default().as_str().into()),
+            dup_key: Some("a.go".into()),
+            ..Default::default()
+        },
+        &[],
+        &write,
+    )
+    .unwrap();
+    import(&p, commits[1].clone()).unwrap();
+    let view = ViewName::Code(sha(2));
+    let run = |sql: &str, params: &[&str], limits: &QueryLimits| {
+        let statement = Statement {
+            view: view.clone(),
+            sql: sql.into(),
+            params: params.iter().map(|p| SqlValue::Text((*p).into())).collect(),
+        };
+        p.query(&statement, limits).map(|r| r.rows)
+    };
+    let a = p
+        .find_dup_key(WorkspaceId::default().as_str(), "a")
+        .unwrap()[0]
+        .id
+        .clone();
+    let at = commits[1].committed_at_ms;
+    let probes = [
+        ("SELECT id FROM code_nodes_in_file(?1)".to_owned(), "a.go"),
+        (
+            format!(
+                "SELECT id FROM time_window_expand(?1, 'code:REFERENCES,code:CONTAINS', {}, {at}, 1, 100)",
+                at - 1
+            ),
+            a.as_str(),
+        ),
+    ];
+    for (sql, arg) in &probes {
+        let rows = run(sql, &[arg], &QueryLimits::default()).unwrap();
+        assert!(!rows.is_empty(), "{sql} answers at code@2");
+        // the longest value returned bounds value_bytes; the view's own keys are longer
+        let longest = rows
+            .iter()
+            .flatten()
+            .map(|v| match v {
+                SqlValue::Text(t) => t.len(),
+                _ => 8,
+            })
+            .max()
+            .unwrap();
+        let small = QueryLimits {
+            value_bytes: u32::try_from(longest).unwrap(),
+            ..QueryLimits::default()
+        };
+        assert_eq!(
+            run(sql, &[arg], &small).unwrap(),
+            rows,
+            "{sql} under value_bytes {longest}"
+        );
+    }
+    // reversed bounds refuse even where both would saturate past the commit time
+    let reversed = "SELECT id FROM time_window_expand(?1, 'code:REFERENCES', \
+                    -9223372036854775807, -9223372036854775807 - 1, 1, 100)";
+    let e = run(reversed, &[&a], &QueryLimits::default()).unwrap_err();
+    assert!(refusal(&e).contains("window"), "{}", refusal(&e));
 }
