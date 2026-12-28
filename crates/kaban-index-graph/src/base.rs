@@ -3,7 +3,7 @@
 use kaban_core::query_budget::QueryBudget;
 use tantivy::directory::OwnedBytes;
 
-use crate::charge::Ticker;
+use crate::charge::{Phase, Ticker};
 use crate::error::GraphError;
 use crate::id::LocalId;
 use crate::layer::{Extent, KIND_BASE, Net};
@@ -64,31 +64,48 @@ pub fn build_base(r: &Records, n: u32) -> Vec<u8> {
 /// Flatten `view` into base bytes, dropping the `omit` nodes, their edges (both directions)
 /// and their facts (the purge path). Everything else that survives is written, including the
 /// edges and facts of absent nodes that no removal deleted, so folding at any point of a
-/// history never changes a later view (MED-02); presence still hides them.
-#[must_use]
-pub fn fold(view: &View<'_>, omit: &[LocalId]) -> Vec<u8> {
+/// history never changes a later view (MED-02); presence still hides them. `budget` (`None`:
+/// unmetered) is polled every [`crate::BUDGET_CHECK_INTERVAL`] nodes, edges and facts.
+///
+/// # Errors
+/// [`GraphError::BudgetExceeded`] when `budget` refuses or is cancelled.
+pub fn fold(
+    view: &View<'_>,
+    omit: &[LocalId],
+    budget: Option<&QueryBudget>,
+) -> Result<Vec<u8>, GraphError> {
     let mut omit = omit.to_vec();
     omit.sort_unstable();
     let kept = |n: u32| omit.binary_search(&LocalId(n)).is_err();
     let mut net = Net::default();
-    for n in view.present(None).filter_map(Result::ok) {
+    for n in view.present(budget) {
+        let n = n?;
         if kept(n.0) {
             net.nodes.insert(n.0, OpKind::Add);
         }
     }
+    let t = Ticker::maybe(budget);
     for n in view.listed(true).into_iter().filter(|&n| kept(n)) {
+        t.tick(Phase::Merge)?;
         for (m, rel, attr) in view.alive(n, true) {
+            t.tick(Phase::Merge)?;
             if kept(m) {
                 net.out.insert((n, m, rel), (OpKind::Add, attr));
                 net.inc.insert((m, n, rel), (OpKind::Add, attr));
             }
         }
     }
-    net.facts = view
-        .alive_facts()
-        .into_iter()
-        .filter(|&((n, _), _)| kept(n))
-        .map(|(k, p)| (k, (OpKind::Add, p)))
-        .collect();
-    Extent::write(KIND_BASE, 0, view.domain(), &net.sections(), None)
+    for (k, p) in view.alive_facts() {
+        t.tick(Phase::Merge)?;
+        if kept(k.0) {
+            net.facts.insert(k, (OpKind::Add, p));
+        }
+    }
+    Ok(Extent::write(
+        KIND_BASE,
+        0,
+        view.domain(),
+        &net.sections(),
+        None,
+    ))
 }

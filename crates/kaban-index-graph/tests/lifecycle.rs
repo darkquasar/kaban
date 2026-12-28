@@ -124,7 +124,7 @@ fn sealed(base: Option<&Base>, mut layers: Vec<Layer>, batches: &[Records]) -> V
 
 /// Fold base + layers + sediment into a fresh base.
 fn folded(base: Option<&Base>, layers: &[Layer], sediment: &[Records]) -> Base {
-    open_base(fold(&view(base, layers, sediment), &[]))
+    open_base(fold(&view(base, layers, sediment), &[], None).unwrap())
 }
 
 /// The view after `history()` split at every kind of boundary.

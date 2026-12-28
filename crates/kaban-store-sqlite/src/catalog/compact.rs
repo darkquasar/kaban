@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kaban_core::config::SealOps;
-use kaban_core::query_budget::{BudgetExceeded, Limit, QueryBudget};
+use kaban_core::query_budget::{BudgetExceeded, BudgetLease, Limit, QueryBudget};
 use kaban_core::{BackendSource, Durability, Result, StoreError, ViewName};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -731,6 +731,7 @@ impl Catalog {
                         views,
                         retired,
                         sediment: Vec::new(),
+                        held: None,
                     }))
                 })?;
                 outcome.record(&unit, &mut report.published, &mut report.skipped);
@@ -808,6 +809,7 @@ impl Catalog {
                         }],
                         retired: Vec::new(),
                         sediment: unit.rows.iter().map(|r| r.seq).collect(),
+                        held: None,
                     }))
             })?;
             let retry = outcome.is_budget() && n > 1;
@@ -889,19 +891,23 @@ impl Catalog {
             let ids: Vec<ExtentId> = unit.extents.iter().map(|e| e.id).collect();
             let mut work = budget.unit();
             let outcome = self.run_unit(conn, &unit, &mut work, |work| {
-                Ok(class
-                    .fold(&pinned.pin, &unit.extents, work)?
-                    .map(|bytes| Planned {
-                        // the fold takes the class of its oldest input (a base stays a base)
-                        added: vec![(unit.extents[0].class, bytes)],
-                        views: vec![ViewSwitch {
-                            view: name.clone(),
-                            replaced: ids.clone(),
-                            added: vec![0],
-                        }],
-                        retired: if from_base { Vec::new() } else { ids.clone() },
-                        sediment: Vec::new(),
-                    }))
+                let Some(bytes) = class.fold(&pinned.pin, &unit.extents, work)? else {
+                    return Ok(None);
+                };
+                // the folded bytes stay live through append and publish
+                let held = work.reserve(bytes.len() as u64)?;
+                Ok(Some(Planned {
+                    // the fold takes the class of its oldest input (a base stays a base)
+                    added: vec![(unit.extents[0].class, bytes)],
+                    views: vec![ViewSwitch {
+                        view: name.clone(),
+                        replaced: ids.clone(),
+                        added: vec![0],
+                    }],
+                    retired: if from_base { Vec::new() } else { ids.clone() },
+                    sediment: Vec::new(),
+                    held: Some(held),
+                }))
             })?;
             let retry = outcome.is_budget() && k > 2;
             // A class may not support the smaller suffix. Its earlier budget refusal is
@@ -947,6 +953,8 @@ impl Catalog {
                 };
             }
         };
+        // released when the unit ends, after its append and publish
+        let _held = planned.held;
         self.budget_window(BudgetWindow::BeforePublish, budget);
         if let Err(refused) = budget.check() {
             self.release(&mut step(conn), claim)?;
@@ -1099,12 +1107,14 @@ struct Unit<'c> {
 }
 
 /// What a unit's merge wrote and how it switches the chains: the new extents' classes and bytes, the
-/// chain changes (indices into `added`), the extents it retires and the rows it consumes.
+/// chain changes (indices into `added`), the extents it retires and the rows it consumes, and
+/// the charge of what it wrote, held until the unit ends.
 struct Planned {
     added: Vec<(ExtentClass, Vec<u8>)>,
     views: Vec<ViewSwitch>,
     retired: Vec<ExtentId>,
     sediment: Vec<SedimentSeq>,
+    held: Option<BudgetLease>,
 }
 
 /// How one unit ended.

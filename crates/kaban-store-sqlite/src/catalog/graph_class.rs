@@ -360,7 +360,7 @@ impl IndexClass for GraphClass {
         let _engine = reserve_engine(budget, layer.iter().map(Layer::records).sum())?;
         let view = View::new(None, &layer, &empty, budget).map_err(graph_error)?;
         budget.check()?;
-        let base = fold(&view, &[]);
+        let base = fold(&view, &[], Some(budget)).map_err(graph_error)?;
         budget.check()?;
         Ok(Some(base))
     }
@@ -408,7 +408,7 @@ impl IndexClass for GraphClass {
             let _engine = reserve_engine(budget, opened.records())?;
             let view = opened.view(&empty, budget)?;
             budget.check()?;
-            let base = fold(&view, &omit);
+            let base = fold(&view, &omit, Some(budget)).map_err(graph_error)?;
             budget.check()?;
             return Ok(Some(base));
         }
@@ -503,7 +503,7 @@ pub(crate) fn fold_run(pin: &Pin, extents: &[ExtentRef], budget: &QueryBudget) -
     let empty = PreparedSediment::empty();
     let view = opened.view(&empty, budget)?;
     budget.check()?;
-    let base = fold(&view, &[]);
+    let base = fold(&view, &[], Some(budget)).map_err(graph_error)?;
     budget.check()?;
     Ok(base)
 }

@@ -129,7 +129,7 @@ fn fold_omitting_a_node_drops_it_its_edges_and_its_facts() {
                 .is_empty(),
             "seed {seed}: the omitted node has edges"
         );
-        let folded = open_base(fold(&v, &[n]));
+        let folded = open_base(fold(&v, &[n], None).unwrap());
         let mut purged = f.oracle.clone();
         purged.purge(n);
         let ctx = format!("fold seed {seed}");

@@ -172,7 +172,7 @@ fn a_node_removal_deletes_its_facts_in_every_source() {
     check(&view::<Records>(Some(&base), &layers, &[]), "layers");
     // Folded between the removal and the re-add.
     let first = [cycle2, drop3];
-    let folded = open_base(fold(&view(Some(&base), &[], &first), &[]));
+    let folded = open_base(fold(&view(Some(&base), &[], &first), &[], None).unwrap());
     let rest = [back3];
     check(&view(Some(&folded), &[], &rest), "fold");
     // While a node is absent its facts read as absent.
@@ -188,7 +188,7 @@ fn facts_survive_fold_and_seal_unchanged() {
     for seed in 0..6 {
         let f = chain(seed, |r| r);
         let v = f.view();
-        let folded = open_base(fold(&v, &[]));
+        let folded = open_base(fold(&v, &[], None).unwrap());
         let after = view::<Records>(Some(&folded), &[], &[]);
         let ctx = format!("seed {seed}");
         assert_facts(&after, &f.oracle, &format!("{ctx} fold"));

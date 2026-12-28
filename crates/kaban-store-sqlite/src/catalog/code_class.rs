@@ -356,9 +356,11 @@ impl CodeClass {
         };
         let maintenance = catalog.maintenance_budget();
         let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
+        // held until the view is published
+        let mut lease = budget.reserve(import_bytes(input, &budget)?)?;
         let reader =
             Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).sql()?;
-        let (class, bytes, chain, (report, mut lease)) =
+        let (class, bytes, chain, report) =
             catalog.with_snapshot(&reader, &budget, |tx, pin| {
                 // a view not yet published loads empty: its relation dictionary serves a base
                 let source = parent.as_ref().unwrap_or(&view);
@@ -366,19 +368,12 @@ impl CodeClass {
                 let graph = parent.as_ref().map(|_| loaded.view(&budget)).transpose()?;
                 // the snapshot predates the rows written here
                 let in_parent = |n: LocalId| graph.as_ref().is_some_and(|g| g.contains(n));
-                let (rids, mut charged) =
-                    upsert_rows(txn.conn(), ws, input, upsert, in_parent, &budget)?;
-                let child = resolve(
-                    input,
-                    &rids,
-                    |rel| loaded.rel_id(rel),
-                    &mut charged,
-                    &budget,
-                )?;
+                let rids = upsert_rows(txn.conn(), ws, input, upsert, in_parent, &budget)?;
+                let child = resolve(input, &rids, |rel| loaded.rel_id(rel), &budget)?;
                 let chain = chain_ids(pin, tx, source)?;
                 let Some(graph) = graph else {
-                    let records = base_records(child, &mut charged)?;
-                    let report = report(input, &rids, None, |_, _| Ok(None), &budget)?;
+                    let records = base_records(child, &budget)?;
+                    let report = report(input, &rids, None, |_| Ok(None), &budget)?;
                     return Ok((
                         ExtentClass::CodeBase,
                         build_base(&records, 0),
@@ -386,7 +381,7 @@ impl CodeClass {
                         report,
                     ));
                 };
-                let records = diff(&graph, child, &mut charged, &budget)?;
+                let records = diff(&graph, child, &mut lease, &budget)?;
                 // a removed node's kind and key from its row (both fixed per row), a symbol's
                 // name and label from the parent view (a row holds only its latest ones)
                 let mut stmt = tx
@@ -397,7 +392,7 @@ impl CodeClass {
                     )
                     .sql()?;
                 let symbol = CodeKind::Symbol.stored();
-                let removed = |node: LocalId, lease: &mut BudgetLease| {
+                let removed = |node: LocalId| {
                     let mut rows = stmt.query(rusqlite::params![node.0, ws]).sql()?;
                     let Some(r) = rows.next().sql()? else {
                         return Ok(None);
@@ -417,9 +412,10 @@ impl CodeClass {
                     } else {
                         None
                     };
-                    // charged before the copies
+                    // the parent's side, charged before the copies
                     let named_len = named.map_or(0, |(n, l)| n.len() + l.len());
-                    charge(lease, (kind.len() + key.len() + named_len) as u64)?;
+                    let text = (kind.len() + key.len() + named_len) as u64;
+                    charge(&mut lease, REMOVED_COPIES.saturating_mul(text) + NODE_BYTES)?;
                     Ok(Some(Prior {
                         kind: kind.to_owned(),
                         key: key.to_owned(),
@@ -456,22 +452,12 @@ impl CodeClass {
             .sql()?;
         }
         // the producer's keys never collide with the report's (`import:` is refused above)
-        let pairs = input.meta.len() + report.len();
-        charge(&mut lease, table::<(&str, &str)>(pairs))?;
-        let meta: BTreeMap<&str, &str> = input
-            .meta
-            .iter()
-            .chain(&report)
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let text = meta
-            .iter()
-            .map(|(k, v)| escaped(k) + escaped(v) + 6)
-            .sum::<usize>()
-            + 2;
-        let meta = json(text, &mut lease, &budget, |out| {
-            serde_json::to_writer(out, &meta)
-        })?;
+        let mut meta = BTreeMap::new();
+        for (k, v) in input.meta.iter().chain(&report) {
+            budget.check()?;
+            meta.insert(k.as_str(), v.as_str());
+        }
+        let meta = json(&budget, |out| serde_json::to_writer(out, &meta))?;
         conn.execute(
             "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -492,8 +478,72 @@ impl CodeClass {
         .sql()?;
         let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;
         txn.publish(extent, std::slice::from_ref(&view))?;
+        drop(lease);
         Ok(())
     }
+}
+
+/// Bytes per node of an import: its lookup tables, records and report entries, its four
+/// fact buffers' allocations, and the extent encoder's working set for a node and four facts
+/// (the graph's measured 300 B a record).
+const NODE_BYTES: u64 = 2048;
+/// Bytes per edge of an import: its lookup tables, record and encoder working set.
+const EDGE_BYTES: u64 = 512;
+/// Bytes per occurrence of an import: its encoded fact, the encoder's section (its capacity
+/// twice) and the extent bytes.
+const OCCURRENCE_BYTES: u64 = 4 * Occurrence::BYTES as u64;
+/// How many copies of a key the import report and the meta JSON can hold (see
+/// [`import_bytes`]).
+const KEY_COPIES: u64 = 18;
+/// How many copies of a removed node's kind, key, name and label an import holds: its row's
+/// copy and the [`KEY_COPIES`] of the report.
+const REMOVED_COPIES: u64 = KEY_COPIES + 1;
+
+/// What an import of `input` holds live at its peak, reserved on the maintenance budget
+/// before the first row is written and held through append and publish. Every copy counts
+/// as if all were live together:
+/// - the largest node's text 18 times (one node's copies at a time): its row (the key three
+///   times, in props, text and dup key; the rest once), the props as JSON (escaping at most
+///   six times) and the content hash's input holding both;
+/// - every key [`KEY_COPIES`] times: the report's key lists as JSON (six times escaped) and
+///   the meta JSON escaping those again (twice);
+/// - every symbol's name and label and every snippet four times: the encoded fact, the
+///   extent encoder's section (its capacity twice) and the extent bytes;
+/// - the meta's text six times and 64 bytes a pair (the report's five too): the meta JSON
+///   (escaped) and its map;
+/// - [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge.
+///
+/// The parent's side grows with the parent, not the input, and is charged as it is found:
+/// a removed node [`REMOVED_COPIES`] times its text and [`NODE_BYTES`], a removed edge
+/// [`EDGE_BYTES`].
+///
+/// # Errors
+/// The budget's refusal (polled per node).
+fn import_bytes(input: &CodeLayerInput, budget: &QueryBudget) -> Result<u64> {
+    let len = |s: &str| s.len() as u64;
+    let opt = |s: &Option<String>| s.as_deref().map_or(0, len);
+    let (mut row, mut sum) = (0_u64, 0_u64);
+    for n in &input.nodes {
+        budget.check()?;
+        let named = len(&n.name) + len(&n.label);
+        let text = len(&n.key) + named + opt(&n.path) + opt(&n.signature) + opt(&n.doc) + 128;
+        row = row.max(text);
+        let occurrences = OCCURRENCE_BYTES.saturating_mul(n.occurrences.len() as u64);
+        sum = sum
+            .saturating_add(KEY_COPIES.saturating_mul(len(&n.key)))
+            .saturating_add(4 * (named + opt(&n.snippet)))
+            .saturating_add(NODE_BYTES + occurrences);
+    }
+    let meta = input
+        .meta
+        .iter()
+        .map(|(k, v)| 6 * (len(k) + len(v)) + 64)
+        .fold(5 * 64, u64::saturating_add);
+    Ok(row
+        .saturating_mul(18)
+        .saturating_add(sum)
+        .saturating_add(meta)
+        .saturating_add(EDGE_BYTES.saturating_mul(input.edges.len() as u64)))
 }
 
 /// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
@@ -562,35 +612,27 @@ pub(crate) fn view_info<T>(
 /// the removed and the new; a file is new or removed, never paired), then the other removed
 /// keys by count. A base (no imported parent) reports every key as new, in input order, and
 /// none rekeyed (`import:new_keys`, `import:rekeyed_keys`: JSON arrays). A removed node comes
-/// from `removed_row` (one call per removed node, charging its copy on the lease it gets); the
-/// report's maps and JSON are charged on `budget` before they are allocated, and the returned
-/// lease holds the report's charge.
+/// from `removed_row` (one call per removed node). Its copies are in the import's reservation
+/// ([`import_bytes`]).
 fn report<'a>(
     input: &'a CodeLayerInput,
     rids: &HashMap<&'a str, LocalId>,
     records: Option<&Records>,
-    mut removed_row: impl FnMut(LocalId, &mut BudgetLease) -> Result<Option<Prior>>,
+    mut removed_row: impl FnMut(LocalId) -> Result<Option<Prior>>,
     budget: &QueryBudget,
-) -> Result<(Vec<(String, String)>, BudgetLease)> {
+) -> Result<Vec<(String, String)>> {
     /// A key's kind, and a symbol's name and label.
     type Group<'a> = (&'a str, Option<(&'a str, &'a str)>);
-    /// A key list's JSON length: each escaped key, its quotes and a comma, the brackets.
-    fn listed<'k>(keys: impl Iterator<Item = &'k str>) -> usize {
-        keys.map(|k| escaped(k) + 3).sum::<usize>() + 2
-    }
     let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
-    // the five entries: their pairs and a bound on each key's and count's text
-    let mut lease = budget.reserve(5 * (size_of::<(String, String)>() as u64 + 64))?;
     let Some(records) = records else {
-        charge(&mut lease, (input.nodes.len() * size_of::<&str>()) as u64)?;
         let mut keys = Vec::with_capacity(input.nodes.len());
-        for n in input.nodes.iter().filter(|n| n.kind != CodeKind::Local) {
+        for n in &input.nodes {
             budget.check()?;
-            keys.push(n.key.as_str());
+            if n.kind != CodeKind::Local {
+                keys.push(n.key.as_str());
+            }
         }
-        let new_keys = json(listed(keys.iter().copied()), &mut lease, budget, |out| {
-            serde_json::to_writer(out, &keys)
-        })?;
+        let new_keys = json(budget, |out| serde_json::to_writer(out, &keys))?;
         let report = vec![
             counted("import:new", keys.len()),
             ("import:new_keys".into(), new_keys),
@@ -598,9 +640,8 @@ fn report<'a>(
             ("import:rekeyed_keys".into(), "[]".into()),
             counted("import:removed", 0),
         ];
-        return Ok((report, lease));
+        return Ok(report);
     };
-    charge(&mut lease, table::<(LocalId, &CodeNode)>(input.nodes.len()))?;
     let mut by_rid: HashMap<LocalId, &CodeNode> = HashMap::with_capacity(input.nodes.len());
     for n in &input.nodes {
         budget.check()?;
@@ -616,26 +657,23 @@ fn report<'a>(
             OpKind::Remove => removals += 1,
         }
     }
-    charge(&mut lease, (removals * size_of::<Prior>()) as u64)?;
     let mut gone = Vec::with_capacity(removals);
-    for op in records.nodes.iter().filter(|op| op.kind == OpKind::Remove) {
+    for op in &records.nodes {
         budget.check()?;
-        if let Some(p) = removed_row(op.node, &mut lease)? {
+        if op.kind == OpKind::Remove
+            && let Some(p) = removed_row(op.node)?
+        {
             gone.push(p);
         }
     }
-    // the two groupings: their B-tree entries, and each group's key list (a list's capacity
-    // is at most twice its keys, or four)
-    let grouped = adds + gone.len();
-    charge(
-        &mut lease,
-        table::<(Group<'_>, Vec<&str>)>(grouped) + (grouped * 6 * size_of::<&str>()) as u64,
-    )?;
     let mut added: BTreeMap<Group<'_>, Vec<&str>> = BTreeMap::new();
     let mut removed: BTreeMap<Group<'_>, Vec<&str>> = BTreeMap::new();
     let local = CodeKind::Local.stored();
-    for op in records.nodes.iter().filter(|op| op.kind == OpKind::Add) {
+    for op in &records.nodes {
         budget.check()?;
+        if op.kind != OpKind::Add {
+            continue;
+        }
         if let Some(n) = by_rid.get(&op.node).filter(|n| n.kind != CodeKind::Local) {
             let symbol =
                 (n.kind == CodeKind::Symbol).then_some((n.name.as_str(), n.label.as_str()));
@@ -645,39 +683,38 @@ fn report<'a>(
                 .push(&n.key);
         }
     }
-    for p in gone.iter().filter(|p| p.kind != local) {
+    for p in &gone {
         budget.check()?;
+        if p.kind == local {
+            continue;
+        }
         let symbol = p.symbol.as_ref().map(|(n, l)| (n.as_str(), l.as_str()));
         removed
             .entry((p.kind.as_str(), symbol))
             .or_default()
             .push(&p.key);
     }
-    let pairs = adds.min(gone.len());
-    charge(
-        &mut lease,
-        (adds * size_of::<&str>() + pairs * size_of::<[&str; 2]>()) as u64,
-    )?;
     let mut new_keys = Vec::with_capacity(adds);
-    let mut rekeyed = Vec::with_capacity(pairs);
+    let mut rekeyed = Vec::with_capacity(adds.min(gone.len()));
     for (group, keys) in &added {
-        budget.check()?;
         match (keys.as_slice(), removed.get(group).map(Vec::as_slice)) {
             ([new], Some([old])) if group.1.is_some() => rekeyed.push([*old, *new]),
-            _ => new_keys.extend(keys.iter().copied()),
+            _ => {
+                for k in keys {
+                    budget.check()?;
+                    new_keys.push(*k);
+                }
+            }
         }
     }
-    let removed = removed.values().map(Vec::len).sum::<usize>() - rekeyed.len();
-    let new_list = json(
-        listed(new_keys.iter().copied()),
-        &mut lease,
-        budget,
-        |out| serde_json::to_writer(out, &new_keys),
-    )?;
-    let pairs = listed(rekeyed.iter().flatten().copied()) + rekeyed.len() * 3;
-    let rekeyed_list = json(pairs, &mut lease, budget, |out| {
-        serde_json::to_writer(out, &rekeyed)
-    })?;
+    let mut listed = 0;
+    for keys in removed.values() {
+        budget.check()?;
+        listed += keys.len();
+    }
+    let removed = listed - rekeyed.len();
+    let new_list = json(budget, |out| serde_json::to_writer(out, &new_keys))?;
+    let rekeyed_list = json(budget, |out| serde_json::to_writer(out, &rekeyed))?;
     let report = vec![
         counted("import:new", new_keys.len()),
         ("import:new_keys".into(), new_list),
@@ -685,51 +722,36 @@ fn report<'a>(
         ("import:rekeyed_keys".into(), rekeyed_list),
         counted("import:removed", removed),
     ];
-    Ok((report, lease))
+    Ok(report)
 }
 
-/// A conservative bound on what a hash map or a B-tree of `n` entries of `T` holds: three
-/// slots of an entry and its overhead per entry, and sixteen spare (a hash table's empty
-/// buckets and control bytes, a B-tree's part-filled nodes and child pointers).
-fn table<T>(n: usize) -> u64 {
-    ((3 * n + 16) * (size_of::<T>() + 16)) as u64
-}
-
-/// How many bytes a JSON write grows by between two budget polls.
+/// How many bytes a JSON write produces between two budget polls.
 const POLL_BYTES: usize = 1 << 16;
 
-/// A JSON output buffer that charges its capacity growth on `lease` before it happens and
-/// polls `budget` every [`POLL_BYTES`]; the first refusal is kept for the caller.
-struct Charged<'l> {
-    out: Vec<u8>,
-    lease: &'l mut BudgetLease,
-    budget: &'l QueryBudget,
+/// A JSON output (`None`: only its length counted) that polls `budget` every
+/// [`POLL_BYTES`]; the first refusal is kept for the caller.
+struct Polled<'b> {
+    out: Option<Vec<u8>>,
+    len: usize,
+    budget: &'b QueryBudget,
     refused: Option<StoreError>,
 }
 
-impl Charged<'_> {
-    fn make_room(&mut self, more: usize) -> Result<()> {
-        let (len, cap) = (self.out.len(), self.out.capacity());
-        if (len + more) / POLL_BYTES != len / POLL_BYTES {
-            self.budget.check()?;
-        }
-        if len + more > cap {
-            let grown = (len + more).max(cap * 2);
-            charge(self.lease, (grown - cap) as u64)?;
-            self.out.reserve_exact(grown - len);
-        }
-        Ok(())
-    }
-}
-
-impl std::io::Write for Charged<'_> {
+impl std::io::Write for Polled<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Err(e) = self.make_room(buf.len()) {
-            self.refused = Some(e);
+        // up to the next poll (`write_all` writes the rest)
+        let n = buf.len().min(POLL_BYTES - self.len % POLL_BYTES);
+        if let Some(out) = &mut self.out {
+            out.extend_from_slice(&buf[..n]);
+        }
+        self.len += n;
+        if self.len.is_multiple_of(POLL_BYTES)
+            && let Err(e) = self.budget.check()
+        {
+            self.refused = Some(e.into());
             return Err(std::io::Error::other("the budget refused the output"));
         }
-        self.out.extend_from_slice(buf);
-        Ok(buf.len())
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -737,41 +759,31 @@ impl std::io::Write for Charged<'_> {
     }
 }
 
-/// The length of `s` as JSON string content: `serde_json`'s escapes (`\"`, `\\`, the short
-/// control escapes, `\u00XX` for the other control characters) counted.
-fn escaped(s: &str) -> usize {
-    s.bytes()
-        .map(|b| match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0..0x20 => 6,
-            _ => 1,
-        })
-        .sum()
-}
-
-/// The JSON `write` produces, charged on `lease` by capacity before it is allocated
-/// (`estimate`, the escaped length), any growth past it before it happens, polling `budget`
-/// as it grows.
+/// The JSON `write` produces, polling `budget` as it is written: sized by a first pass, then
+/// written into a buffer of exactly that length (an import's JSON is in its reservation,
+/// [`import_bytes`]).
 fn json(
-    estimate: usize,
-    lease: &mut BudgetLease,
     budget: &QueryBudget,
-    write: impl FnOnce(&mut Charged<'_>) -> serde_json::Result<()>,
+    write: impl Fn(&mut Polled<'_>) -> serde_json::Result<()>,
 ) -> Result<String> {
-    charge(lease, estimate as u64)?;
-    let mut out = Charged {
-        out: Vec::with_capacity(estimate),
-        lease,
-        budget,
-        refused: None,
+    let pass = |out: Option<Vec<u8>>| {
+        let mut w = Polled {
+            out,
+            len: 0,
+            budget,
+            refused: None,
+        };
+        match write(&mut w) {
+            Ok(()) => Ok(w),
+            Err(e) => Err(w.refused.take().unwrap_or_else(|| StoreError::Backend {
+                source: BackendSource::new(e),
+            })),
+        }
     };
-    if let Err(e) = write(&mut out) {
-        return Err(out.refused.take().unwrap_or_else(|| StoreError::Backend {
-            source: BackendSource::new(e),
-        }));
-    }
+    let len = pass(None)?.len;
+    let out = pass(Some(Vec::with_capacity(len)))?.out.unwrap_or_default();
     // serde_json writes UTF-8
-    String::from_utf8(out.out).map_err(|e| StoreError::Backend {
+    String::from_utf8(out).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
     })
 }
@@ -812,7 +824,7 @@ fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
 /// Upsert every node's row: an existing row of the same kind and stable key keeps its id and
 /// its first-seen commit, a new key gets a fresh id. Of several rows of a key, the one in the
 /// parent view (`in_parent`) wins, else the lowest row id: a sibling's row would remove and
-/// re-add the parent's node. Returns the local id of every key, the map charged on `budget`.
+/// re-add the parent's node. Returns the local id of every key.
 fn upsert_rows<'a>(
     conn: &Connection,
     ws: &str,
@@ -820,11 +832,7 @@ fn upsert_rows<'a>(
     upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
     in_parent: impl Fn(LocalId) -> bool,
     budget: &QueryBudget,
-) -> Result<(HashMap<&'a str, LocalId>, BudgetLease)> {
-    let mut lease = budget.reserve(table::<(&str, LocalId)>(input.nodes.len()))?;
-    // the copies of one node's lookup and row, charged at their high-water mark (each node's
-    // replace the last one's)
-    let mut scratch = 0;
+) -> Result<HashMap<&'a str, LocalId>> {
     // the active rows (the partial dup_key index), then the archived or tombstoned ones
     let mut known = conn
         .prepare(
@@ -856,11 +864,6 @@ fn upsert_rows<'a>(
                     })
                 };
                 let (id, first) = (text(1)?.unwrap_or_default(), text(2)?);
-                let need = id.len() + first.map_or(0, str::len) + row_bytes(node);
-                if need > scratch {
-                    charge(&mut lease, (need - scratch) as u64)?;
-                    scratch = need;
-                }
                 let id = NodeId::parse(id).map_err(|e| StoreError::Backend {
                     source: BackendSource::new(e),
                 })?;
@@ -875,11 +878,6 @@ fn upsert_rows<'a>(
         let (id, first_seen) = if let Some((_, id, first)) = found {
             (id, first.unwrap_or_else(|| input.commit.to_string()))
         } else {
-            let need = 36 + input.commit.to_string().len() + row_bytes(node);
-            if need > scratch {
-                charge(&mut lease, (need - scratch) as u64)?;
-                scratch = need;
-            }
             (NodeId::new(), input.commit.to_string())
         };
         let rid = upsert(conn, &id, &row(node, &first_seen))?;
@@ -887,23 +885,7 @@ fn upsert_rows<'a>(
             return Err(CodeRefused::DuplicateKey.into());
         }
     }
-    Ok((rids, lease))
-}
-
-/// A bound on what [`row`] copies of `node`: each text twice at most (props, text and key),
-/// and the props map's entries.
-fn row_bytes(node: &CodeNode) -> usize {
-    let texts = [
-        Some(node.key.as_str()),
-        node.path.as_deref(),
-        Some(node.name.as_str()),
-        Some(node.label.as_str()),
-        node.signature.as_deref(),
-        node.doc.as_deref(),
-    ];
-    let text: usize = texts.into_iter().flatten().map(str::len).sum();
-    let props = table::<(String, serde_json::Value)>(8);
-    2 * text + 64 + usize::try_from(props).unwrap_or(usize::MAX)
+    Ok(rids)
 }
 
 /// The row of `node`: its text is its name, its props the kind's declared columns.
@@ -946,13 +928,11 @@ fn local(rid: i64) -> Result<LocalId> {
         .map_err(|_| CodeRefused::LocalIdRange.into())
 }
 
-/// The input in local ids, with its facts encoded, each charged on `lease` before it is
-/// allocated; an unknown endpoint refuses it.
+/// The input in local ids, with its facts encoded; an unknown endpoint refuses it.
 fn resolve(
     input: &CodeLayerInput,
     rids: &HashMap<&str, LocalId>,
     rel: impl Fn(&str) -> Option<RelId>,
-    lease: &mut BudgetLease,
     budget: &QueryBudget,
 ) -> Result<Child> {
     let id = |key: &str| {
@@ -960,25 +940,9 @@ fn resolve(
             .copied()
             .ok_or_else(|| StoreError::from(CodeRefused::Dangling))
     };
-    charge(lease, (input.nodes.len() * size_of::<Resolved>()) as u64)?;
     let mut nodes = Vec::with_capacity(input.nodes.len());
     for n in &input.nodes {
         budget.check()?;
-        let occurrences = if n.occurrences.is_empty() {
-            0
-        } else {
-            5 + n.occurrences.len() * Occurrence::BYTES
-        };
-        let snippet = n.snippet.as_ref().map_or(0, |s| 1 + s.len());
-        let symbol = if n.kind == CodeKind::Symbol {
-            5 + n.name.len() + n.label.len()
-        } else {
-            0
-        };
-        charge(
-            lease,
-            (Definition::BYTES + occurrences + snippet + symbol) as u64,
-        )?;
         let definition = Definition {
             file: n.file.as_deref().map(id).transpose()?,
             def: n.def,
@@ -989,10 +953,18 @@ fn resolve(
             None
         } else {
             let count = u32::try_from(n.occurrences.len()).map_err(|_| CodeRefused::TooLarge)?;
-            let mut out = Vec::with_capacity(5 + n.occurrences.len() * Occurrence::BYTES);
+            let bytes = n.occurrences.len().checked_mul(Occurrence::BYTES);
+            let mut out = Vec::with_capacity(
+                bytes
+                    .and_then(|b| b.checked_add(5))
+                    .ok_or(CodeRefused::TooLarge)?,
+            );
             out.push(FACT_VERSION);
             out.extend_from_slice(&count.to_le_bytes());
-            for o in &n.occurrences {
+            for (i, o) in n.occurrences.iter().enumerate() {
+                if i % 1024 == 1023 {
+                    budget.check()?;
+                }
                 out.extend_from_slice(&id(&o.file)?.0.to_le_bytes());
                 put_range(&mut out, Some(o.range));
                 out.extend_from_slice(&o.roles.to_le_bytes());
@@ -1015,10 +987,6 @@ fn resolve(
             facts: [Some(definition.encode()), occurrences, snippet, symbol],
         });
     }
-    charge(
-        lease,
-        table::<((LocalId, RelId, LocalId), i64)>(input.edges.len()),
-    )?;
     let mut edges = BTreeMap::new();
     for e in &input.edges {
         budget.check()?;
@@ -1030,72 +998,48 @@ fn resolve(
     Ok(Child { nodes, edges })
 }
 
-/// Every node, fact and edge of `child` added: a base's records (the facts moved, not copied),
-/// their vectors charged on `lease` as they grow.
+/// Every node, fact and edge of `child` added: a base's records (the facts moved, not copied).
 ///
 /// # Errors
 /// The budget's refusal.
-fn base_records(child: Child, lease: &mut BudgetLease) -> Result<Records> {
+fn base_records(child: Child, budget: &QueryBudget) -> Result<Records> {
     let mut r = Records::default();
     for n in child.nodes {
-        push(
-            &mut r.nodes,
-            NodeOp {
-                node: n.node,
-                kind: OpKind::Add,
-            },
-            lease,
-        )?;
+        budget.check()?;
+        r.nodes.push(NodeOp {
+            node: n.node,
+            kind: OpKind::Add,
+        });
         for (key, fact) in FACT_KEYS.iter().zip(n.facts) {
             if let Some(payload) = fact {
-                push(
-                    &mut r.facts,
-                    FactOp {
-                        node: n.node,
-                        key: *key,
-                        kind: OpKind::Add,
-                        payload,
-                    },
-                    lease,
-                )?;
+                r.facts.push(FactOp {
+                    node: n.node,
+                    key: *key,
+                    kind: OpKind::Add,
+                    payload,
+                });
             }
         }
     }
     for (&(src, rel, dst), &weight) in &child.edges {
-        push(
-            &mut r.edges,
-            EdgeOp {
-                src,
-                rel,
-                dst,
-                kind: OpKind::Add,
-                attr: Attr { weight, ts: 0 },
-            },
-            lease,
-        )?;
+        budget.check()?;
+        r.edges.push(EdgeOp {
+            src,
+            rel,
+            dst,
+            kind: OpKind::Add,
+            attr: Attr { weight, ts: 0 },
+        });
     }
     Ok(r)
-}
-
-/// Push `item` onto `v`, first charging on `lease` the capacity a full `v` doubles by.
-///
-/// # Errors
-/// The budget's refusal.
-fn push<T>(v: &mut Vec<T>, item: T, lease: &mut BudgetLease) -> Result<()> {
-    if v.len() == v.capacity() {
-        let more = v.capacity().max(8);
-        charge(lease, (more * size_of::<T>()) as u64)?;
-        v.reserve_exact(more);
-    }
-    v.push(item);
-    Ok(())
 }
 
 /// The records that turn the parent's view into `child` (Wave 2 7.8, explicit removals): a
 /// vanished node is removed (its edges and facts go with it), a cleared fact and a vanished
 /// edge between surviving nodes are removed, a new or changed one is added; an edge whose
 /// weight is unchanged keeps the parent's attributes. A fact is moved out of `child`, not
-/// copied. The records' vectors and the lookup tables are charged on `lease` first.
+/// copied. The input's side is in the import's reservation ([`import_bytes`]); a removed
+/// node or edge (the parent's side) is charged on `lease` as it is found.
 ///
 /// # Errors
 /// The budget's refusal; the parent view's errors.
@@ -1106,38 +1050,30 @@ fn diff(
     budget: &QueryBudget,
 ) -> Result<Records> {
     let mut r = Records::default();
-    charge(lease, table::<LocalId>(child.nodes.len()))?;
-    let present: HashSet<LocalId> = child.nodes.iter().map(|n| n.node).collect();
+    let mut present = HashSet::with_capacity(child.nodes.len());
+    for n in &child.nodes {
+        budget.check()?;
+        present.insert(n.node);
+    }
     for n in parent.nodes(budget) {
         let n = n.map_err(graph_error)?;
         if !present.contains(&n) {
-            push(
-                &mut r.nodes,
-                NodeOp {
-                    node: n,
-                    kind: OpKind::Remove,
-                },
-                lease,
-            )?;
+            charge(lease, NODE_BYTES)?;
+            r.nodes.push(NodeOp {
+                node: n,
+                kind: OpKind::Remove,
+            });
         }
     }
-    // at most every child edge is kept
-    charge(
-        lease,
-        table::<((LocalId, RelId, LocalId), i64)>(child.edges.len()),
-    )?;
     let mut kept: HashMap<(LocalId, RelId, LocalId), i64> = HashMap::new();
     for n in child.nodes {
+        budget.check()?;
         let had = parent.contains(n.node);
         if !had {
-            push(
-                &mut r.nodes,
-                NodeOp {
-                    node: n.node,
-                    kind: OpKind::Add,
-                },
-                lease,
-            )?;
+            r.nodes.push(NodeOp {
+                node: n.node,
+                kind: OpKind::Add,
+            });
         }
         for (key, fact) in FACT_KEYS.iter().zip(n.facts) {
             let old = if had { parent.fact(n.node, *key) } else { None };
@@ -1147,16 +1083,12 @@ fn diff(
                 (Some(_), None) => OpKind::Remove,
                 (None, None) => continue,
             };
-            push(
-                &mut r.facts,
-                FactOp {
-                    node: n.node,
-                    key: *key,
-                    kind,
-                    payload: fact.unwrap_or_default(),
-                },
-                lease,
-            )?;
+            r.facts.push(FactOp {
+                node: n.node,
+                key: *key,
+                kind,
+                payload: fact.unwrap_or_default(),
+            });
         }
         if !had {
             continue;
@@ -1170,33 +1102,27 @@ fn diff(
             if child.edges.contains_key(&edge) {
                 kept.insert(edge, attr.weight);
             } else {
-                push(
-                    &mut r.edges,
-                    EdgeOp {
-                        src: n.node,
-                        rel,
-                        dst,
-                        kind: OpKind::Remove,
-                        attr: Attr::default(),
-                    },
-                    lease,
-                )?;
+                charge(lease, EDGE_BYTES)?;
+                r.edges.push(EdgeOp {
+                    src: n.node,
+                    rel,
+                    dst,
+                    kind: OpKind::Remove,
+                    attr: Attr::default(),
+                });
             }
         }
     }
     for (&(src, rel, dst), &weight) in &child.edges {
+        budget.check()?;
         if kept.get(&(src, rel, dst)) != Some(&weight) {
-            push(
-                &mut r.edges,
-                EdgeOp {
-                    src,
-                    rel,
-                    dst,
-                    kind: OpKind::Add,
-                    attr: Attr { weight, ts: 0 },
-                },
-                lease,
-            )?;
+            r.edges.push(EdgeOp {
+                src,
+                rel,
+                dst,
+                kind: OpKind::Add,
+                attr: Attr { weight, ts: 0 },
+            });
         }
     }
     Ok(r)
@@ -1549,6 +1475,39 @@ mod tests {
             matches!(&err, StoreError::BudgetExceeded(e) if e.limit == Limit::Memory),
             "{err}"
         );
+    }
+
+    /// An import whose copies pass 16 MiB while each input text is far below it refuses
+    /// and writes nothing: a 6 MiB snippet (its fact, the encoder's section and the extent
+    /// each hold it), and a 3 MiB key of a symbol without a name (its row holds it three
+    /// times, beside the row's props as JSON and the content hash's input).
+    #[test]
+    fn an_import_whose_copies_pass_the_maintenance_memory_refuses_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("kaban-code-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = CatalogCfg {
+            maintenance_memory_mib: 16,
+            ..CatalogCfg::default()
+        };
+        let f = Fixture {
+            store: open(&dir, cfg),
+            dir: Scratch(dir),
+        };
+        let snippet = CodeNode {
+            snippet: Some("s".repeat(6 << 20)),
+            ..described("snippet", "f", "A", 1)
+        };
+        let unnamed = described(&"k".repeat(3 << 20), "", "A", 1);
+        for (case, symbol) in [("snippet", snippet), ("unnamed", unnamed)] {
+            let before = stored(&f.store);
+            let err = import(&f.store, symbols(1, None, vec![symbol])).unwrap_err();
+            assert!(
+                matches!(&err, StoreError::BudgetExceeded(e) if e.limit == Limit::Memory),
+                "{case}: {err}"
+            );
+            assert_eq!(stored(&f.store), before, "{case}: nothing written");
+        }
     }
 
     /// Symbol `key` named `name` with `label`, defined at line `def`.
@@ -1920,12 +1879,13 @@ mod tests {
 
     /// What [`crash_at`] saw: every live view's chain before the child and after recovery,
     /// and each extent the views held before but none holds after, with whether its range read
-    /// nonzero before the child and all zero after the kill.
+    /// nonzero before the child and all zero after the kill, and what recovery did.
     #[cfg(feature = "failpoints")]
     struct Crash {
         before: Vec<Vec<(i64, String, bool)>>,
         after: Vec<Vec<(i64, String, bool)>>,
         retired: Vec<(i64, bool, bool)>,
+        recovered: crate::RecoverReport,
     }
 
     /// Kill a child folding the code views at `point` (for a reclamation point, reclaiming
@@ -2016,7 +1976,7 @@ mod tests {
                 (id, nonzero, zeroed)
             })
             .collect();
-        f.store.recover_catalog().unwrap();
+        let recovered = f.store.recover_catalog().unwrap();
         let report = f.store.verify_catalog().unwrap();
         assert_eq!(report.inconsistencies(), 0, "{point}: {report:?}");
         assert_eq!(answers(&f.store), merged, "{point}: every view as before");
@@ -2030,6 +1990,7 @@ mod tests {
             before,
             after,
             retired,
+            recovered,
         }
     }
 
@@ -2039,6 +2000,14 @@ mod tests {
         let c = crash_at("publish.after_append");
         assert_eq!(c.after, c.before, "every view's chain as before");
         assert_eq!(c.retired, [], "nothing retired");
+        let r = &c.recovered;
+        assert!(!r.maintenance_live, "recovery ran: {r:?}");
+        assert!(r.claims_cleared >= 1, "the fold's claim cleared: {r:?}");
+        assert_eq!(
+            r.ranges_reclaimed.len(),
+            1,
+            "the appended range reclaimed: {r:?}"
+        );
     }
 
     #[cfg(feature = "failpoints")]
@@ -2047,6 +2016,14 @@ mod tests {
         let c = crash_at("publish.before_commit");
         assert_eq!(c.after, c.before, "every view's chain as before");
         assert_eq!(c.retired, [], "nothing retired");
+        let r = &c.recovered;
+        assert!(!r.maintenance_live, "recovery ran: {r:?}");
+        assert!(r.claims_cleared >= 1, "the fold's claim cleared: {r:?}");
+        assert_eq!(
+            r.ranges_reclaimed.len(),
+            1,
+            "the appended range reclaimed: {r:?}"
+        );
     }
 
     #[cfg(feature = "failpoints")]
