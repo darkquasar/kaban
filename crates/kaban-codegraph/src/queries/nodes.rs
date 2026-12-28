@@ -28,10 +28,11 @@ pub const NODE_BY_FILE: &str =
 /// The row with the public id `?2`.
 pub const NODE_BY_ID: &str = node_rows!("SELECT ?2 AS id", "TRUE");
 
-/// The non-external symbols whose normalised key is `?2` (`symbol_unique`).
+/// The symbols whose normalised key is `?2` and that the view defines in a file
+/// (`symbol_unique`): external at a commit is the view's fact, not the row's latest flag.
 pub const SYMBOL_BY_KEY: &str = node_rows!(
-    "SELECT id FROM \"code:Symbol\" WHERE key = ?2 AND external = 0",
-    "TRUE"
+    "SELECT id FROM \"code:Symbol\" WHERE key = ?2",
+    "c.file IS NOT NULL"
 );
 
 /// Every row whose display name is `?2`, whatever its kind, label or `external` flag.
