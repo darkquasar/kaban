@@ -1554,6 +1554,8 @@ dependencies = [
  "kaban-codegraph",
  "kaban-core",
  "kaban-policy",
+ "kaban-store-sqlite",
+ "kaban-vtab",
  "proc-macro2",
  "protobuf",
  "rusqlite",

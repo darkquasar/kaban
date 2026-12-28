@@ -34,6 +34,9 @@ kaban-codegraph = { workspace = true, features = ["instrumented"] }
 # Row dumps, the schema walk and the FTS `MATCH` assertions over a published snapshot in `tests/`
 # only (GM3 deviation 1); production sources carry no SQL (`sql_boundary`).
 rusqlite.workspace = true
+# `code_layers`: commits imported through `apply_batch` and read through the code functions.
+kaban-store-sqlite.workspace = true
+kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # the query allocator before the first SQLite call
 
 [lints]
 workspace = true
