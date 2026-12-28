@@ -318,22 +318,27 @@ impl KabanApi {
     /// symbol of the head's code view holds (`snapshot_mismatch`; spec 11 T17: membership is
     /// the view's, so a symbol removed at the head is stale although an older view keeps its
     /// row), in id order: `n: <count>; snapshot: <commit>[; anchors: <id> code:
-    /// snapshot_mismatch symbol: <key>, ..]`. An ambiguous key is not stale. Without any code
-    /// row, or without a code view at the head, nothing can be called renamed: the check cannot
-    /// inspect and names no anchor. Reads only.
+    /// snapshot_mismatch symbol: <key>, ..]`. An ambiguous key is not stale. Without a code view
+    /// at the head (no code imported, or none at the head) nothing can be called renamed: the
+    /// check cannot inspect and names no anchor; a view that fails to read fails the check.
+    /// Reads only.
     fn stale_anchors(&self) -> (bool, String) {
         let (ws, repo) = (self.config.workspace.as_str(), self.config.repo.as_deref());
-        match SqliteCodeReader::any_code(self.store.as_ref()) {
-            Ok(true) => {}
-            Ok(false) => return (true, "cannot inspect: no code imported".to_owned()),
-            Err(e) => return (false, format!("not checked: {e}")),
-        }
+        // the head's view is probed itself (a live import with no rows is a view); only its
+        // absence is "cannot inspect", a view that fails to read is a failed check
         let head = match self.resolve_current() {
             Ok(head) => head,
             Err(CodeError::SnapshotTooNew) => {
                 return (true, "cannot inspect: snapshot too new".to_owned());
             }
-            Err(_) => return (true, "cannot inspect: no snapshot".to_owned()),
+            Err(CodeError::NoSnapshot) => {
+                return match SqliteCodeReader::any_code(self.store.as_ref()) {
+                    Ok(false) => (true, "cannot inspect: no code imported".to_owned()),
+                    Ok(true) => (true, "cannot inspect: no snapshot".to_owned()),
+                    Err(e) => (false, format!("not checked: {e}")),
+                };
+            }
+            Err(e) => return (false, format!("not checked: {e}")),
         };
         let mut stale = Vec::new();
         let mut offset = 0usize;

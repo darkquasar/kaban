@@ -303,7 +303,16 @@ pub fn build_dictionary_at(
     if cfg.v4_symbols {
         // the imported `Symbol` row of each anchored key (spec 11 T16; TXT-04: the name's
         // parts come from the one identifier splitter)
-        let head = head.map(|api| api.resolve_current().ok());
+        // no usable view at the head is no alias from it; a view that fails to read fails the
+        // build (never read as absence)
+        let head = match head.map(kaban_api::KabanApi::resolve_current) {
+            None => None,
+            Some(Ok(resolved)) => Some(Some(resolved)),
+            Some(Err(kaban_api::CodeError::NoSnapshot | kaban_api::CodeError::SnapshotTooNew)) => {
+                Some(None)
+            }
+            Some(Err(e)) => return Err(kaban_api::ApiError::from(e).into()),
+        };
         for (key, targets) in &symbols {
             // (name, label, path) of each symbol the key names: the head view's one, else the
             // latest rows'
