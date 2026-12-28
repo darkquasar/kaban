@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{
@@ -430,8 +431,9 @@ impl CodeClass {
         if input.parent.as_ref() == Some(&input.commit) {
             return Err(CodeRefused::SelfParent.into());
         }
-        let maintenance = catalog.maintenance_budget();
-        let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
+        // the maintenance memory, under the import's own deadline (`code_import_deadline_ms`)
+        let deadline = Duration::from_millis(catalog.config().code_import_deadline_ms);
+        let budget = QueryBudget::new(catalog.maintenance_budget().memory_bytes, Some(deadline));
         // held until the view is published; taken before any copy of the input
         let mut lease = budget.reserve(import_bytes(input, ws, &budget)?)?;
         for (k, _) in &input.meta {
@@ -1975,6 +1977,28 @@ mod tests {
         let before = stored(&f.store);
         let result = import(&f.store, symbols(1, None, keys));
         assert!(memory_refused(&result), "{result:?}");
+        assert_eq!(stored(&f.store), before, "nothing written");
+    }
+
+    /// A code import runs under `catalog.code_import_deadline_ms`, not the maintenance
+    /// deadline: a deadline of 0 ms refuses it before anything is written while the
+    /// maintenance deadline stays at its default.
+    #[test]
+    fn a_code_import_runs_under_its_own_configured_deadline() {
+        let mut f = budgeted("deadline", CatalogCfg::default().maintenance_memory_mib);
+        f.store.set_catalog_config_unchecked(CatalogCfg {
+            code_import_deadline_ms: 0,
+            ..CatalogCfg::default()
+        });
+        let before = stored(&f.store);
+        let result = import(
+            &f.store,
+            symbols(1, None, vec![described("s", "f", "A", 1)]),
+        );
+        assert!(
+            matches!(&result, Err(StoreError::BudgetExceeded(e)) if e.limit == Limit::Time),
+            "{result:?}"
+        );
         assert_eq!(stored(&f.store), before, "nothing written");
     }
 

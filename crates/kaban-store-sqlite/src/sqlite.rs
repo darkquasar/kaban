@@ -329,6 +329,13 @@ impl SqliteStore {
         Ok(self)
     }
 
+    /// Bind `catalog` without `CatalogCfg::validate`: a unit test's way to a budget no valid
+    /// configuration sets (a deadline of 0 ms refuses at its first poll, with no timing).
+    #[cfg(test)]
+    pub(crate) fn set_catalog_config_unchecked(&mut self, catalog: CatalogCfg) {
+        self.catalog.configure(catalog);
+    }
+
     fn validate_catalog_config(config: &CatalogCfg) -> Result<()> {
         config.validate().map_err(|e| {
             let key = match e {

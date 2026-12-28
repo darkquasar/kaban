@@ -64,6 +64,18 @@ When `kaban` runs outside a git repository, or the repository's refs cannot be r
 the pass skips retention rather than treating every layer as unprotected, and
 `retention_skipped` says why; it is `null` when retention ran.
 
+A code import (`kaban-index index --db`) runs under its own upper limit,
+`catalog.code_import_deadline_ms` (default 300000, five minutes), not the 30-second
+`catalog.maintenance_deadline_ms` that bounds the other maintenance work. Before the
+import starts, `kaban-index` prints one line on stderr with the repository, the short
+commit, the file and symbol counts and that limit. An import that runs past it imports
+nothing and its error names the key; raise it for a larger repository:
+
+```yaml
+catalog:
+  code_import_deadline_ms: 900000
+```
+
 A purge (`kaban forget --mode purge`) also removes the record from every code layer
 that holds it, and compaction never brings it back.
 

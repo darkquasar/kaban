@@ -44,6 +44,7 @@ use anyhow::Context;
 use clap::Parser;
 use kaban_core::config::{ConfigError, EngineConfig, Isolation};
 use kaban_core::process::{InheritedFds, ProcessError};
+use kaban_core::query_budget::Limit;
 use kaban_core::{Actor, IngestStore, StoreError, WorkspaceId, WriteBatch, WriteCtx};
 use kaban_index::IndexError;
 use kaban_index::cli::{Cli, IndexArgs, NsHelperArgs, Verb};
@@ -260,6 +261,15 @@ fn skipped_targets(log: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// `ms` as the largest whole unit it is a multiple of: `5 min`, `90 s`, `1500 ms`.
+fn duration_text(ms: u64) -> String {
+    match ms {
+        m if m > 0 && m % 60_000 == 0 => format!("{} min", m / 60_000),
+        m if m > 0 && m % 1_000 == 0 => format!("{} s", m / 1_000),
+        m => format!("{m} ms"),
+    }
 }
 
 #[allow(clippy::print_stderr)]
@@ -1267,6 +1277,23 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
         committed_at_ms,
         meta_rows.rows,
     ));
+    // what the import is about to do and the most it may take (owner decision 2026-12-28)
+    let deadline_ms = cfg.catalog.code_import_deadline_ms;
+    let sha = commit.to_string();
+    say(
+        policy,
+        &format!(
+            "indexing {} @ {}: {} files, {} symbols; upper limit {} (catalog.code_import_deadline_ms)",
+            repo.file_name().map_or_else(
+                || repo.display().to_string(),
+                |n| n.to_string_lossy().into_owned()
+            ),
+            sha.get(..7).unwrap_or(&sha),
+            rows.files().len(),
+            rows.symbols().len(),
+            duration_text(deadline_ms),
+        ),
+    );
     // written as the configured actor under the configured catalog settings
     let applied = SqliteStore::open_as(
         &args.db,
@@ -1281,6 +1308,15 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             reason,
             "the database refused the commit's code graph; nothing imported",
             4,
+        ),
+        StoreError::BudgetExceeded(e) if e.limit == Limit::Time => ctx.fail(
+            "import_failed",
+            &format!(
+                "the import ran past its upper limit of {}; nothing imported. Raise \
+                 catalog.code_import_deadline_ms to give it longer",
+                duration_text(deadline_ms)
+            ),
+            5,
         ),
         _ => ctx.fail(
             "import_failed",

@@ -396,6 +396,8 @@ pub struct CatalogCfg {
     pub maintenance_memory_mib: u64,
     /// Deadline of one maintenance unit of work, in ms.
     pub maintenance_deadline_ms: u64,
+    /// Deadline of one code import (`kaban-index index --db`), in ms.
+    pub code_import_deadline_ms: u64,
     /// Live views besides `main` that compaction keeps, newest by last use (amendment 3.2):
     /// the older ones are marked `needs_reimport` and their extents retire.
     pub view_retention: u32,
@@ -413,6 +415,9 @@ impl Default for CatalogCfg {
             maintenance_memory_mib: default_maintenance_memory_mib(physical_memory_mib()),
             // 7.6 (2026-11-18): fold of 5M edges, VmHWM 1,605,864 KiB, ran 9.9 s (debug build)
             maintenance_deadline_ms: 30_000,
+            // owner decision 2026-12-28: the base import of a commit of kaban itself ran past
+            // 30 s; five minutes holds a repository of that size with room to spare
+            code_import_deadline_ms: 300_000,
             // amendment 3.2: the retention count of views besides `main`
             view_retention: 200,
         }
@@ -505,6 +510,10 @@ impl CatalogCfg {
             (
                 "catalog.maintenance_deadline_ms",
                 self.maintenance_deadline_ms < MIN_MAINTENANCE_DEADLINE_MS,
+            ),
+            (
+                "catalog.code_import_deadline_ms",
+                self.code_import_deadline_ms < MIN_MAINTENANCE_DEADLINE_MS,
             ),
             ("catalog.view_retention", self.view_retention == 0),
         ];
@@ -905,6 +914,10 @@ mod catalog_tests {
             (
                 "maintenance_deadline_ms: 0",
                 "catalog.maintenance_deadline_ms",
+            ),
+            (
+                "code_import_deadline_ms: 99",
+                "catalog.code_import_deadline_ms",
             ),
             (
                 "maintenance_deadline_ms: 99",

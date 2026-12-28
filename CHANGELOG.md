@@ -23,6 +23,9 @@
 - A code import reserves its whole memory need up front against
   `catalog.maintenance_memory_mib` (default 1 GiB, at most half the physical memory) and
   imports nothing when it does not fit. Larger repositories (about 500,000 lines of Go) need a larger value.
+- A code import runs under its own deadline, `catalog.code_import_deadline_ms` (default
+  five minutes), separate from `catalog.maintenance_deadline_ms`; `kaban-index` prints
+  the import's size and that limit before it starts, and a refusal names the key.
 
 
 - SQLite storage, Tantivy text search, document ingestion and governance.
