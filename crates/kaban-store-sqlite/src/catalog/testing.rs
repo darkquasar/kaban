@@ -1368,22 +1368,36 @@ pub fn stage_graph_sediment(store: &SqliteStore, payload: &[u8]) -> Result<()> {
 }
 
 /// The reads `kaban bench code` compares code views by (spec 11 S3 gate), their one SQL copy
-/// beside the functions they call (`query::code_functions`): every row of the label
-/// `code:<kind>` with its `code_node` facts, a prefix that selects the stable key `s.key`
-/// first so the caller pages it with `WHERE s.key > ?1`.
+/// beside the functions they call (`query::code_functions`): one page of the label
+/// `code:<kind>`, the `page` keys after the stable key `?1` in key order, each with its
+/// `code_node` facts. The keys are paged before the join, so a page evaluates `code_node` for
+/// its own rows only.
 #[must_use]
-pub fn code_nodes(kind: &str) -> String {
+pub fn code_nodes(kind: &str, page: usize) -> String {
     format!(
         "SELECT s.key, s.id, c.present, c.file, c.def_start_line, c.def_start_col, \
          c.def_end_line, c.def_end_col, c.enc_start_line, c.enc_start_col, c.enc_end_line, \
          c.enc_end_col, c.roles, c.raw, c.language, c.is_test \
-         FROM \"code:{kind}\" s JOIN code_node(s.id) c"
+         FROM {} s JOIN code_node(s.id) c ORDER BY s.key",
+        key_page(kind, page)
     )
 }
 
-/// Every symbol's key and `code_snippet`, paged like [`code_nodes`].
-pub const CODE_SNIPPETS: &str =
-    "SELECT s.key, c.snippet FROM \"code:Symbol\" s JOIN code_snippet(s.id) c";
+/// One page of symbol keys, as [`code_nodes`], each with its `code_snippet` (null without one,
+/// so a page holds one row per key).
+#[must_use]
+pub fn code_snippets(page: usize) -> String {
+    format!(
+        "SELECT s.key, c.snippet FROM {} s LEFT JOIN code_snippet(s.id) c ORDER BY s.key",
+        key_page("Symbol", page)
+    )
+}
+
+/// The `page` keys of the label `code:<kind>` after `?1`, with their ids.
+fn key_page(kind: &str, page: usize) -> String {
+    format!("(SELECT key, id FROM \"code:{kind}\" WHERE key > ?1 ORDER BY key LIMIT {page})")
+}
+
 /// The node `?1`'s `code_node` facts.
 pub const CODE_NODE: &str = "SELECT * FROM code_node(?1)";
 /// The view's import meta.
@@ -1393,6 +1407,18 @@ pub const CODE_META: &str = "SELECT meta FROM code_meta()";
 #[must_use]
 pub fn code_expand(rels: &str, cap: usize) -> String {
     format!("SELECT kind, from_id, rel, id FROM expand(?1, '{rels}', 1, {cap})")
+}
+
+/// The outgoing edges (`source, from_id, rel, id`) of every node of the label `code:<kind>`
+/// whose key is after `?1` and at most `?2`, each node's depth-1 expansion over `rels` capped
+/// at `cap` nodes: one statement for a batch of keys.
+#[must_use]
+pub fn code_expand_keys(kind: &str, rels: &str, cap: usize) -> String {
+    format!(
+        "SELECT s.id, e.from_id, e.rel, e.id \
+         FROM (SELECT id FROM \"code:{kind}\" WHERE key > ?1 AND key <= ?2) s \
+         JOIN expand(s.id, '{rels}', 1, {cap}) e WHERE e.kind = 'edge'"
+    )
 }
 
 /// One page of the file `?1`'s occurrences in a stable order: `limit` rows after `offset`.

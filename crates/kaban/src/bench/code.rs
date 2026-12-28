@@ -13,11 +13,14 @@
 //!   dedup  : bytes of P / sum of bytes of Q_k (target <= 0.2)
 //!   per depth k, P and Q_k at code@C_k, every id read back as its stable key:
 //!     gate : present nodes, the code_node facts of each, the outgoing edges of each
-//!            (expand, depth 1: every node is a neighbour probe), occurrences per file,
-//!            snippets equal; the rows P holds and C_k does not are absent from Q_k
+//!            (expand, depth 1: every node is a neighbour probe, a batch of keys per statement,
+//!            a cut batch read again node by node; a node whose own expand is cut fails the
+//!            gate), occurrences per file, snippets equal; the rows P holds and C_k does not
+//!            are absent from Q_k
 //!     read : code_node + expand on up to 1,000 symbols, P / Q_k p50 (<= 2x, informational)
 //!     rekey: code_meta's `import:rekeyed_keys` / present non-local nodes (< 0.2%)
-//!   ==> one JSONL line per depth, then the summary line (also printed); exit 1 when a gate fails
+//!   ==> one stderr line per phase; one JSONL line per depth, then the summary line (also
+//!       printed); exit 1 when a gate fails
 //! ```
 
 use std::path::PathBuf;
@@ -79,12 +82,14 @@ pub(crate) fn run(args: &Args) -> ExitCode {
 mod imp {
     use super::Args;
     use crate::bench::report::{machine_profile, raw_series};
+    use crate::cli::output::print_error;
     use anyhow::{Context, Result, bail, ensure};
     use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, Spec};
     use kaban_core::{CommitSha, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, ViewName};
     use kaban_store_sqlite::SqliteStore;
     use kaban_store_sqlite::catalog_testing::{
-        CODE_META, CODE_NODE, CODE_SNIPPETS, code_expand, code_nodes, code_occurrences,
+        CODE_META, CODE_NODE, code_expand, code_expand_keys, code_nodes, code_occurrences,
+        code_snippets,
     };
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -102,8 +107,9 @@ mod imp {
     /// Every code rel, for the edge probes.
     const RELS: &str = "code:REFERENCES,code:CONTAINS,code:DEFINED_IN,code:IMPLEMENTS,\
                         code:IMPLEMENTS_MEMBER,code:TESTED_BY,code:TYPE_OF";
-    /// The code row kinds (`code.yaml`), each keyed by its stable key.
-    const KINDS: [&str; 3] = ["Symbol", "CodeFile", "CodeLocal"];
+    /// The code row kinds (`code.yaml`), each keyed by its stable key, with the nodes one
+    /// batched expand statement covers (locals have few edges, symbols and files more).
+    const KINDS: [(&str, usize); 3] = [("Symbol", 50), ("CodeFile", 50), ("CodeLocal", 200)];
     const READ_PROBES: usize = 1000;
     const STATEMENT_TIME: Duration = Duration::from_secs(60);
     const PRODUCER_DEADLINE: Duration = Duration::from_hours(2);
@@ -251,7 +257,9 @@ mod imp {
             checkout: dir.join("checkout"),
             args,
         };
-        let repo = args.repo.as_os_str().to_string_lossy();
+        // relative to the caller's directory: `git clone` runs from the scratch directory
+        let repo = std::path::absolute(&args.repo)?;
+        let repo = repo.as_os_str().to_string_lossy();
         let checkout = children.checkout.to_string_lossy();
         children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let n = args.commits.to_string();
@@ -283,9 +291,15 @@ mod imp {
                 &children.checkout,
                 &["checkout", "-q", "--detach", commit.as_str()],
             )?;
-            imports.push(
-                json!({"chain": children.index(&chain)?, "alone": children.index(&alone(k))?}),
-            );
+            let (chained, alone) = (children.index(&chain)?, children.index(&alone(k))?);
+            print_error(&format!(
+                "bench code: import {}/{} chain {} ms, alone {} ms",
+                k + 1,
+                commits.len(),
+                chained["wall_ms"],
+                alone["wall_ms"]
+            ));
+            imports.push(json!({"chain": chained, "alone": alone}));
         }
         // the bytes before a read opens a project
         let chain_bytes = entry_bytes(&chain)?;
@@ -304,11 +318,22 @@ mod imp {
         for (k, commit) in commits.iter().enumerate() {
             let q = SqliteStore::open(&alone(k).join("kaban.db"), &keys)?;
             let view = ViewName::Code(commit.clone());
+            let phase = Instant::now();
             let layered = observe(&p, &view)?;
             let flat = observe(&q, &view)?;
             let (gate, pass) = gate(&layered, &flat);
             valid &= pass;
+            print_error(&format!(
+                "bench code: depth {k} observe {:.1} s, gate pass {pass}",
+                phase.elapsed().as_secs_f64()
+            ));
+            let phase = Instant::now();
             let read = read_cost(&p, &q, &view, &layered, &flat)?;
+            print_error(&format!(
+                "bench code: depth {k} read {:.1} s, ratio p50 {}",
+                phase.elapsed().as_secs_f64(),
+                read["ratio_p50"]
+            ));
             worst_read = worst_read.max(read["ratio_p50"].as_f64().unwrap_or(f64::NAN));
             let nodes = layered
                 .nodes
@@ -316,6 +341,9 @@ mod imp {
                 .filter(|k| !k.starts_with("CodeLocal "))
                 .count();
             let rekey = rekeyed_keys(&p, &view)?;
+            print_error(&format!(
+                "bench code: depth {k} rekey {rekey} of {nodes} keys"
+            ));
             if k > 0 {
                 rekeyed += rekey;
                 rekey_nodes += nodes;
@@ -394,19 +422,13 @@ mod imp {
             .with_context(|| format!("{sql} at {view}"))
     }
 
-    /// Every row of `sql`, a statement over a stable key `s.key` (its first cell) taking the
-    /// last key seen as `?1`, page by page.
+    /// Every row of `sql`, a page of [`PAGE`] rows, one per stable key (its first cell), after
+    /// the last key seen as `?1`, page by page.
     fn by_key(store: &SqliteStore, view: &ViewName, sql: &str) -> Result<Vec<Vec<SqlValue>>> {
         let mut out = Vec::new();
         let mut last = String::new();
         loop {
-            let page = query(
-                store,
-                view,
-                &format!("{sql} WHERE s.key > ?1 ORDER BY s.key LIMIT {PAGE}"),
-                &[&last],
-            )?
-            .rows;
+            let page = query(store, view, sql, &[&last])?.rows;
             let full = page.len() == PAGE;
             if let Some(SqlValue::Text(key)) = page.last().and_then(|row| row.first()) {
                 last.clone_from(key);
@@ -433,7 +455,7 @@ mod imp {
         occurrences: BTreeMap<String, Vec<String>>,
         /// Each present symbol's snippet.
         snippets: BTreeMap<String, String>,
-        /// Nodes whose edges reached the `expand` cap (compared as returned).
+        /// Nodes whose own `expand` reached its cap: their edges are incomplete.
         capped: usize,
     }
 
@@ -441,8 +463,9 @@ mod imp {
         let mut seen = Observed::default();
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let mut facts = Vec::new();
-        for kind in KINDS {
-            for row in by_key(store, view, &code_nodes(kind))? {
+        let mut keys: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+        for (kind, _) in KINDS {
+            for row in by_key(store, view, &code_nodes(kind, PAGE))? {
                 let (SqlValue::Text(key), SqlValue::Text(id)) = (&row[0], &row[1]) else {
                     bail!("a {kind} row without a key or an id");
                 };
@@ -450,6 +473,9 @@ mod imp {
                 names.insert(id.clone(), name.clone());
                 if row[2] == SqlValue::Integer(1) {
                     seen.ids.insert(name.clone(), id.clone());
+                    keys.entry(kind)
+                        .or_default()
+                        .push((key.clone(), name.clone()));
                     facts.push((name, row));
                 } else {
                     seen.absent.insert(name);
@@ -464,18 +490,51 @@ mod imp {
             let cells: Vec<String> = row[3..].iter().map(keyed).collect();
             seen.nodes.insert(name, cells.join(" "));
         }
+        // a batch of keys per statement; a cut batch is read again node by node
+        let edge = |from: &SqlValue, rel: &SqlValue, to: &SqlValue| {
+            format!("{} {} {}", keyed(from), keyed(rel), keyed(to))
+        };
         let expand = code_expand(RELS, PAGE);
-        for (name, id) in &seen.ids {
-            let set = query(store, view, &expand, &[id])?;
-            seen.capped += usize::from(set.truncated);
-            let mut edges: Vec<String> = set
-                .rows
-                .iter()
-                .filter(|r| r[0] == SqlValue::Text("edge".into()))
-                .map(|r| format!("{} {} {}", keyed(&r[1]), keyed(&r[2]), keyed(&r[3])))
-                .collect();
-            edges.sort();
-            seen.edges.insert(name.clone(), edges);
+        for (kind, batch) in KINDS {
+            let sql = code_expand_keys(kind, RELS, PAGE);
+            let mut after = String::new();
+            for chunk in keys.get(kind).map_or(&[][..], Vec::as_slice).chunks(batch) {
+                let last = &chunk[chunk.len() - 1].0;
+                let set = query(store, view, &sql, &[&after, last])?;
+                after.clone_from(last);
+                if !set.truncated {
+                    let mut by_source: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                    for r in &set.rows {
+                        let SqlValue::Text(source) = &r[0] else {
+                            bail!("an edge of a {kind} batch without its source");
+                        };
+                        by_source
+                            .entry(source)
+                            .or_default()
+                            .push(edge(&r[1], &r[2], &r[3]));
+                    }
+                    for (_, name) in chunk {
+                        let mut edges = by_source
+                            .remove(seen.ids[name].as_str())
+                            .unwrap_or_default();
+                        edges.sort();
+                        seen.edges.insert(name.clone(), edges);
+                    }
+                    continue;
+                }
+                for (_, name) in chunk {
+                    let set = query(store, view, &expand, &[&seen.ids[name]])?;
+                    seen.capped += usize::from(set.truncated);
+                    let mut edges: Vec<String> = set
+                        .rows
+                        .iter()
+                        .filter(|r| r[0] == SqlValue::Text("edge".into()))
+                        .map(|r| edge(&r[1], &r[2], &r[3]))
+                        .collect();
+                    edges.sort();
+                    seen.edges.insert(name.clone(), edges);
+                }
+            }
         }
         for name in seen.ids.keys().filter(|n| n.starts_with("CodeFile ")) {
             let path = &name["CodeFile ".len()..];
@@ -495,10 +554,10 @@ mod imp {
             rows.sort();
             seen.occurrences.insert(name.clone(), rows);
         }
-        let snippets = by_key(store, view, CODE_SNIPPETS)?;
+        let snippets = by_key(store, view, &code_snippets(PAGE))?;
         for row in snippets {
             let name = format!("Symbol {}", keyed(&row[0]));
-            if seen.ids.contains_key(&name) {
+            if row[1] != SqlValue::Null && seen.ids.contains_key(&name) {
                 seen.snippets.insert(name, keyed(&row[1]));
             }
         }
@@ -522,7 +581,10 @@ mod imp {
         let occurrences_equal = p.occurrences == q.occurrences;
         let snippet_mismatches =
             differ(&p.snippets, &q.snippets) + differ(&q.snippets, &p.snippets);
-        let pass = nodes_equal
+        // a capped expansion is incomplete: equal returned edges prove nothing
+        let pass = p.capped == 0
+            && q.capped == 0
+            && nodes_equal
             && removed_absent
             && definition_mismatches == 0
             && edges_equal
@@ -535,7 +597,8 @@ mod imp {
                 "definition_mismatches":definition_mismatches,"edges":count(&p.edges),
                 "edges_alone":count(&q.edges),"edges_equal":edges_equal,
                 "neighbour_probes":p.edges.len(),"neighbour_mismatches":neighbour_mismatches,
-                "expand_capped":p.capped,"occurrences":count(&p.occurrences),
+                "expand_capped":p.capped,"expand_capped_alone":q.capped,
+                "occurrences":count(&p.occurrences),
                 "occurrences_equal":occurrences_equal,"snippets":p.snippets.len(),
                 "snippet_mismatches":snippet_mismatches,"pass":pass}),
             pass,
