@@ -127,15 +127,11 @@ fn crate_graph_acyclic() {
             .any(|(name, _)| name == "kaban-codegraph"),
         "kaban-core must not depend on kaban-codegraph in any way"
     );
-    let store_to_codegraph: Vec<&str> = edges["kaban-store-sqlite"]
-        .iter()
-        .filter(|(name, _)| name == "kaban-codegraph")
-        .map(|(_, kind)| kind.as_str())
-        .collect();
-    assert_eq!(
-        store_to_codegraph,
-        vec!["dev"],
-        "store -> codegraph is dev-only"
+    assert!(
+        !edges["kaban-store-sqlite"]
+            .iter()
+            .any(|(name, _)| name == "kaban-codegraph"),
+        "kaban-store-sqlite must not depend on kaban-codegraph in any way (spec 11 T16)"
     );
     assert!(
         edges["kaban-api"]

@@ -8,7 +8,7 @@ use crate::control::SNAPSHOT_COMMIT;
 use crate::error::ApiError;
 use crate::types::CodeRefWire;
 use kaban_codegraph::HeadInput;
-use kaban_core::{CodeKind, CodeRef, GraphStore, QueryLimits, SqlValue, Statement, ViewName};
+use kaban_core::{CodeKind, CodeRef, GraphStore};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -157,7 +157,8 @@ pub(crate) fn name_of(name_path: &str) -> &str {
 /// `workspace` defined in the file and named like the path's last segment is the candidate,
 /// zero or several are `ambiguous_symbol`. A key is unique in its workspace (the row's dedup
 /// key), so no second check runs. `Ok(None)` when the rows cannot be read or the workspace
-/// has no `Symbol` row (no code imported): nothing is derived.
+/// has no `Symbol` row (no code imported): nothing is derived. The rows are paged through the
+/// store's listing (no SQL above the store seam, EN-E10).
 ///
 /// # Errors
 /// `Invalid("refs[].name_path: ambiguous_symbol")`.
@@ -167,36 +168,42 @@ pub(crate) fn derive_symbol(
     path: &str,
     name_path: &str,
 ) -> Result<Option<String>, ApiError> {
-    let statement = Statement {
-        sql: "SELECT s.key FROM \"code:Symbol\" s JOIN nodes n ON n.id = s.id \
-              WHERE s.path = ?1 AND s.name = ?2 AND s.external = 0 AND n.workspace = ?3 LIMIT 2"
-            .into(),
-        params: [path, name_of(name_path), workspace]
-            .map(|v| SqlValue::Text(v.to_owned()))
-            .into(),
-        view: ViewName::Main,
-    };
-    let rows = match store.query(&statement, &QueryLimits::default()) {
-        Ok(set) => set.rows,
-        Err(e) => {
-            tracing::debug!(error = ?e, "symbol derivation skipped");
-            return Ok(None);
+    const PAGE: usize = 500;
+    let name = name_of(name_path);
+    let mut found: Vec<String> = Vec::new();
+    let mut seen = 0usize;
+    loop {
+        let page = match store.list_nodes(CodeKind::Symbol.stored(), workspace, seen, PAGE) {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::debug!(error = ?e, "symbol derivation skipped");
+                return Ok(None);
+            }
+        };
+        seen += page.len();
+        let text = |n: &kaban_core::Node, k: &str| -> Option<String> {
+            n.props
+                .get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        found.extend(page.iter().filter_map(|n| {
+            let local = text(n, "path").as_deref() == Some(path)
+                && text(n, "name").as_deref() == Some(name)
+                && n.props.get("external").and_then(serde_json::Value::as_i64) == Some(0);
+            local.then(|| text(n, "key")).flatten()
+        }));
+        if found.len() > 1 || page.len() < PAGE {
+            break;
         }
-    };
-    let ambiguous = || ApiError::Invalid("refs[].name_path: ambiguous_symbol".into());
-    match rows.as_slice() {
-        [row] => match row.as_slice() {
-            [SqlValue::Text(key)] => Ok(Some(key.clone())),
-            _ => Err(ambiguous()),
-        },
+    }
+    match found.as_slice() {
+        [key] => Ok(Some(key.clone())),
         // no row at all: no code imported, nothing to verify against
-        [] if store
-            .list_nodes(CodeKind::Symbol.stored(), workspace, 0, 1)
-            .is_ok_and(|r| r.is_empty()) =>
-        {
-            Ok(None)
-        }
-        _ => Err(ambiguous()),
+        [] if seen == 0 => Ok(None),
+        _ => Err(ApiError::Invalid(
+            "refs[].name_path: ambiguous_symbol".into(),
+        )),
     }
 }
 
