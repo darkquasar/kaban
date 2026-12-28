@@ -528,7 +528,8 @@ impl CodeClass {
                     let (name, label) = named.unwrap_or_default();
                     let mut prior_bytes = 0_u64;
                     for text in [kind, key, name, label] {
-                        prior_bytes = prior_bytes.saturating_add(text_bytes(text, &budget)?);
+                        prior_bytes =
+                            prior_bytes.saturating_add(text_bytes(text, &budget)?.total());
                     }
                     charge(&mut lease, prior_bytes)?;
                     Ok(Some(Prior {
@@ -622,10 +623,17 @@ fn stored_meta(
     })
 }
 
-/// How many raw copies of an input text an import can hold (see [`text_bytes`]).
-const RAW_COPIES: u64 = 12;
-/// How many copies of a text as a JSON string an import can hold (see [`text_bytes`]).
-const ESCAPED_COPIES: u64 = 5;
+/// How many raw copies of an input text an import holds to its end (see [`text_bytes`]).
+const RAW_COPIES: u64 = 4;
+/// How many raw copies of an input text its row holds while it is written (see
+/// [`text_bytes`]).
+const ROW_RAW_COPIES: u64 = 8;
+/// How many copies of a text as a JSON string an import holds to its end (see
+/// [`text_bytes`]).
+const ESCAPED_COPIES: u64 = 1;
+/// How many copies of a text as a JSON string its row holds while it is written (see
+/// [`text_bytes`]).
+const ROW_ESCAPED_COPIES: u64 = 4;
 /// How many copies of a text's JSON string escaped again an import can hold (see
 /// [`text_bytes`]).
 const ESCAPED_TWICE_COPIES: u64 = 3;
@@ -635,15 +643,17 @@ const SNIPPET_COPIES: u64 = 4;
 /// Bytes per node of an import: its lookup tables, records and report entries, its seven
 /// fact buffers' allocations, its entry in its file's member set and [`MEMBERS`] (the fact,
 /// the encoder's section twice and the extent), and the extent encoder's working set for a
-/// node and seven facts (the graph's measured 300 B a record).
-const NODE_BYTES: u64 = 3072;
+/// node and seven facts (the graph's measured 300 B a record). With [`EDGE_BYTES`] this keeps
+/// a measured base import (73,421 nodes, 398,006 edges, 305 MiB of growth) at about twice its
+/// growth.
+const NODE_BYTES: u64 = 1536;
 /// How many copies of a kept row's stored props reading its first-seen commit holds, reserved
 /// before the read: the stored JSON, SQLite's parse, the extracted text and its copy into Rust
 /// (each at most the props' length).
 const PROPS_READ_COPIES: u64 = 4;
 /// Bytes per edge of an import, and per tombstone of a removed node's edge: its lookup
 /// tables, records, the seal's tombstone vectors and encoder working set.
-const EDGE_BYTES: u64 = 512;
+const EDGE_BYTES: u64 = 256;
 /// Bytes per occurrence of an import: its encoded fact, the encoder's section (its capacity
 /// twice) and the extent bytes.
 const OCCURRENCE_BYTES: u64 = 4 * Occurrence::BYTES as u64;
@@ -654,7 +664,8 @@ const IMPORT_BYTES: u64 = 64 << 10;
 /// What an import of `input` by workspace `ws` holds live at its peak, reserved on the
 /// maintenance budget before any copy of the input and held through append and publish:
 /// [`text_bytes`] of every text but a snippet (repository, workspace, meta, and each node's
-/// key, name, label, path, signature, doc, raw symbol and language), [`SNIPPET_COPIES`] times
+/// key, name, label, path, signature, doc, raw symbol and language; of the nodes' row copies
+/// only the largest row's, as rows are written one at a time), [`SNIPPET_COPIES`] times
 /// every snippet, [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an
 /// edge and [`IMPORT_BYTES`].
 ///
@@ -667,12 +678,14 @@ const IMPORT_BYTES: u64 = 64 << 10;
 /// # Errors
 /// The budget's refusal (polled per text and every 64 KiB of its JSON).
 fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Result<u64> {
-    let mut text = text_bytes(&input.repo, budget)?.saturating_add(text_bytes(ws, budget)?);
-    let (mut snippets, mut occurrences) = (0_u64, 0_u64);
+    let mut text = text_bytes(&input.repo, budget)?
+        .total()
+        .saturating_add(text_bytes(ws, budget)?.total());
+    let (mut snippets, mut occurrences, mut largest_row) = (0_u64, 0_u64, 0_u64);
     for (k, v) in &input.meta {
         text = text
-            .saturating_add(text_bytes(k, budget)?)
-            .saturating_add(text_bytes(v, budget)?);
+            .saturating_add(text_bytes(k, budget)?.total())
+            .saturating_add(text_bytes(v, budget)?.total());
     }
     for n in &input.nodes {
         let fields = [Some(&n.key), Some(&n.name), Some(&n.label), n.path.as_ref()];
@@ -682,13 +695,18 @@ fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Resul
             n.raw.as_ref(),
             n.language.as_ref(),
         ];
+        let mut row = 0_u64;
         for field in fields.into_iter().chain(more).flatten() {
-            text = text.saturating_add(text_bytes(field, budget)?);
+            let bytes = text_bytes(field, budget)?;
+            text = text.saturating_add(bytes.held);
+            row = row.saturating_add(bytes.row);
         }
+        largest_row = largest_row.max(row);
         snippets = snippets.saturating_add(n.snippet.as_deref().map_or(0, |s| s.len() as u64));
         occurrences = occurrences.saturating_add(n.occurrences.len() as u64);
     }
     Ok(text
+        .saturating_add(largest_row)
         .saturating_add(SNIPPET_COPIES.saturating_mul(snippets))
         .saturating_add(NODE_BYTES.saturating_mul(input.nodes.len() as u64))
         .saturating_add(OCCURRENCE_BYTES.saturating_mul(occurrences))
@@ -696,19 +714,36 @@ fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Resul
         .saturating_add(IMPORT_BYTES))
 }
 
+/// The bytes an import can hold of one input text.
+#[derive(Clone, Copy)]
+struct TextBytes {
+    /// Held to the import's end.
+    held: u64,
+    /// Held by the text's row while it is written, freed before the next row.
+    row: u64,
+}
+
+impl TextBytes {
+    fn total(self) -> u64 {
+        self.held.saturating_add(self.row)
+    }
+}
+
 /// The bytes an import can hold of `text`, from its exact lengths raw, as a JSON string
 /// (the writer's escaping) and as that string escaped again:
-/// - [`RAW_COPIES`]: a row's props value, text and `dup_key`, the content hash's input, the
-///   stored body, SQLite's bound, record and index copies; a name's or label's fact, the
-///   encoder's section (its capacity twice) and the extent;
-/// - [`ESCAPED_COPIES`]: the props JSON, the hash input and SQLite's bound and record copies
-///   of it; a key in the report's lists, a meta pair in the meta JSON;
+/// - [`ROW_RAW_COPIES`]: a row's props value, text and `dup_key`, the content hash's input,
+///   the stored body, SQLite's bound, record and index copies;
+/// - [`RAW_COPIES`]: a name's or label's fact, the encoder's section (its capacity twice) and
+///   the extent;
+/// - [`ROW_ESCAPED_COPIES`]: the props JSON, the hash input and SQLite's bound and record
+///   copies of it;
+/// - [`ESCAPED_COPIES`]: a key in the report's lists, a meta pair in the meta JSON;
 /// - [`ESCAPED_TWICE_COPIES`]: a reported key inside the meta JSON and SQLite's bound and
 ///   record copies of it.
 ///
 /// # Errors
 /// The budget's refusal (polled before the text and every 64 KiB of the text and its JSON).
-fn text_bytes(text: &str, budget: &QueryBudget) -> Result<u64> {
+fn text_bytes(text: &str, budget: &QueryBudget) -> Result<TextBytes> {
     budget.check()?;
     let once = written(Some(budget), None, |out| serde_json::to_writer(out, text))?.len;
     // the JSON has no control character left: escaped again, each quote and backslash doubles
@@ -723,10 +758,16 @@ fn text_bytes(text: &str, budget: &QueryBudget) -> Result<u64> {
             });
         }
     }
-    Ok(RAW_COPIES
-        .saturating_mul(text.len() as u64)
-        .saturating_add(ESCAPED_COPIES.saturating_mul(once))
-        .saturating_add(ESCAPED_TWICE_COPIES.saturating_mul(once.saturating_add(doubled))))
+    let raw = text.len() as u64;
+    Ok(TextBytes {
+        held: RAW_COPIES
+            .saturating_mul(raw)
+            .saturating_add(ESCAPED_COPIES.saturating_mul(once))
+            .saturating_add(ESCAPED_TWICE_COPIES.saturating_mul(once.saturating_add(doubled))),
+        row: ROW_RAW_COPIES
+            .saturating_mul(raw)
+            .saturating_add(ROW_ESCAPED_COPIES.saturating_mul(once)),
+    })
 }
 
 /// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
@@ -1129,7 +1170,7 @@ fn upsert_rows<'a>(
             let mut read = budget.reserve(PROPS_READ_COPIES.saturating_mul(props))?;
             let first: Option<String> = first_of.query_row([rid], |r| r.get(0)).sql()?;
             if let Some(first) = &first {
-                charge(&mut read, text_bytes(first, budget)?)?;
+                charge(&mut read, text_bytes(first, budget)?.total())?;
             }
             (
                 id,
