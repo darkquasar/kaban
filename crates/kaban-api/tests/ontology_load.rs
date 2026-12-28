@@ -167,8 +167,15 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
         .iter()
         .map(|(n, d)| expected("rel", n, d))
         .collect();
-    assert_same(&described.labels, &labels);
-    assert_same(&described.relationships, &rels);
+    // the `code` namespace (spec 11 T16) ships after these seed rows: its rows are its own
+    let seeded = |defs: &[TypeDef]| -> Vec<TypeDef> {
+        defs.iter()
+            .filter(|d| d.ns.as_deref() != Some("code"))
+            .cloned()
+            .collect()
+    };
+    assert_same(&seeded(&described.labels), &labels);
+    assert_same(&seeded(&described.relationships), &rels);
     // E1.8 (E1.7 R1/R2): the declared columns are the shipped files' values, not the seed
     // placeholders; the `core` rels and the ungoverned kinds declare nothing
     let rel = |name: &str| {
@@ -186,15 +193,15 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
     assert!(label("Decision").declaration.rules.is_some());
     assert!(label("Fact").declaration.rules.is_none());
     assert!(
-        described
-            .relationships
+        seeded(&described.relationships)
             .iter()
             .all(|d| d.declaration == kaban_core::TypeDeclaration::default())
     );
     // the raw store rows carry their namespace, persisted since 0004 (E1.7): the stored
     // name is bare in the table and `ns` is read from the column
     let raw = store.schema().unwrap();
-    assert_eq!(raw.len(), 29);
+    // core and adr (29), code (3 kinds, 7 rels)
+    assert_eq!(raw.len(), 39);
     assert!(raw.iter().all(|d| d.ns.is_some() && d.builtin));
 }
 
@@ -760,13 +767,27 @@ rels:
                 rel: "scoped:MEASURED".into(),
                 props: Some(serde_json::json!({"weight":41})),
             },
-            Op::UpsertEdge {
+        ],
+    );
+    // a per-commit relation is never a row edge (spec 11 T16): it lives in code views only
+    let history = repo.store.apply_batch(
+        WriteBatch::new(
+            kaban_core::WorkspaceId::default(),
+            vec![Op::UpsertEdge {
                 src: src.clone(),
                 dst: dst.clone(),
                 rel: "scoped:HISTORY".into(),
                 props: None,
-            },
-        ],
+            }],
+        ),
+        &kaban_core::WriteCtx::new(kaban_core::WorkspaceId::default(), kaban_core::Actor::Agent),
+    );
+    assert!(
+        matches!(
+            &history,
+            Err(kaban_core::StoreError::CodeRefused("per_commit_rel"))
+        ),
+        "{history:?}"
     );
     assert_eq!(
         query("SELECT src,dst,weight FROM \"scoped:MEASURED\"", vec![])
@@ -1168,7 +1189,7 @@ fn a_user_namespace_loads_under_stored_names_records_its_hash_and_reloads_idempo
     let list = repo.registry.list();
     assert_eq!(
         list.iter().map(|o| o.ns.as_str()).collect::<Vec<_>>(),
-        ["core", "adr", "incidents"]
+        ["core", "adr", "code", "incidents"]
     );
 }
 

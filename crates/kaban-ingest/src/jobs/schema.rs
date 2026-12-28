@@ -62,12 +62,10 @@ pub fn target_schema(
     let names = stored_names(&kinds);
     let mut allowed_edges = Vec::new();
     // the extractor trust rule (PC-20): no lifecycle-affecting rel, named or by its `on_link`
-    // effect, is ever offered to an extractor
-    for rel in ontology
-        .rels
-        .values()
-        .filter(|rel| !kaban_core::is_lifecycle_rel(&rel.id.name) && rel.on_link.is_none())
-    {
+    // effect, is ever offered to an extractor; nor is a per-commit rel (code views only)
+    for rel in ontology.rels.values().filter(|rel| {
+        !kaban_core::is_lifecycle_rel(&rel.id.name) && rel.on_link.is_none() && !rel.per_commit
+    }) {
         let ends = |ends: &[kaban_core::Qualified]| -> Vec<String> {
             if ends.is_empty() {
                 return names.clone();

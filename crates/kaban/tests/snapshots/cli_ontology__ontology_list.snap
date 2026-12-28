@@ -21,6 +21,14 @@ expression: list
       "version": 1
     },
     {
+      "builtin": true,
+      "hash": "[hash]",
+      "kinds": 3,
+      "ns": "code",
+      "rels": 7,
+      "version": 1
+    },
+    {
       "builtin": false,
       "hash": "[hash]",
       "kinds": 1,
