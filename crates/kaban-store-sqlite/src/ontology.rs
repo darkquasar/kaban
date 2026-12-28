@@ -123,6 +123,8 @@ pub(crate) struct TypeRow {
     pub(crate) ident_fields: Option<String>,
     /// The five JSON declaration columns as canonical JSON text (E1.7 R2, landed in E1.8).
     pub(crate) declaration: [Option<String>; 5],
+    /// The typed columns a shipped kind declares (`code.yaml`), deployed by [`seed`].
+    pub(crate) columns: Vec<kaban_core::ontology::ColumnDecl>,
 }
 
 impl TypeRow {
@@ -191,6 +193,7 @@ pub(crate) fn builtin_rows() -> Result<&'static [TypeRow]> {
                 fts_fields: json_strings(&k.fts_fields),
                 ident_fields: json_strings(&k.ident_fields),
                 declaration: TypeDeclaration::of(k).texts(),
+                columns: k.columns.clone(),
             })
             .chain(ontology.rels.values().map(|r| TypeRow {
                 ns: r.id.ns.to_string(),
@@ -207,6 +210,7 @@ pub(crate) fn builtin_rows() -> Result<&'static [TypeRow]> {
                 fts_fields: None,
                 ident_fields: None,
                 declaration: Default::default(),
+                columns: Vec::new(),
             }))
             .collect();
         rows.sort_by(|a, b| (a.kind, a.stored()).cmp(&(b.kind, b.stored())));
@@ -263,7 +267,39 @@ pub(crate) fn seed(conn: &Connection, now: &str) -> Result<()> {
                 ))
                 .sql()?;
             }
+            deploy_columns(conn)?;
         }
+    }
+    Ok(())
+}
+
+/// Deploy the typed columns of each shipped kind whose stored row differs (a fresh store, or
+/// one seeded before the kind declared them) through the projection a user declaration uses:
+/// the column table, its indexes and triggers, filled from the existing rows.
+fn deploy_columns(conn: &Connection) -> Result<()> {
+    let table = TypeTable::Qualified.columns(conn)?;
+    for row in builtin_rows()?.iter().filter(|r| !r.columns.is_empty()) {
+        let old = conn
+            .prepare_cached(&format!(
+                "SELECT {table} FROM schema_type WHERE ns = ?1 AND kind = 'label' AND name = ?2"
+            ))
+            .sql()?
+            .query_row(params![row.ns, row.name], row_typedef)
+            .sql()?
+            .declaration;
+        if old.columns == row.columns {
+            continue;
+        }
+        conn.execute(
+            "UPDATE schema_type SET columns = ?3 WHERE ns = ?1 AND kind = 'label' AND name = ?2",
+            params![row.ns, row.name, serde_json::to_string(&row.columns)?],
+        )
+        .sql()?;
+        let fields = TypeDeclaration {
+            columns: row.columns.clone(),
+            ..old.clone()
+        };
+        crate::rollup::declare(conn, &row.stored(), &old, &fields)?;
     }
     Ok(())
 }

@@ -280,7 +280,9 @@ fn workspace_columns(conn: &rusqlite::Connection) -> (Vec<String>, Vec<String>) 
     let mut not_null = Vec::new();
     let mut absent = Vec::new();
     for t in tables {
-        let mut cols = conn.prepare(&format!("PRAGMA table_info({t})")).unwrap();
+        let mut cols = conn
+            .prepare(&format!("PRAGMA table_info(\"{t}\")"))
+            .unwrap();
         // `(notnull, pk)`: a `workspace_id` that is the table's PRIMARY KEY is the tenant key
         // by construction
         let ws: Option<(i64, i64)> = cols
@@ -336,6 +338,9 @@ fn workspace_id_is_not_null_on_exactly_the_tenant_scoped_tables() {
             "cat_sediment",
             "cat_view",
             "cat_view_extent",
+            "col_code:CodeFile",
+            "col_code:CodeLocal",
+            "col_code:Symbol",
             "index_meta",
             "leases",
             "projections",

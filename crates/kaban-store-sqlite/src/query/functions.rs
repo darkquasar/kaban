@@ -1280,23 +1280,26 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         let body = String::from_utf8(plain).map_err(|_| refused("body", "invalid UTF-8"))?;
         Ok((body, lease))
     }
-    /// One row of a graph table as SQL values: `NodeId`s and relation names looked up.
-    fn table_row(&self, table: &Table, at: usize) -> Option<Result<Vec<Value>>> {
-        let cells = table.cells.get(at * table.width..(at + 1) * table.width)?;
+    /// One row of a graph table as SQL values: `NodeId`s and relation names looked up. A text
+    /// moves out of the table, whose charge for it holds until the cursor is released.
+    fn table_row(&self, table: &mut Table, at: usize) -> Option<Result<Vec<Value>>> {
+        let names = &table.names;
+        let cells = table
+            .cells
+            .get_mut(at * table.width..(at + 1) * table.width)?;
         Some(
             cells
-                .iter()
+                .iter_mut()
                 .map(|cell| {
                     Ok(match cell {
                         Out::Node(n) => Value::Text(self.public_graph_id(*n)?),
                         Out::Integer(n) => Value::Integer(*n),
                         Out::Real(x) => Value::Real(*x),
                         Out::Kind(kind) => Value::Text((*kind).into()),
-                        Out::Text(text) => Value::Text(text.as_ref().into()),
-                        Out::Rel(rel) => table
-                            .names
+                        Out::Text(text) => Value::Text(std::mem::take(text).into_string()),
+                        Out::Rel(rel) => names
                             .iter()
-                            .find(|(id, _)| id == rel)
+                            .find(|(id, _)| id == &*rel)
                             .map(|(_, name)| Value::Text(name.clone()))
                             .ok_or_else(|| {
                                 refused("rels", "edge outside the selected relations")
@@ -1464,7 +1467,8 @@ impl ExecutionPayload for Payload<'_, '_> {
                 Ok(vec![Value::Text(body)])
             }
             Data::Table(table) => {
-                let row = self.table_row(table, table.at)?;
+                let at = table.at;
+                let row = self.table_row(table, at)?;
                 table.at += 1;
                 row
             }

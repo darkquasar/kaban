@@ -607,7 +607,9 @@ pub fn seal(parent: &View<'_>, r: &Records, budget: &QueryBudget) -> Result<Vec<
             removed.insert(op.node.0);
         }
     }
-    let removed: Vec<u32> = removed.into_iter().collect();
+    let removed = t
+        .each(Phase::Copy, removed)
+        .collect::<Result<Vec<u32>, _>>()?;
     let mut net = Net::default();
     net.apply(r, &t)?;
     seal_over(parent, &removed, net.sections(), budget)
@@ -675,9 +677,16 @@ pub(crate) fn seal_over(
     }
     for tombs in [&mut out, &mut inc] {
         sort_checked(tombs, |&(k, _, _)| k, t)?;
-        // a refused step keeps the rest, and the refusal is reported below
-        tombs.dedup_by(|a, b| t.step(Phase::Dedup) && a.0 == b.0);
-        t.stopped()?;
+        // the first of each key stays; the first refusal stops the walk
+        let mut kept = 0;
+        for i in 0..tombs.len() {
+            t.tick(Phase::Dedup)?;
+            if kept == 0 || tombs[kept - 1].0 != tombs[i].0 {
+                tombs.swap(kept, i);
+                kept += 1;
+            }
+        }
+        tombs.truncate(kept);
     }
     let rows = Sections {
         nodes: own.nodes,
@@ -696,6 +705,8 @@ pub(crate) fn seal_over(
         let lease = budget.reserve(encoded)?;
         let mut ids = Grow::with_capacity(budget, listed)?;
         for l in layers {
+            // a layer is a unit even when it touched nothing
+            t.tick(Phase::Copy)?;
             let mut touched = l.extent.edges(out).touched_cursor();
             while let Some(n) = touched.next(t, Phase::Copy) {
                 ids.push(n)?;

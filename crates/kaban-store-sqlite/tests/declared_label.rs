@@ -47,6 +47,18 @@ fn a_project_created_before_declared_columns_keeps_its_rows_on_reopen() {
          DROP TABLE rollup; DROP TABLE rollup_input;",
     )
     .unwrap();
+    // nor had it the shipped labels' column tables and their triggers
+    let shipped: Vec<(String, String)> = conn
+        .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger') AND name LIKE 'col_%'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (ty, name) in shipped {
+        conn.execute_batch(&format!("DROP {ty} IF EXISTS \"{name}\""))
+            .unwrap();
+    }
     drop(conn);
     let (diagnostic, _) = SqliteStore::open_diagnostic(
         &scratch.db(),

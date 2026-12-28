@@ -29,7 +29,7 @@
 //! agree, and a layer rewrites no unchanged edge. A query reads a code edge's time as its view's
 //! commit time ([`view_info`], Q4).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -241,11 +241,29 @@ impl Occurrence {
 }
 
 /// A text fact ([`SNIPPET`], [`RAW`], [`LANGUAGE`]): the version, the text.
-fn encode_text(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + text.len());
+fn encode_text(text: &str) -> Result<Vec<u8>> {
+    let mut out = buffer((text.len() as u64).checked_add(1))?;
     out.push(FACT_VERSION);
     out.extend_from_slice(text.as_bytes());
-    out
+    Ok(out)
+}
+
+/// An empty buffer of exactly `len` bytes' capacity: a length that overflows (`None`) or
+/// that this platform cannot allocate is the memory refusal, never a panic.
+fn buffer(len: Option<u64>) -> Result<Vec<u8>> {
+    let refused = || {
+        StoreError::BudgetExceeded(kaban_core::query_budget::BudgetExceeded {
+            limit: kaban_core::query_budget::Limit::Memory,
+            value: len.unwrap_or(u64::MAX),
+        })
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(
+        len.and_then(|l| usize::try_from(l).ok())
+            .ok_or_else(refused)?,
+    )
+    .map_err(|_| refused())?;
+    Ok(out)
 }
 
 /// Decode a text fact ([`SNIPPET`], [`RAW`], [`LANGUAGE`]).
@@ -259,13 +277,21 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(text).map_err(|_| CodeRefused::FactFormat.into())
 }
 
-/// A [`MEMBERS`] fact: the version, the count, the local ids.
-fn encode_members(members: &[LocalId]) -> Result<Vec<u8>> {
+/// A [`MEMBERS`] fact: the version, the count, the local ids in order; `budget` is polled
+/// every 1024 ids.
+fn encode_members(members: &BTreeSet<LocalId>, budget: &QueryBudget) -> Result<Vec<u8>> {
     let count = u32::try_from(members.len()).map_err(|_| CodeRefused::TooLarge)?;
-    let mut out = Vec::with_capacity(5 + 4 * members.len());
+    let mut out = buffer(
+        u64::from(count)
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(5)),
+    )?;
     out.push(FACT_VERSION);
     out.extend_from_slice(&count.to_le_bytes());
-    for m in members {
+    for (i, m) in members.iter().enumerate() {
+        if i % 1024 == 1023 {
+            budget.check()?;
+        }
         out.extend_from_slice(&m.0.to_le_bytes());
     }
     Ok(out)
@@ -577,13 +603,14 @@ const ESCAPED_TWICE_COPIES: u64 = 3;
 /// capacity twice) and the extent bytes.
 const SNIPPET_COPIES: u64 = 4;
 /// Bytes per node of an import: its lookup tables, records and report entries, its seven
-/// fact buffers' allocations, its entry in its file's [`MEMBERS`] (the fact, the encoder's
-/// section twice and the extent), and the extent encoder's working set for a node and seven
-/// facts (the graph's measured 300 B a record).
+/// fact buffers' allocations, its entry in its file's member set and [`MEMBERS`] (the fact,
+/// the encoder's section twice and the extent), and the extent encoder's working set for a
+/// node and seven facts (the graph's measured 300 B a record).
 const NODE_BYTES: u64 = 3072;
-/// How many copies of a kept row's stored props reading its first-seen commit holds: SQLite's
-/// read of the text and its parse.
-const PROPS_READ_COPIES: u64 = 2;
+/// How many copies of a kept row's stored props reading its first-seen commit holds, reserved
+/// before the read: the stored JSON, SQLite's parse, the extracted text and its copy into Rust
+/// (each at most the props' length).
+const PROPS_READ_COPIES: u64 = 4;
 /// Bytes per edge of an import, and per tombstone of a removed node's edge: its lookup
 /// tables, records, the seal's tombstone vectors and encoder working set.
 const EDGE_BYTES: u64 = 512;
@@ -686,8 +713,9 @@ fn facts_key(view: &ViewName) -> String {
 
 /// Refuse `view` ([`CodeRefused::Reimport`]) unless it was written in this build's
 /// [`FACT_VERSION`] (a view of an older build stored none): a replay never rebuilds a live
-/// view, and a child never layers over an older one.
-fn current_facts(conn: &Connection, view: &ViewName) -> Result<()> {
+/// view, a child never layers over an older one, and a file query never reads an older
+/// view's missing membership as none.
+pub(crate) fn current_facts(conn: &Connection, view: &ViewName) -> Result<()> {
     let current: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM cat_meta WHERE key = ?1 AND value = ?2)",
@@ -903,14 +931,8 @@ pub(crate) fn json(
     write: impl Fn(&mut Polled<'_>) -> serde_json::Result<()>,
 ) -> Result<String> {
     let len = written(budget, None, &write)?.len;
-    // a length past this platform's address space is refused before any allocation
-    let len = usize::try_from(len).map_err(|_| {
-        StoreError::BudgetExceeded(kaban_core::query_budget::BudgetExceeded {
-            limit: kaban_core::query_budget::Limit::Memory,
-            value: len,
-        })
-    })?;
-    let out = written(budget, Some(Vec::with_capacity(len)), &write)?
+    // a length this platform cannot allocate is refused before any allocation
+    let out = written(budget, Some(buffer(Some(len))?), &write)?
         .out
         .unwrap_or_default();
     // serde_json writes UTF-8
@@ -1109,12 +1131,13 @@ fn resolve(
             .copied()
             .ok_or_else(|| StoreError::from(CodeRefused::Dangling))
     };
-    // each file's members, from the nodes' files (a file is not its own member)
-    let mut members: HashMap<LocalId, Vec<LocalId>> = HashMap::new();
+    // each file's members in local id order, from the nodes' files (a file is not its own
+    // member): ordered as they are collected, under the per-node poll
+    let mut members: HashMap<LocalId, BTreeSet<LocalId>> = HashMap::new();
     for n in &input.nodes {
         budget.check()?;
         if let Some(file) = n.file.as_deref().filter(|f| *f != n.key) {
-            members.entry(id(file)?).or_default().push(id(&n.key)?);
+            members.entry(id(file)?).or_default().insert(id(&n.key)?);
         }
     }
     let mut nodes = Vec::with_capacity(input.nodes.len());
@@ -1157,20 +1180,17 @@ fn resolve(
             .transpose()?;
         let in_file = members
             .remove(&node)
-            .map(|mut m| {
-                m.sort_unstable();
-                encode_members(&m)
-            })
+            .map(|m| encode_members(&m, budget))
             .transpose()?;
         nodes.push(Resolved {
             node,
             facts: [
                 Some(definition.encode()),
                 occurrences,
-                n.snippet.as_deref().map(encode_text),
+                n.snippet.as_deref().map(encode_text).transpose()?,
                 symbol,
-                n.raw.as_deref().map(encode_text),
-                n.language.as_deref().map(encode_text),
+                n.raw.as_deref().map(encode_text).transpose()?,
+                n.language.as_deref().map(encode_text).transpose()?,
                 in_file,
             ],
         });
@@ -1821,6 +1841,33 @@ mod tests {
         assert_eq!(stored(&f.store), before, "nothing written");
     }
 
+    /// A kept row's first-seen commit is read out of its stored props: the stored JSON, its
+    /// parse, the extracted text and its copy (4 x 8 MiB) are reserved before the read, then
+    /// the text's write-back copies (20 x 8 MiB), which 184 MiB does not hold.
+    #[test]
+    fn a_child_over_a_long_stored_first_seen_past_the_memory_refuses_and_writes_nothing() {
+        let f = budgeted("first-seen", 256);
+        let plain = || CodeNode {
+            snippet: None,
+            ..described("s", "f", "A", 1)
+        };
+        import(&f.store, symbols(1, None, vec![plain()])).unwrap();
+        // a raw connection: the store's writer refuses a commit it did not open
+        let raw = Connection::open(f.dir.0.join("kaban.db")).unwrap();
+        crate::stamp::bind(&raw, &kaban_core::ActorId::default()).unwrap();
+        raw.execute(
+            "UPDATE node SET props = json_set(props, '$.first_seen', ?1) WHERE dup_key = 's'",
+            ["f".repeat(8 << 20)],
+        )
+        .unwrap();
+        drop(raw);
+        let f = f.reopen(mem(184));
+        let before = stored(&f.store);
+        let result = import(&f.store, symbols(2, Some(1), vec![plain()]));
+        assert!(memory_refused(&result), "{result:?}");
+        assert_eq!(stored(&f.store), before, "nothing written");
+    }
+
     /// Symbol `key` named `name` with `label`, defined at line `def`.
     fn described(key: &str, name: &str, label: &str, def: u32) -> CodeNode {
         CodeNode {
@@ -1932,7 +1979,7 @@ mod tests {
     }
 
     #[test]
-    fn a_view_of_an_older_fact_format_refuses_its_replay_and_an_additions_only_child() {
+    fn a_view_of_an_older_fact_format_refuses_its_replay_its_file_queries_and_a_child() {
         let dir = std::env::temp_dir().join(format!("kaban-code-format-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1954,6 +2001,25 @@ mod tests {
             Err(StoreError::CodeRefused(name)) => name == "parent_needs_reimport",
             other => panic!("not refused: {other:?}"),
         };
+        // a file with no members answers no rows in a current view; an older view's file has
+        // no membership fact to read, so it refuses rather than answering none
+        import(&f.store, commit(3, None, &[])).unwrap();
+        for sql in [
+            "SELECT id FROM code_nodes_in_file('a.go')",
+            "SELECT id FROM code_nodes_in_ranges('a.go', 0, 9)",
+            "SELECT id FROM code_nodes_enclosing('a.go', 0, 9)",
+        ] {
+            let ask = |i: u8| {
+                let statement = Statement {
+                    view: ViewName::Code(sha(i)),
+                    sql: sql.into(),
+                    params: Vec::new(),
+                };
+                f.store.query(&statement, &QueryLimits::default())
+            };
+            assert_eq!(ask(3).unwrap().rows.len(), 0, "{sql} at an empty file");
+            assert!(reimport(ask(1).map(|_| ())), "{sql} at the older view");
+        }
         let replay = import(&f.store, commit(1, None, &[("s1", Some(1))]));
         assert!(reimport(replay), "replay");
         let child = import(

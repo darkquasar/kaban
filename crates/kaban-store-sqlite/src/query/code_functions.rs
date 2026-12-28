@@ -36,7 +36,7 @@ use super::functions::Out;
 use super::refused;
 use crate::catalog::code_class::{
     DEFINITION, Definition, LANGUAGE, MEMBERS, OCCURRENCES, Occurrence, RAW, SNIPPET,
-    decode_members, decode_text, view_info,
+    current_facts, decode_members, decode_text, view_info,
 };
 use crate::catalog::graph_class::graph_error;
 use crate::sql_error::SqlResultExt;
@@ -294,13 +294,15 @@ pub(super) fn rows<'v>(
 /// path can share a workspace, and only the view's own one answers.
 ///
 /// # Errors
-/// SQLite errors.
+/// `CodeRefused("parent_needs_reimport")` for a view of an older fact format (its files have
+/// no membership to enumerate); SQLite errors.
 pub(super) fn file_rid(
     rows: &Connection,
     view: &ViewName,
     path: &str,
     viewed: &dyn Fn(LocalId) -> bool,
 ) -> Result<Option<LocalId>> {
+    current_facts(rows, view)?;
     view_info(rows, view, |_, ws| {
         let mut stmt = rows
             .prepare_cached(

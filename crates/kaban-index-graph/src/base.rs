@@ -1,5 +1,7 @@
 //! The base extent: a flattened view in the shared extent format.
 
+use std::collections::BTreeMap;
+
 use kaban_core::query_budget::QueryBudget;
 use tantivy::directory::OwnedBytes;
 
@@ -59,15 +61,28 @@ pub fn build_base(r: &Records, n: u32, budget: &QueryBudget) -> Result<Vec<u8>, 
     let t = Ticker::new(budget);
     let mut net = Net::default();
     net.apply(r, &t)?;
-    // a refused step keeps the rest, and the refusal is reported below
-    let add = |k: &OpKind| !t.step(Phase::Copy) || *k == OpKind::Add;
-    net.nodes.retain(|_, k| add(k));
-    net.out.retain(|_, (k, _)| add(k));
-    net.inc.retain(|_, (k, _)| add(k));
-    net.facts.retain(|_, (k, _)| add(k));
-    t.stopped()?;
+    adds(&mut net.nodes, |k| *k, &t)?;
+    adds(&mut net.out, |(k, _)| *k, &t)?;
+    adds(&mut net.inc, |(k, _)| *k, &t)?;
+    adds(&mut net.facts, |(k, _)| *k, &t)?;
     let domain = u64::from(n).max(net.domain());
     Extent::write(KIND_BASE, 0, domain, &net.sections(), None, &t)
+}
+
+/// Keep only the additions of `map` (`kind` of an entry), one unit of `t` an entry: the
+/// first refusal stops the walk.
+fn adds<K: Ord, V>(
+    map: &mut BTreeMap<K, V>,
+    kind: impl Fn(&V) -> OpKind,
+    t: &Ticker<'_>,
+) -> Result<(), GraphError> {
+    for entry in t.each(Phase::Copy, std::mem::take(map)) {
+        let (k, v) = entry?;
+        if kind(&v) == OpKind::Add {
+            map.insert(k, v);
+        }
+    }
+    Ok(())
 }
 
 /// Flatten `view` into base bytes, dropping the `omit` nodes, their edges (both directions)

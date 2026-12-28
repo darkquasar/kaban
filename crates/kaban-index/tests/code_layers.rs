@@ -945,6 +945,16 @@ fn an_older_view_keeps_its_raw_symbol_language_and_test_flag_after_a_newer_impor
         .find_dup_key(WorkspaceId::default().as_str(), "src/a.go")
         .unwrap()[0];
     assert_eq!(file_row.props["name"], "a.go", "a file row's basename");
+    assert_eq!(
+        query(
+            &p,
+            &ViewName::Code(sha(2)),
+            "SELECT key FROM \"code:CodeFile\" WHERE name = ?1",
+            &["a.go"],
+        ),
+        [vec![SqlValue::Text("src/a.go".into())]],
+        "a file found by its basename"
+    );
     let facts = |i: u8, key: &str| {
         let view = ViewName::Code(sha(i));
         query(
