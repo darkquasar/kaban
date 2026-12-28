@@ -61,7 +61,7 @@ Every response carries these three objects:
 
 | Field | Meaning |
 | --- | --- |
-| `snapshot` | `commit` (40 hex), `exact` (`true` for the HEAD snapshot, `false` for the nearest indexed ancestor), `schema_version`, `policy` (`off` when the content scan was disabled at index time, `current` when the snapshot's policy version is the live one, else `stale`), `isolation` (`namespaces`, `container` or `none`) |
+| `snapshot` | `commit` (40 hex), `exact` (`true` when the snapshot is the requested revision's own: HEAD's, or the explicit `commit`'s; `false` for the nearest indexed ancestor of HEAD), `schema_version`, `policy` (`off` when the content scan was disabled at index time, `current` when the snapshot's policy version is the live one, else `stale`), `isolation` (`namespaces`, `container` or `none`) |
 | `target_note` | present only when the name selector did more than an exact match: `ref` (pass it back as `target.ref`), `label_corrected`, `external` |
 | `coverage` | what the snapshot does not cover, below |
 

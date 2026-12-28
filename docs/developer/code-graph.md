@@ -407,12 +407,14 @@ run_dir_bytes, tmp_bytes}`, and the reserved `container_image`, `container_cli`.
 
 `kaban serve` is the reader; it never writes code layers and never starts an indexer.
 
-- **Key.** At startup the server reads `$KABAN_HOME/keys/codegraph.key` (32 bytes, mode 0600,
-  created by `kaban-index`, never by `serve`). No key means no code-graph provider: every
-  `code_*` tool answers `no_snapshot`. A key readable by group or other, or a symbolic link at
-  its path, is refused with a fixed text that names no path, as the audit key is.
+- **Key.** The server reads `$KABAN_HOME/keys/codegraph.key` (32 bytes, mode 0600, created by
+  `kaban-index`, never by `serve`) the first time it resolves code, and keeps the derived id
+  once it has one. No key means no code view: every `code_*` tool answers `no_snapshot`. A key
+  that is not the caller's, is readable by group or other, or is a symbolic link at its path is
+  refused with the fixed text `code graph read failed (codegraph_key)`, which names no path.
 - **Directory.** The repository is the server's working directory: `git rev-parse
-  --git-common-dir` is resolved to its canonical common directory and `<repo-id>` is the HMAC of
+  --git-common-dir` is resolved to its canonical common directory, gated as `kaban-index` gates
+  it (a path the policy would mask or reject keys no code), and `<repo-id>` is the HMAC of
   that path under the key (a storage name, never an authorisation), the identity `kaban-index
   index` imported the layers under, so every worktree of the repository reads the same layers.
 - **HEAD, then its ancestors.** Every call runs `git rev-parse HEAD` (about 1 ms; no file mtime
