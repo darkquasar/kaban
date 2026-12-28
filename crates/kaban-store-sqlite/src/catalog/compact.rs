@@ -305,6 +305,9 @@ impl Catalog {
                 switch_view(txn, switch, &ids)?;
             }
             for id in &retired {
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
                 let holder: Option<String> = txn
                     .conn()
                     .query_row(
@@ -327,6 +330,9 @@ impl Catalog {
             // a replaced extent that no view holds after the switches is dead now (a code
             // fold retires nothing explicitly: other views may still hold its inputs)
             for id in views.iter().flat_map(|v| &v.replaced) {
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
                 txn.conn()
                     .execute(
                         "UPDATE cat_extent SET dead_since = ?1 WHERE id = ?2 AND dead_since IS NULL

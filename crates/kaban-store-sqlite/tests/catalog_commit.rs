@@ -303,7 +303,7 @@ const OPENERS: [&str; 5] = [
 
 /// The sites that may open a transaction outside the catalog, by file (relative to `src/`)
 /// and enclosing function, each with its reason. Every entry must still match a site.
-const OPENER_ALLOWLIST: [(&str, &str, &str); 4] = [
+const OPENER_ALLOWLIST: [(&str, &str, &str); 5] = [
     ("catalog/commit.rs", "commit_in", "the one writer entry"),
     ("catalog/commit.rs", "read", "the one read entry"),
     (
@@ -316,6 +316,11 @@ const OPENER_ALLOWLIST: [(&str, &str, &str); 4] = [
         "seed_schema",
         "open-time seed and identity rows, before admission and version publication: the \
          catalog opens only after publication (CMP-01) and the seed writes no node or edge row",
+    ),
+    (
+        "catalog/code_class.rs",
+        "a_reader_pinned_before_a_fold_keeps_its_graph",
+        "a unit test's read snapshot, pinned before a fold",
     ),
 ];
 

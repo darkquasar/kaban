@@ -333,8 +333,15 @@ impl CodeClass {
         if input.parent.as_ref() == Some(&input.commit) {
             return Err(CodeRefused::SelfParent.into());
         }
-        if input.meta.iter().any(|(k, _)| k.starts_with("import:")) {
-            return Err(CodeRefused::ReservedMeta.into());
+        let maintenance = catalog.maintenance_budget();
+        let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
+        // held until the view is published; taken before any copy of the input
+        let mut lease = budget.reserve(import_bytes(input, ws, &budget)?)?;
+        for (k, _) in &input.meta {
+            budget.check()?;
+            if k.starts_with("import:") {
+                return Err(CodeRefused::ReservedMeta.into());
+            }
         }
         bind_repository(txn.conn(), &input.repo)?;
         let view = ViewName::Code(input.commit.clone());
@@ -354,10 +361,6 @@ impl CodeClass {
             }
             None => None,
         };
-        let maintenance = catalog.maintenance_budget();
-        let budget = QueryBudget::new(maintenance.memory_bytes, Some(maintenance.deadline));
-        // held until the view is published
-        let mut lease = budget.reserve(import_bytes(input, &budget)?)?;
         let reader =
             Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).sql()?;
         let (class, bytes, chain, report) =
@@ -370,16 +373,14 @@ impl CodeClass {
                 let in_parent = |n: LocalId| graph.as_ref().is_some_and(|g| g.contains(n));
                 let rids = upsert_rows(txn.conn(), ws, input, upsert, in_parent, &budget)?;
                 let child = resolve(input, &rids, |rel| loaded.rel_id(rel), &budget)?;
-                let chain = chain_ids(pin, tx, source)?;
+                let chain = chain_ids(pin, tx, source, &mut lease)?;
                 let Some(graph) = graph else {
                     let records = base_records(child, &budget)?;
                     let report = report(input, &rids, None, |_| Ok(None), &budget)?;
-                    return Ok((
-                        ExtentClass::CodeBase,
-                        build_base(&records, 0),
-                        chain,
-                        report,
-                    ));
+                    budget.check()?;
+                    let bytes = build_base(&records, 0);
+                    budget.check()?;
+                    return Ok((ExtentClass::CodeBase, bytes, chain, report));
                 };
                 let records = diff(&graph, child, &mut lease, &budget)?;
                 // a removed node's kind and key from its row (both fixed per row), a symbol's
@@ -412,10 +413,13 @@ impl CodeClass {
                     } else {
                         None
                     };
-                    // the parent's side, charged before the copies
-                    let named_len = named.map_or(0, |(n, l)| n.len() + l.len());
-                    let text = (kind.len() + key.len() + named_len) as u64;
-                    charge(&mut lease, REMOVED_COPIES.saturating_mul(text) + NODE_BYTES)?;
+                    // the parent's side, charged before the copies (its node in `diff`)
+                    let named_len = named.map_or(0, |(n, l)| n.len().saturating_add(l.len()));
+                    let text = kind
+                        .len()
+                        .saturating_add(key.len())
+                        .saturating_add(named_len);
+                    charge(&mut lease, TEXT_COPIES.saturating_mul(text as u64))?;
                     Ok(Some(Prior {
                         kind: kind.to_owned(),
                         key: key.to_owned(),
@@ -423,12 +427,10 @@ impl CodeClass {
                     }))
                 };
                 let report = report(input, &rids, Some(&records), removed, &budget)?;
-                Ok((
-                    ExtentClass::CodeLayer,
-                    seal(&graph, &records),
-                    chain,
-                    report,
-                ))
+                budget.check()?;
+                let bytes = seal(&graph, &records);
+                budget.check()?;
+                Ok((ExtentClass::CodeLayer, bytes, chain, report))
             })?;
         let conn = txn.conn();
         let name = view.to_string();
@@ -441,7 +443,7 @@ impl CodeClass {
         )
         .sql()?;
         if let Some(p) = &parent {
-            if writer_chain(conn, p)? != chain {
+            if !same_chain(conn, p, &chain, &budget)? {
                 return Err(CodeRefused::ParentChanged.into());
             }
             conn.execute(
@@ -457,7 +459,7 @@ impl CodeClass {
             budget.check()?;
             meta.insert(k.as_str(), v.as_str());
         }
-        let meta = json(&budget, |out| serde_json::to_writer(out, &meta))?;
+        let meta = json(Some(&budget), |out| serde_json::to_writer(out, &meta))?;
         conn.execute(
             "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -477,73 +479,79 @@ impl CodeClass {
         )
         .sql()?;
         let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;
+        // a refusal here leaves the appended extent unpublished, as a crash would
+        budget.check()?;
         txn.publish(extent, std::slice::from_ref(&view))?;
         drop(lease);
         Ok(())
     }
 }
 
+/// How many copies of an input text that reaches a row or JSON an import can hold (see
+/// [`import_bytes`]).
+const TEXT_COPIES: u64 = 80;
+/// How many copies of a snippet an import holds: its fact, the extent encoder's section (its
+/// capacity twice) and the extent bytes.
+const SNIPPET_COPIES: u64 = 4;
 /// Bytes per node of an import: its lookup tables, records and report entries, its four
 /// fact buffers' allocations, and the extent encoder's working set for a node and four facts
 /// (the graph's measured 300 B a record).
 const NODE_BYTES: u64 = 2048;
-/// Bytes per edge of an import: its lookup tables, record and encoder working set.
+/// Bytes per edge of an import, and per tombstone of a removed node's edge: its lookup
+/// tables, records, the seal's tombstone vectors and encoder working set.
 const EDGE_BYTES: u64 = 512;
 /// Bytes per occurrence of an import: its encoded fact, the encoder's section (its capacity
 /// twice) and the extent bytes.
 const OCCURRENCE_BYTES: u64 = 4 * Occurrence::BYTES as u64;
-/// How many copies of a key the import report and the meta JSON can hold (see
-/// [`import_bytes`]).
-const KEY_COPIES: u64 = 18;
-/// How many copies of a removed node's kind, key, name and label an import holds: its row's
-/// copy and the [`KEY_COPIES`] of the report.
-const REMOVED_COPIES: u64 = KEY_COPIES + 1;
+/// Bytes of every import whatever its size: the report, the meta map, statements and an
+/// empty extent.
+const IMPORT_BYTES: u64 = 64 << 10;
 
-/// What an import of `input` holds live at its peak, reserved on the maintenance budget
-/// before the first row is written and held through append and publish. Every copy counts
-/// as if all were live together:
-/// - the largest node's text 18 times (one node's copies at a time): its row (the key three
-///   times, in props, text and dup key; the rest once), the props as JSON (escaping at most
-///   six times) and the content hash's input holding both;
-/// - every key [`KEY_COPIES`] times: the report's key lists as JSON (six times escaped) and
-///   the meta JSON escaping those again (twice);
-/// - every symbol's name and label and every snippet four times: the encoded fact, the
-///   extent encoder's section (its capacity twice) and the extent bytes;
-/// - the meta's text six times and 64 bytes a pair (the report's five too): the meta JSON
-///   (escaped) and its map;
-/// - [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge.
+/// What an import of `input` by workspace `ws` holds live at its peak, reserved on the
+/// maintenance budget before any copy of the input and held through append and publish:
+/// - [`TEXT_COPIES`] times every text but a snippet (repository, workspace, meta, and each
+///   node's key, name, label, path, signature and doc). The worst text is a key of control
+///   characters: about 40 copies while its row is written (the row's three, the props JSON
+///   escaped six times, the content hash's input, SQLite's bound and record copies) and 27
+///   kept for the report (JSON, then escaped again in the meta JSON, SQLite's copies);
+/// - [`SNIPPET_COPIES`] times every snippet;
+/// - [`NODE_BYTES`] a node, [`OCCURRENCE_BYTES`] an occurrence, [`EDGE_BYTES`] an edge and
+///   [`IMPORT_BYTES`].
 ///
-/// The parent's side grows with the parent, not the input, and is charged as it is found:
-/// a removed node [`REMOVED_COPIES`] times its text and [`NODE_BYTES`], a removed edge
-/// [`EDGE_BYTES`].
+/// The parent's side grows with the parent and is charged before it is copied: a removed
+/// node [`NODE_BYTES`], [`EDGE_BYTES`] per incident edge and [`TEXT_COPIES`] times its
+/// kind, key, name and label; the chain's ids.
 ///
 /// # Errors
-/// The budget's refusal (polled per node).
-fn import_bytes(input: &CodeLayerInput, budget: &QueryBudget) -> Result<u64> {
+/// The budget's refusal (polled per node and meta pair).
+fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Result<u64> {
     let len = |s: &str| s.len() as u64;
     let opt = |s: &Option<String>| s.as_deref().map_or(0, len);
-    let (mut row, mut sum) = (0_u64, 0_u64);
+    let mut text = len(&input.repo).saturating_add(len(ws));
+    let (mut snippets, mut occurrences) = (0_u64, 0_u64);
+    for (k, v) in &input.meta {
+        budget.check()?;
+        text = text.saturating_add(len(k)).saturating_add(len(v));
+    }
     for n in &input.nodes {
         budget.check()?;
-        let named = len(&n.name) + len(&n.label);
-        let text = len(&n.key) + named + opt(&n.path) + opt(&n.signature) + opt(&n.doc) + 128;
-        row = row.max(text);
-        let occurrences = OCCURRENCE_BYTES.saturating_mul(n.occurrences.len() as u64);
-        sum = sum
-            .saturating_add(KEY_COPIES.saturating_mul(len(&n.key)))
-            .saturating_add(4 * (named + opt(&n.snippet)))
-            .saturating_add(NODE_BYTES + occurrences);
+        text = text
+            .saturating_add(len(&n.key))
+            .saturating_add(len(&n.name))
+            .saturating_add(len(&n.label))
+            .saturating_add(opt(&n.path))
+            .saturating_add(opt(&n.signature))
+            .saturating_add(opt(&n.doc));
+        snippets = snippets.saturating_add(opt(&n.snippet));
+        occurrences = occurrences.saturating_add(n.occurrences.len() as u64);
     }
-    let meta = input
-        .meta
-        .iter()
-        .map(|(k, v)| 6 * (len(k) + len(v)) + 64)
-        .fold(5 * 64, u64::saturating_add);
-    Ok(row
-        .saturating_mul(18)
-        .saturating_add(sum)
-        .saturating_add(meta)
-        .saturating_add(EDGE_BYTES.saturating_mul(input.edges.len() as u64)))
+    Ok(TEXT_COPIES
+        .saturating_mul(text)
+        .saturating_add(SNIPPET_COPIES.saturating_mul(snippets))
+        .saturating_add(NODE_BYTES.saturating_mul(input.nodes.len() as u64))
+        .saturating_add(OCCURRENCE_BYTES.saturating_mul(occurrences))
+        .saturating_add(EDGE_BYTES.saturating_mul(input.edges.len() as u64))
+        .saturating_add(IMPORT_BYTES))
 }
 
 /// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
@@ -632,7 +640,7 @@ fn report<'a>(
                 keys.push(n.key.as_str());
             }
         }
-        let new_keys = json(budget, |out| serde_json::to_writer(out, &keys))?;
+        let new_keys = json(Some(budget), |out| serde_json::to_writer(out, &keys))?;
         let report = vec![
             counted("import:new", keys.len()),
             ("import:new_keys".into(), new_keys),
@@ -649,12 +657,12 @@ fn report<'a>(
             by_rid.insert(r, n);
         }
     }
-    let (mut adds, mut removals) = (0, 0);
+    let (mut adds, mut removals) = (0_usize, 0_usize);
     for op in &records.nodes {
         budget.check()?;
         match op.kind {
-            OpKind::Add => adds += 1,
-            OpKind::Remove => removals += 1,
+            OpKind::Add => adds = adds.saturating_add(1),
+            OpKind::Remove => removals = removals.saturating_add(1),
         }
     }
     let mut gone = Vec::with_capacity(removals);
@@ -697,6 +705,7 @@ fn report<'a>(
     let mut new_keys = Vec::with_capacity(adds);
     let mut rekeyed = Vec::with_capacity(adds.min(gone.len()));
     for (group, keys) in &added {
+        budget.check()?;
         match (keys.as_slice(), removed.get(group).map(Vec::as_slice)) {
             ([new], Some([old])) if group.1.is_some() => rekeyed.push([*old, *new]),
             _ => {
@@ -707,14 +716,14 @@ fn report<'a>(
             }
         }
     }
-    let mut listed = 0;
+    let mut listed = 0_usize;
     for keys in removed.values() {
         budget.check()?;
-        listed += keys.len();
+        listed = listed.saturating_add(keys.len());
     }
-    let removed = listed - rekeyed.len();
-    let new_list = json(budget, |out| serde_json::to_writer(out, &new_keys))?;
-    let rekeyed_list = json(budget, |out| serde_json::to_writer(out, &rekeyed))?;
+    let removed = listed.saturating_sub(rekeyed.len());
+    let new_list = json(Some(budget), |out| serde_json::to_writer(out, &new_keys))?;
+    let rekeyed_list = json(Some(budget), |out| serde_json::to_writer(out, &rekeyed))?;
     let report = vec![
         counted("import:new", new_keys.len()),
         ("import:new_keys".into(), new_list),
@@ -728,12 +737,12 @@ fn report<'a>(
 /// How many bytes a JSON write produces between two budget polls.
 const POLL_BYTES: usize = 1 << 16;
 
-/// A JSON output (`None`: only its length counted) that polls `budget` every
+/// A JSON output (`None`: only its length counted) that polls `budget` (if any) every
 /// [`POLL_BYTES`]; the first refusal is kept for the caller.
-struct Polled<'b> {
+pub(crate) struct Polled<'b> {
     out: Option<Vec<u8>>,
     len: usize,
-    budget: &'b QueryBudget,
+    budget: Option<&'b QueryBudget>,
     refused: Option<StoreError>,
 }
 
@@ -744,9 +753,9 @@ impl std::io::Write for Polled<'_> {
         if let Some(out) = &mut self.out {
             out.extend_from_slice(&buf[..n]);
         }
-        self.len += n;
+        self.len = self.len.saturating_add(n);
         if self.len.is_multiple_of(POLL_BYTES)
-            && let Err(e) = self.budget.check()
+            && let Some(Err(e)) = self.budget.map(QueryBudget::check)
         {
             self.refused = Some(e.into());
             return Err(std::io::Error::other("the budget refused the output"));
@@ -759,11 +768,16 @@ impl std::io::Write for Polled<'_> {
     }
 }
 
-/// The JSON `write` produces, polling `budget` as it is written: sized by a first pass, then
-/// written into a buffer of exactly that length (an import's JSON is in its reservation,
-/// [`import_bytes`]).
-fn json(
-    budget: &QueryBudget,
+/// The JSON `write` produces, polling `budget` (if any) as it is written: sized by a first
+/// pass, then written into a buffer of exactly that length (a written-once text never grows
+/// by doubling; an import's JSON is in its reservation, [`import_bytes`]). A single string's
+/// scan for escapes runs between two polls: an import's longest is bounded by its
+/// reservation.
+///
+/// # Errors
+/// The budget's refusal; `write`'s.
+pub(crate) fn json(
+    budget: Option<&QueryBudget>,
     write: impl Fn(&mut Polled<'_>) -> serde_json::Result<()>,
 ) -> Result<String> {
     let pass = |out: Option<Vec<u8>>| {
@@ -1039,7 +1053,8 @@ fn base_records(child: Child, budget: &QueryBudget) -> Result<Records> {
 /// edge between surviving nodes are removed, a new or changed one is added; an edge whose
 /// weight is unchanged keeps the parent's attributes. A fact is moved out of `child`, not
 /// copied. The input's side is in the import's reservation ([`import_bytes`]); a removed
-/// node or edge (the parent's side) is charged on `lease` as it is found.
+/// node with its incident edges, or a removed edge (the parent's side), is charged on
+/// `lease` as it is found, before the seal.
 ///
 /// # Errors
 /// The budget's refusal; the parent view's errors.
@@ -1058,7 +1073,19 @@ fn diff(
     for n in parent.nodes(budget) {
         let n = n.map_err(graph_error)?;
         if !present.contains(&n) {
-            charge(lease, NODE_BYTES)?;
+            // the seal's tombstones: one per incident edge, both directions (a code view's
+            // live edges join present nodes: a removal tombstones its edges)
+            let mut incident = 0_u64;
+            for e in parent.neighbours(n, &RelSelection::All, Direction::Both, budget) {
+                e.map_err(graph_error)?;
+                incident = incident.saturating_add(1);
+            }
+            charge(
+                lease,
+                EDGE_BYTES
+                    .saturating_mul(incident)
+                    .saturating_add(NODE_BYTES),
+            )?;
             r.nodes.push(NodeOp {
                 node: n,
                 kind: OpKind::Remove,
@@ -1128,25 +1155,40 @@ fn diff(
     Ok(r)
 }
 
-/// The chain of `view` at the pin, as extent ids in order.
-fn chain_ids(pin: &Pin, tx: &Connection, view: &ViewName) -> Result<Vec<ExtentId>> {
-    Ok(pin
-        .load_view(tx, view, &CLASSES[1..])?
-        .chain()
-        .iter()
-        .map(|e| e.id)
-        .collect())
+/// The chain of `view` at the pin, as extent ids in order, charged on `lease` before the copy.
+fn chain_ids(
+    pin: &Pin,
+    tx: &Connection,
+    view: &ViewName,
+    lease: &mut BudgetLease,
+) -> Result<Vec<ExtentId>> {
+    let loaded = pin.load_view(tx, view, &CLASSES[1..])?;
+    let chain = loaded.chain();
+    let id = size_of::<ExtentId>() as u64;
+    charge(lease, id.saturating_mul(chain.len() as u64))?;
+    Ok(chain.iter().map(|e| e.id).collect())
 }
 
-/// The chain of `view` the writer transaction sees.
-fn writer_chain(conn: &Connection, view: &ViewName) -> Result<Vec<ExtentId>> {
+/// Whether the writer transaction sees `chain` as the chain of `view` (read row by row,
+/// polling `budget`, no copy).
+fn same_chain(
+    conn: &Connection,
+    view: &ViewName,
+    chain: &[ExtentId],
+    budget: &QueryBudget,
+) -> Result<bool> {
     let mut stmt = conn
         .prepare("SELECT extent_id FROM cat_view_extent WHERE view = ?1 ORDER BY position")
         .sql()?;
-    let ids = stmt
-        .query_map([view.to_string()], |r| uint(r, 0).map(ExtentId))
-        .sql()?;
-    ids.collect::<rusqlite::Result<_>>().sql()
+    let mut rows = stmt.query([view.to_string()]).sql()?;
+    let mut expected = chain.iter();
+    while let Some(r) = rows.next().sql()? {
+        budget.check()?;
+        if expected.next() != Some(&ExtentId(uint(r, 0).sql()?)) {
+            return Ok(false);
+        }
+    }
+    Ok(expected.next().is_none())
 }
 
 impl IndexClass for CodeClass {
@@ -1447,67 +1489,120 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn an_import_whose_report_passes_the_maintenance_memory_refuses() {
-        let dir = std::env::temp_dir().join(format!("kaban-code-report-{}", std::process::id()));
+    /// A store in a scratch directory under a `mib` maintenance memory.
+    fn budgeted(name: &str, mib: u64) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("kaban-code-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = CatalogCfg {
-            maintenance_memory_mib: 16,
-            ..CatalogCfg::default()
-        };
-        let f = Fixture {
-            store: open(&dir, cfg),
+        Fixture {
+            store: open(&dir, mem(mib)),
             dir: Scratch(dir),
-        };
-        // twenty keys of 1 MiB: the report's key list alone passes 16 MiB
-        let keys: Vec<String> = (0..20)
-            .map(|i| format!("{i:02}{}", "k".repeat(1 << 20)))
-            .collect();
-        let symbols: Vec<_> = keys.iter().map(|k| (k.as_str(), None)).collect();
-        let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
-        batch.code_layer = Some(commit(1, None, &symbols));
-        let err = f
-            .store
-            .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
-            .unwrap_err();
-        assert!(
-            matches!(&err, StoreError::BudgetExceeded(e) if e.limit == Limit::Memory),
-            "{err}"
-        );
+        }
     }
 
-    /// An import whose copies pass 16 MiB while each input text is far below it refuses
-    /// and writes nothing: a 6 MiB snippet (its fact, the encoder's section and the extent
-    /// each hold it), and a 3 MiB key of a symbol without a name (its row holds it three
-    /// times, beside the row's props as JSON and the content hash's input).
+    fn mem(mib: u64) -> CatalogCfg {
+        CatalogCfg {
+            maintenance_memory_mib: mib,
+            ..CatalogCfg::default()
+        }
+    }
+
+    /// Whether `result` is the maintenance memory's refusal.
+    fn memory_refused(result: &Result<()>) -> bool {
+        matches!(result, Err(StoreError::BudgetExceeded(e)) if e.limit == Limit::Memory)
+    }
+
+    #[test]
+    fn an_import_whose_report_passes_the_maintenance_memory_refuses() {
+        let f = budgeted("report", 16);
+        // twenty keys of 1 MiB under short names and no snippet: the report's key list
+        // alone passes 16 MiB
+        let keys: Vec<CodeNode> = (0..20)
+            .map(|i| CodeNode {
+                snippet: None,
+                ..described(&format!("{i:02}{}", "k".repeat(1 << 20)), "f", "A", 1)
+            })
+            .collect();
+        let before = stored(&f.store);
+        let result = import(&f.store, symbols(1, None, keys));
+        assert!(memory_refused(&result), "{result:?}");
+        assert_eq!(stored(&f.store), before, "nothing written");
+    }
+
+    /// An import whose live copies of one input text pass the maintenance memory, while that
+    /// text is far below it, refuses before it writes anything. One case per text: a 6 MiB
+    /// snippet (its fact, the encoder's section and the extent), a 3 MiB key of a symbol
+    /// without a name (its row's three copies, the props as JSON, the content hash's input
+    /// and SQLite's bound copies), a 1.4 MB doc of control characters (escaped six times in
+    /// the props, the hash input and SQLite's copies: 25 MiB admits under 35 MB), a 5 MiB
+    /// repository id (bound, stored and read back) and a 2 MiB meta value of control
+    /// characters (12 MiB of JSON, then SQLite's bound copy).
     #[test]
     fn an_import_whose_copies_pass_the_maintenance_memory_refuses_and_writes_nothing() {
-        let dir = std::env::temp_dir().join(format!("kaban-code-copies-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = CatalogCfg {
-            maintenance_memory_mib: 16,
-            ..CatalogCfg::default()
-        };
-        let f = Fixture {
-            store: open(&dir, cfg),
-            dir: Scratch(dir),
+        let named = |key: &str| CodeNode {
+            snippet: None,
+            ..described(key, "f", "A", 1)
         };
         let snippet = CodeNode {
             snippet: Some("s".repeat(6 << 20)),
-            ..described("snippet", "f", "A", 1)
+            ..named("snippet")
         };
-        let unnamed = described(&"k".repeat(3 << 20), "", "A", 1);
-        for (case, symbol) in [("snippet", snippet), ("unnamed", unnamed)] {
+        let unnamed = CodeNode {
+            name: String::new(),
+            ..named(&"k".repeat(3 << 20))
+        };
+        let doc = CodeNode {
+            doc: Some("\u{1}".repeat(1_400_000)),
+            ..named("doc")
+        };
+        let mut repo = symbols(4, None, vec![named("repo")]);
+        repo.repo = "r".repeat(5 << 20);
+        let mut meta = symbols(5, None, vec![named("meta")]);
+        meta.meta.push(("m".into(), "\u{1}".repeat(2 << 20)));
+        let cases = [
+            ("snippet", 16, symbols(1, None, vec![snippet])),
+            ("unnamed key", 16, symbols(2, None, vec![unnamed])),
+            ("escaped doc", 25, symbols(3, None, vec![doc])),
+            ("repository", 16, repo),
+            ("escaped meta", 16, meta),
+        ];
+        let mut admitted = Vec::new();
+        for (case, mib, input) in cases {
+            let f = budgeted("copies", mib);
             let before = stored(&f.store);
-            let err = import(&f.store, symbols(1, None, vec![symbol])).unwrap_err();
-            assert!(
-                matches!(&err, StoreError::BudgetExceeded(e) if e.limit == Limit::Memory),
-                "{case}: {err}"
-            );
-            assert_eq!(stored(&f.store), before, "{case}: nothing written");
+            let result = import(&f.store, input);
+            if !memory_refused(&result) || stored(&f.store) != before {
+                admitted.push((case, result));
+            }
         }
+        assert!(admitted.is_empty(), "not refused, or wrote: {admitted:?}");
+    }
+
+    /// A layer removing every node of a densely connected parent refuses past the
+    /// maintenance memory and writes nothing: its tombstones, one per incident edge, pass
+    /// 16 MiB while its input is a single file.
+    #[test]
+    fn a_layer_removing_a_dense_parent_refuses_past_the_memory_and_writes_nothing() {
+        let f = budgeted("dense", 256);
+        let keys: Vec<String> = (0..300).map(|i| format!("s{i:03}")).collect();
+        let nodes = keys.iter().map(|k| described(k, "f", "A", 1)).collect();
+        let mut parent = symbols(1, None, nodes);
+        for src in &keys {
+            for dst in keys.iter().filter(|d| *d != src) {
+                parent.edges.push(CodeEdge {
+                    src: src.clone(),
+                    rel: CodeRel::References,
+                    dst: dst.clone(),
+                    weight: 1,
+                });
+            }
+        }
+        import(&f.store, parent).unwrap();
+        let f = f.reopen(mem(16));
+        let before = stored(&f.store);
+        let result = import(&f.store, symbols(2, Some(1), Vec::new()));
+        assert!(memory_refused(&result), "{result:?}");
+        assert_eq!(stored(&f.store), before, "nothing written");
     }
 
     /// Symbol `key` named `name` with `label`, defined at line `def`.

@@ -219,7 +219,11 @@ impl SqliteStore {
         let stored_kind = stored_kind.as_str();
         let now = now_iso();
         let tags = serde_json::to_string(&n.tags)?;
-        let props = serde_json::to_string(n.props.as_ref().unwrap_or(&json!({})))?;
+        // written once, so sized exactly (a long props never grows by doubling)
+        let empty = json!({});
+        let props = n.props.as_ref().unwrap_or(&empty);
+        let props =
+            crate::catalog::code_class::json(None, |out| serde_json::to_writer(out, props))?;
         let path_scope = serde_json::to_string(&n.path_scope)?;
         let hash = batch_content_hash(ws, id.as_str(), n, &props);
         let stored: Option<StoredNode> = conn
@@ -330,12 +334,8 @@ struct StoredNode {
 fn batch_content_hash(workspace_id: &str, id: &str, n: &NewNode, props_json: &str) -> String {
     let mut tags: Vec<&str> = n.tags.iter().map(String::as_str).collect();
     tags.sort_unstable();
-    let mut buf = Vec::new();
-    let mut put = |field: &str| {
-        buf.extend_from_slice(&(field.len() as u64).to_le_bytes());
-        buf.extend_from_slice(field.as_bytes());
-    };
-    for field in [
+    let tag_count = tags.len().to_string();
+    let head = [
         "kaban-batch/v1",
         workspace_id,
         &n.kind,
@@ -343,18 +343,25 @@ fn batch_content_hash(workspace_id: &str, id: &str, n: &NewNode, props_json: &st
         n.text.trim(),
         n.summary.as_deref().unwrap_or(""),
         if n.summary.is_some() { "1" } else { "0" },
-    ] {
-        put(field);
-    }
-    put(&tags.len().to_string());
-    for t in tags {
-        put(t);
-    }
-    put(props_json);
+        &tag_count,
+    ];
     // EN-E3 (E2.2): the scope globs take part, appended so a node without a scope keeps the
     // hash it had before (the DI1/E1 goldens); a scope-only change is an update
-    for g in &n.path_scope {
-        put(g);
+    let scope = n.path_scope.iter().map(String::as_str);
+    let fields = || {
+        head.into_iter()
+            .chain(tags.iter().copied())
+            .chain([props_json])
+            .chain(scope.clone())
+    };
+    // written once, so sized exactly (a long props never grows by doubling)
+    let len = fields().fold(0_usize, |sum, f| {
+        sum.saturating_add(8).saturating_add(f.len())
+    });
+    let mut buf = Vec::with_capacity(len);
+    for field in fields() {
+        buf.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        buf.extend_from_slice(field.as_bytes());
     }
     kaban_policy::sha256_hex(&buf)
 }
