@@ -63,6 +63,10 @@ fn project(snapshot: SnapshotRefWire, meta: &Meta) -> CodeIndexResponse {
         })
     };
     let languages = list("languages");
+    // an absent key is the view's own version (the reader's default); a bad one is left out
+    let schema_version = meta
+        .get("schema_version")
+        .map_or(Some(snapshot.schema_version), |v| v.parse().ok());
     let indexers = meta
         .iter()
         .filter_map(|(k, v)| {
@@ -80,7 +84,7 @@ fn project(snapshot: SnapshotRefWire, meta: &Meta) -> CodeIndexResponse {
         indexers,
         kaban_index_version: text("kaban_index_version"),
         scip_version: text("scip_version"),
-        schema_version: meta.get("schema_version").and_then(|v| v.parse().ok()),
+        schema_version,
         policy_version: text("policy_version"),
         isolation_detail: text("isolation_detail"),
         resources: list("resources"),

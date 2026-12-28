@@ -96,6 +96,15 @@ pub enum ReadError {
     /// SQLite failed; the driver error is behind the redacting holder.
     #[error("sqlite failed")]
     Sql(#[source] BackendSource),
+    /// The code view is not live in the project database (never imported, or dropped).
+    #[error("code view unavailable")]
+    Unavailable,
+    /// The view's meta names a schema newer than this reader reads (positive evidence only).
+    #[error("code view written by a newer schema")]
+    TooNew,
+    /// The store refused or failed a named statement.
+    #[error("store refused the statement")]
+    Store(#[source] kaban_core::StoreError),
 }
 
 impl From<rusqlite::Error> for ReadError {

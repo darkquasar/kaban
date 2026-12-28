@@ -67,7 +67,7 @@ impl KabanApi {
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let start = self.select_one(TOOL, selection)?;
         let graph = reader
-            .neighbours_with(start.id, depth, &edge_types, req.include_locals)
+            .neighbours_with(&start.id, depth, &edge_types, req.include_locals)
             .map_err(CodeError::from)?;
         // the start node is never counted: the limit cuts what follows it
         let keep = ranking::effective_limit(req.limit).saturating_add(1);

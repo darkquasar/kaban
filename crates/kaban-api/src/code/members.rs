@@ -61,7 +61,7 @@ impl KabanApi {
         // top-level symbols in range order, which the `(distance, path, ref)` ranking would undo
         if let [file] = targets.as_slice()
             && file.kind == NodeKind::File
-            && let Some(file_id) = file.file_id
+            && let Some(file_id) = &file.file_id
         {
             let rows = reader
                 .file_members(file_id, &label_refs)
@@ -85,7 +85,10 @@ impl KabanApi {
         let mut seen = BTreeSet::new();
         let mut rows = Vec::new();
         for t in &targets {
-            for row in reader.members(t.id, &label_refs).map_err(CodeError::from)? {
+            for row in reader
+                .members(&t.id, &label_refs)
+                .map_err(CodeError::from)?
+            {
                 if seen.insert(row.r#ref.clone()) {
                     rows.push(row);
                 }

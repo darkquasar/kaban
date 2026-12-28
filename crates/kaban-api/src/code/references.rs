@@ -61,7 +61,7 @@ impl KabanApi {
         let mut seen: BTreeSet<SiteKey> = BTreeSet::new();
         for t in &targets {
             for group in reader
-                .references(t.id, req.include_tests)
+                .references(&t.id, req.include_tests)
                 .map_err(CodeError::from)?
             {
                 let enclosing = group.enclosing.r#ref.clone();

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kaban_api::control::{
@@ -197,6 +197,13 @@ fn publish_go(api: &KabanApi, policy_version: &str) {
     publish(api, GO_COMMIT, &a, Some(&b), policy_version);
 }
 
+/// The go-drivers rows as the code layer of the scratch repository's own commit `commit`.
+fn publish_go_at(api: &KabanApi, commit: &str) {
+    let a = fixture_bytes("go-drivers/index.scip");
+    let b = fixture_bytes("go-drivers/index-notest.scip");
+    publish(api, commit, &a, Some(&b), "pv");
+}
+
 fn publish_ts(api: &KabanApi, policy_version: &str) {
     let a = fixture_bytes("ts-drivers/index.scip");
     publish(api, TS_COMMIT, &a, None, policy_version);
@@ -347,7 +354,8 @@ impl Synth {
             kind: NodeKind::Symbol,
             r#ref: r#ref.clone(),
             scip: scip.to_owned(),
-            key: scip.to_owned(),
+            // the producer's key: the version normalised, as for every symbol (derive.rs)
+            key: kaban_codegraph::normalise_version(scip).expect("a valid SCIP symbol"),
             label: "UnspecifiedKind",
             name: name.to_owned(),
             path: String::new(),
@@ -577,7 +585,7 @@ fn api_under_policy(s: &Scratch, root: &Path, policy: Policy) -> KabanApi {
 /// `policy: current`).
 fn go_api(s: &Scratch) -> KabanApi {
     let root = s.repo();
-    let api = api_without_provider(s, &root);
+    let api = api_without_provider(s, &root).with_pinned_head(GO_COMMIT);
     publish_go(&api, &api.policy_version());
     api
 }
@@ -586,7 +594,7 @@ fn go_api(s: &Scratch) -> KabanApi {
 /// `policy: stale`).
 fn ts_api(s: &Scratch) -> KabanApi {
     let root = s.repo();
-    let api = api_without_provider(s, &root);
+    let api = api_without_provider(s, &root).with_pinned_head(TS_COMMIT);
     publish_ts(&api, "pv-other");
     api
 }
@@ -594,8 +602,9 @@ fn ts_api(s: &Scratch) -> KabanApi {
 /// A service over a synthetic snapshot.
 fn synth_api(s: &Scratch, synth: &Synth) -> KabanApi {
     let root = s.repo();
-    let api = api_without_provider(s, &root);
-    synth.publish(&api, &"5".repeat(40), "pv-synth");
+    let commit = "5".repeat(40);
+    let api = api_without_provider(s, &root).with_pinned_head(&commit);
+    synth.publish(&api, &commit, "pv-synth");
     api
 }
 
@@ -1430,7 +1439,7 @@ fn resolve_current_caches_ancestors_by_head_sha() {
         program: wrapper,
         timeout: Duration::from_secs(10),
     });
-    publish_go(&api, "pv");
+    publish_go_at(&api, &head_sha(&root));
     let target = definition(by_label_name("Interface", "DatabaseDriver"));
 
     api.code_definition(target.clone()).unwrap();
@@ -1462,19 +1471,6 @@ fn resolve_current_caches_ancestors_by_head_sha() {
     );
 }
 
-/// A provider that records every head it was asked to resolve; nothing resolves through it
-/// (spec 11 T16: no snapshot files; T17 reads the imported code layer).
-struct Recording {
-    seen: Mutex<Vec<HeadInput>>,
-}
-
-impl SnapshotProvider for Recording {
-    fn resolve(&self, _repo: &str, head: &HeadInput) -> Result<Resolved, NoSnapshot> {
-        self.seen.lock().unwrap().push(head.clone());
-        Err(NoSnapshot::NoFile)
-    }
-}
-
 /// `git rev-parse HEAD` of a scratch repository, as the test's own witness.
 fn head_sha(root: &Path) -> String {
     let out = Command::new("git")
@@ -1495,41 +1491,27 @@ fn head_sha(root: &Path) -> String {
 fn resolve_current_sees_same_branch_commit() {
     let s = Scratch::new("head-same-branch");
     let root = s.repo();
-    let dir = s.codegraph_dir();
-    let provider = Arc::new(Recording {
-        seen: Mutex::new(Vec::new()),
-    });
-    let api = api_without_provider(&s, &root)
-        .with_snapshot_provider(dir, provider.clone() as Arc<dyn SnapshotProvider>);
-    publish_go(&api, "pv");
+    let api = api_without_provider(&s, &root);
+    let first = head_sha(&root);
+    publish_go_at(&api, &first);
     let target = definition(by_label_name("Interface", "DatabaseDriver"));
 
-    let first = head_sha(&root);
-    api.code_definition(target.clone()).unwrap();
+    let r = api.code_definition(target.clone()).unwrap();
     assert_eq!(
-        provider.seen.lock().unwrap().as_slice(),
-        [HeadInput {
-            commit: first.clone(),
-            ancestors: vec![],
-        }]
+        (r.snapshot.commit.as_str(), r.snapshot.exact),
+        (first.as_str(), true)
     );
 
     std::fs::write(root.join("second.txt"), "two\n").unwrap();
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "second"]);
-    let second = head_sha(&root);
-    assert_ne!(second, first);
+    assert_ne!(head_sha(&root), first);
 
-    api.code_definition(target).unwrap();
-    let seen = provider.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    let r = api.code_definition(target).unwrap();
     assert_eq!(
-        seen[1],
-        HeadInput {
-            commit: second,
-            ancestors: vec![first],
-        },
-        "the same-branch commit is the head of the very next call"
+        (r.snapshot.commit.as_str(), r.snapshot.exact),
+        (first.as_str(), false),
+        "the same-branch commit is the head of the very next call: its parent's view answers"
     );
 }
 
@@ -1924,13 +1906,25 @@ fn no_snapshot_hint() {
     assert_eq!(no_repo, text);
 }
 
+/// A service whose only code view names, in its meta, the schema after this build's: the
+/// positive evidence of a newer format (spec 11 T17).
+fn too_new_api(s: &Scratch, root: &Path) -> KabanApi {
+    let commit = "7".repeat(40);
+    let api = api_without_provider(s, root).with_pinned_head(&commit);
+    let mut synth = Synth::default();
+    synth
+        .file("x.go")
+        .meta("schema_version", &(SCHEMA_VERSION + 1).to_string());
+    synth.publish(&api, &commit, "pv");
+    api
+}
+
 #[test]
 fn snapshot_too_new_fixed_text() {
     let s = Scratch::new("too-new");
     let root = s.repo();
-    let api = api_without_provider(&s, &root);
+    let api = too_new_api(&s, &root);
     let dir = s.codegraph_dir();
-    Synth::default().publish(&api, &"7".repeat(40), "pv");
     let text = class_text(
         api.code_definition(definition(by_path("x.go")))
             .unwrap_err(),
@@ -2358,8 +2352,7 @@ fn error_classes_fixed() {
     let api_none = api_without_provider(&s_none, &root_none);
     let s_new = Scratch::new("classes-new");
     let root_new = s_new.repo();
-    let api_new = api_without_provider(&s_new, &root_new);
-    Synth::default().publish(&api_new, &"7".repeat(40), "pv");
+    let api_new = too_new_api(&s_new, &root_new);
     let s_trip = Scratch::new("classes-trip");
     let root_trip = s_trip.repo();
     let trip = Arc::new(Tripwire::default());
@@ -4135,6 +4128,7 @@ fn redact_canary_policy() -> Policy {
 fn code_index_api(s: &Scratch) -> (KabanApi, String) {
     let root = s.repo();
     let store = Arc::new(SqliteStore::open(&s.0.join("kaban.db"), &s.0.join("keys")).unwrap());
+    let commit = "c0deface".repeat(5);
     let api = KabanApi::with_config(
         store.clone(),
         redact_canary_policy(),
@@ -4145,8 +4139,8 @@ fn code_index_api(s: &Scratch) -> (KabanApi, String) {
             ..Default::default()
         },
     )
-    .with_git(patient_git());
-    let commit = "c0deface".repeat(5);
+    .with_git(patient_git())
+    .with_pinned_head(&commit);
     let argv = format!("scip-go --aws-key {} -o index.scip", canary());
     let mut synth = implementers_snapshot(2);
     synth
@@ -4653,7 +4647,7 @@ fn snapshot_policy_label_is_off_when_the_scan_was_disabled() {
     for (version, want) in [("off", "off"), ("pv-synth", "stale")] {
         let s = Scratch::new(&format!("policy-{want}"));
         let root = s.repo();
-        let api = api_without_provider(&s, &root);
+        let api = api_without_provider(&s, &root).with_pinned_head(&"6".repeat(40));
         synth.publish(&api, &"6".repeat(40), version);
         let r = api.code_definition(definition(by_ref(&f))).unwrap();
         assert_eq!(r.snapshot.policy, want, "policy_version {version}");
@@ -4676,7 +4670,7 @@ fn policy_label_off_passes_the_response_gate() {
         );
         let policy =
             Policy::from_file(Policy::parse(yaml.as_bytes()).unwrap(), "test".into()).unwrap();
-        let api = api_under_policy(&s, &root, policy);
+        let api = api_under_policy(&s, &root, policy).with_pinned_head(&"7".repeat(40));
         synth.publish(&api, &"7".repeat(40), "off");
         let r = api.code_definition(definition(by_ref(&f))).unwrap();
         assert_eq!(r.snapshot.policy, "off");
@@ -4734,7 +4728,7 @@ fn candidate_hints_pass_the_live_response_gate_field_by_field() {
         );
         let policy =
             Policy::from_file(Policy::parse(yaml.as_bytes()).unwrap(), "test".into()).unwrap();
-        let api = api_under_policy(&s, &root, policy);
+        let api = api_under_policy(&s, &root, policy).with_pinned_head(&"8".repeat(40));
         synth.publish(&api, &"8".repeat(40), policy_version);
 
         // what the live gate does with the same path on an ordinary answer
@@ -4864,4 +4858,116 @@ fn label_correction_counts_every_local_row() {
             "{path}"
         );
     }
+}
+
+/// A node of a hand-built layer: a global symbol (`raw` its versioned SCIP symbol, `key` the
+/// normalised one), a local (`raw` its `local N`) or a file, defined at line `line` of `path`.
+fn layer_node(
+    kind: NodeKind,
+    key: &str,
+    raw: Option<&str>,
+    name: &str,
+    path: &str,
+    line: u32,
+) -> CodeNode {
+    let file = kind != NodeKind::File;
+    CodeNode {
+        key: key.to_owned(),
+        kind,
+        name: name.to_owned(),
+        label: if file { "Function" } else { "File" }.to_owned(),
+        path: Some(path.to_owned()),
+        signature: None,
+        doc: None,
+        external: false,
+        file: file.then(|| path.to_owned()),
+        def: file.then_some(Range {
+            sl: line,
+            sc: 5,
+            el: line,
+            ec: 6,
+        }),
+        enclosing: None,
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        raw: raw.map(str::to_owned),
+        language: (!file).then(|| "go".to_owned()),
+        is_test: false,
+    }
+}
+
+/// A `scip:` ref resolves by the indexed normalised key, then the view's exact raw symbol: a
+/// package version that changed between two imports answers only at its own view. Two files
+/// holding the same `local 0` at the same position answer their own local each, and a repeated
+/// `{path, line}` lookup at one view answers the same rows (spec 11 T17 W1).
+#[test]
+fn refs_match_the_key_then_the_views_exact_raw() {
+    let s = Scratch::new("exact-raw");
+    let root = s.repo();
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let key = "scip-go gomod example.com/m . `example.com/m`/F().";
+    let raw = |v: &str| format!("scip-go gomod example.com/m {v} `example.com/m`/F().");
+    let layer = |commit: &str, parent: Option<&str>, version: &str| {
+        let nodes = vec![
+            layer_node(NodeKind::File, "a.go", None, "a.go", "a.go", 0),
+            layer_node(NodeKind::File, "b.go", None, "b.go", "b.go", 0),
+            layer_node(NodeKind::Symbol, key, Some(&raw(version)), "F", "a.go", 2),
+            layer_node(NodeKind::Local, "a.go:4:5", Some("local 0"), "x", "a.go", 4),
+            layer_node(NodeKind::Local, "b.go:4:5", Some("local 0"), "x", "b.go", 4),
+        ];
+        CodeLayerInput {
+            repo: "fixture".into(),
+            commit: Commit::parse(commit).unwrap(),
+            parent: parent.map(|p| Commit::parse(p).unwrap()),
+            committed_at_ms: 0,
+            nodes,
+            edges: Vec::new(),
+            meta: vec![("isolation".into(), "none".into())],
+        }
+    };
+    let api_a = api_without_provider(&s, &root);
+    import(&api_a, layer(&a, None, "v1"));
+    import(&api_a, layer(&b, Some(&a), "v2"));
+    let api_b = api_a.clone().with_pinned_head(&b);
+    let api_a = api_a.with_pinned_head(&a);
+
+    for (api, own, other) in [(&api_a, "v1", "v2"), (&api_b, "v2", "v1")] {
+        let r = api
+            .code_definition(definition(by_ref(&format!("scip:{}", raw(own)))))
+            .unwrap();
+        assert_eq!(r.definition.path.as_deref(), Some("a.go"), "{own}");
+        let text = class_text(
+            api.code_definition(definition(by_ref(&format!("scip:{}", raw(other)))))
+                .unwrap_err(),
+            "unknown_symbol",
+        );
+        assert!(!text.contains(other), "{own}: {text}");
+    }
+
+    for path in ["a.go", "b.go"] {
+        let r = api_b
+            .code_definition(definition(by_ref(&format!("local:{path}:local 0"))))
+            .unwrap();
+        assert_eq!(r.definition.r#ref, format!("local:{path}:local 0"));
+        assert_eq!(r.definition.path.as_deref(), Some(path));
+    }
+
+    let at_line = || {
+        api_b
+            .code_definition(definition(SymbolSelector {
+                path: Some("a.go".into()),
+                line: Some(4),
+                ..Default::default()
+            }))
+            .unwrap()
+            .definition
+            .r#ref
+    };
+    assert_eq!(at_line(), "local:a.go:local 0");
+    assert_eq!(
+        at_line(),
+        "local:a.go:local 0",
+        "the same lookup again at the same view"
+    );
 }
