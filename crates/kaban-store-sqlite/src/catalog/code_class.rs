@@ -97,8 +97,8 @@ pub(crate) enum CodeRefused {
     PerCommitRel,
     /// A producer meta key under the import report's reserved `import:` prefix.
     ReservedMeta,
-    /// The parent view predates this build's fact format (a removed symbol has no
-    /// [`SYMBOL`] fact): re-import it.
+    /// The view or its parent predates this build's fact format (no stored
+    /// [`FACT_VERSION`], or a removed symbol without a [`SYMBOL`] fact): re-import it.
     Reimport,
 }
 
@@ -313,7 +313,8 @@ impl CodeClass {
     /// (keyed by kind and stable key), then publish `code@<commit>` over the parent's live view,
     /// leaving the parent's chain as it was, with the input's meta stored for the view. A
     /// commit whose view is live is a no-op (no row is written: a replay never moves a row
-    /// back); one marked `needs_reimport` is published afresh.
+    /// back); one marked `needs_reimport` is published afresh. A live view or parent of an
+    /// older fact format is refused ([`current_facts`]).
     ///
     /// # Errors
     /// [`CodeRefused`] by name; the upsert's, the budget's, the container's and SQLite's errors.
@@ -338,13 +339,18 @@ impl CodeClass {
         bind_repository(txn.conn(), &input.repo)?;
         let view = ViewName::Code(input.commit.clone());
         if view_state(txn.conn(), &view)?.as_deref() == Some("live") {
-            return Ok(());
+            return current_facts(txn.conn(), &view);
         }
         // a parent that is not imported (or not live) makes the commit a base
         let parent = match &input.parent {
             Some(p) => {
                 let p = ViewName::Code(p.clone());
-                (view_state(txn.conn(), &p)?.as_deref() == Some("live")).then_some(p)
+                if view_state(txn.conn(), &p)?.as_deref() == Some("live") {
+                    current_facts(txn.conn(), &p)?;
+                    Some(p)
+                } else {
+                    None
+                }
             }
             None => None,
         };
@@ -478,6 +484,12 @@ impl CodeClass {
             rusqlite::params![view_key(&view), format!("{}:{ws}", input.committed_at_ms)],
         )
         .sql()?;
+        conn.execute(
+            "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![facts_key(&view), FACT_VERSION],
+        )
+        .sql()?;
         let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;
         txn.publish(extent, std::slice::from_ref(&view))?;
         Ok(())
@@ -488,6 +500,30 @@ impl CodeClass {
 /// and the import report), a JSON object of text values.
 pub(crate) fn meta_key(view: &ViewName) -> String {
     format!("code_meta:{view}")
+}
+
+/// The `cat_meta` key of the fact version ([`FACT_VERSION`]) a code view was written in: a
+/// fold copies the facts, so the version holds for the folded view too.
+fn facts_key(view: &ViewName) -> String {
+    format!("code_facts:{view}")
+}
+
+/// Refuse `view` ([`CodeRefused::Reimport`]) unless it was written in this build's
+/// [`FACT_VERSION`] (a view of an older build stored none): a replay never rebuilds a live
+/// view, and a child never layers over an older one.
+fn current_facts(conn: &Connection, view: &ViewName) -> Result<()> {
+    let current: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cat_meta WHERE key = ?1 AND value = ?2)",
+            rusqlite::params![facts_key(view), FACT_VERSION],
+            |r| r.get(0),
+        )
+        .sql()?;
+    if current {
+        Ok(())
+    } else {
+        Err(CodeRefused::Reimport.into())
+    }
 }
 
 /// The `cat_meta` key of a code view's commit time and importing workspace, stored as
@@ -1556,6 +1592,38 @@ mod tests {
     #[test]
     fn a_rekey_pairs_against_a_folded_parent_view() {
         rekeyed_over_a_relabelled_parent("folded", true);
+    }
+
+    #[test]
+    fn a_view_of_an_older_fact_format_refuses_its_replay_and_an_additions_only_child() {
+        let dir = std::env::temp_dir().join(format!("kaban-code-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = Fixture {
+            store: open(&dir, fold_cfg()),
+            dir: Scratch(dir),
+        };
+        import(&f.store, commit(1, None, &[("s1", Some(1))])).unwrap();
+        // an older build stored no fact version for its views (a raw connection: the store's
+        // writer refuses a commit it did not open)
+        Connection::open(f.dir.0.join("kaban.db"))
+            .unwrap()
+            .execute(
+                "DELETE FROM cat_meta WHERE key = ?1",
+                [format!("code_facts:{}", ViewName::Code(sha(1)))],
+            )
+            .unwrap();
+        let reimport = |r: Result<()>| match r {
+            Err(StoreError::CodeRefused(name)) => name == "parent_needs_reimport",
+            other => panic!("not refused: {other:?}"),
+        };
+        let replay = import(&f.store, commit(1, None, &[("s1", Some(1))]));
+        assert!(reimport(replay), "replay");
+        let child = import(
+            &f.store,
+            commit(2, Some(1), &[("s1", Some(1)), ("s2", Some(2))]),
+        );
+        assert!(reimport(child), "an additions-only child");
     }
 
     /// The rows, the catalog meta and the views, as text.
