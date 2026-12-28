@@ -698,9 +698,10 @@ pub(crate) fn seal_over(
     let depth = u32::try_from(parent.layers().len() + 1).unwrap_or(u32::MAX);
     let union = |side: &[EdgeRow], out: bool| -> Result<(Vec<u32>, [BudgetLease; 2]), GraphError> {
         let layers = parent.layers();
-        let listed = layers.iter().fold(side.len(), |sum, l| {
-            sum.saturating_add(l.extent.edges(out).touched_len())
-        });
+        // a layer is a unit of the sizing pass too, so a deep chain of empty layers polls
+        let listed = t
+            .sum(Phase::Copy, layers, |l| l.extent.edges(out).touched_len())?
+            .saturating_add(side.len());
         let encoded = UNION_BYTES.saturating_mul(listed as u64);
         let lease = budget.reserve(encoded)?;
         let mut ids = Grow::with_capacity(budget, listed)?;
