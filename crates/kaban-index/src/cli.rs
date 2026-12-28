@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kaban_core::ActorId;
+use kaban_core::WorkspaceId;
 use kaban_core::config::Isolation;
 
 use crate::detect::Lang;
@@ -23,7 +25,7 @@ use crate::isolate::namespaces::{
 #[command(
     name = "kaban-index",
     version,
-    about = "kaban-index: explicit, gated code indexing into per-commit snapshots (v4 stage 1)"
+    about = "kaban-index: explicit, gated code indexing into the project database (v4 stage 1)"
 )]
 pub struct Cli {
     /// Policy file (builtin rules only when absent).
@@ -39,13 +41,13 @@ pub struct Cli {
 pub enum Verb {
     /// Import the checked-out commit's code graph into `--db` and print the JSON report.
     Index(IndexArgs),
-    /// Trust state, live repository path, identity validation, provenance of every snapshot.
+    /// Trust state, live repository path and identity validation.
     Status {
         /// Repository path (default: the working directory).
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Delete every derived file of the repository (snapshots, logs, markers, scratch).
+    /// Delete every derived file of the repository (logs, markers, scratch).
     #[command(name = "purge-derived")]
     PurgeDerived {
         /// Repository path (default: the working directory).
@@ -127,6 +129,13 @@ pub struct IndexArgs {
     /// The project database the commit imports into.
     #[arg(long)]
     pub db: PathBuf,
+    /// The workspace the commit's rows are written to (default: the repository root's name,
+    /// the workspace `kaban` binds there).
+    #[arg(long, env = "KABAN_WORKSPACE", value_parser = parse_workspace)]
+    pub workspace: Option<String>,
+    /// The actor the import is written as (as `kaban --actor-id`).
+    #[arg(long, env = "KABAN_ACTOR_ID", default_value = ActorId::LOCAL, value_parser = ActorId::parse)]
+    pub actor_id: ActorId,
     /// The commit to index; must equal the checked-out HEAD (default `HEAD`).
     #[arg(long, default_value = "HEAD")]
     pub commit: String,
@@ -154,6 +163,14 @@ fn parse_lang(s: &str) -> Result<Lang, String> {
         "ts" => Ok(Lang::TypeScript),
         other => Lang::parse(other).ok_or_else(|| "expected go, ts or rust".to_owned()),
     }
+}
+
+/// One workspace name: neither empty nor the read selector `*`.
+fn parse_workspace(s: &str) -> Result<String, String> {
+    if s.is_empty() || s == WorkspaceId::ALL {
+        return Err("expected one workspace (\"*\" is a read selector)".to_owned());
+    }
+    Ok(s.to_owned())
 }
 
 /// Seconds, or a number with the suffix `s`, `m` or `h`; never zero.

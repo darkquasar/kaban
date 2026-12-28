@@ -22,7 +22,7 @@ pub mod reader;
 pub mod r#ref;
 pub mod symbol;
 
-pub use error::{PathError, ReadError, RefError, SnapshotError, SymbolError, WriteError};
+pub use error::{PathError, ReadError, RefError, SymbolError};
 pub use identity::{
     CommonDirHandle, DirHandle, FsIdentity, IdentityError, RepoIdKey, RepoIdentity, fs_identity,
     repo_id, resolve_common_dir, root_commits, walk, worktree_reciprocal,

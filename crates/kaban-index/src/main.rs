@@ -27,7 +27,8 @@
 //! naming the kind of argument error, never the argument); 3 indexer not found; 4 refused
 //! (trust, identity, commit, dirty tree, config, `repo_path_refused`, an
 //! indexer in untrusted mode or location, a changed indexer, a replaced checkout, a
-//! repository-local toolchain); 5 write error (`import_failed`, the scratch and its cleanup); 6
+//! repository-local toolchain, `commit_unreadable`, `import_refused` with the store's reason);
+//! 5 write error (`import_failed`, the scratch and its cleanup); 6
 //! indexer
 //! failed (`output_cap`, `quota_exceeded`, `quota_unobservable`, a non-zero exit,
 //! `project_root_mismatch`, an undecodable index, a refused output file); 7 indexer timed out;
@@ -43,9 +44,10 @@ use anyhow::Context;
 use clap::Parser;
 use kaban_core::config::{ConfigError, EngineConfig, Isolation};
 use kaban_core::process::{InheritedFds, ProcessError};
-use kaban_core::{Actor, IngestStore, WorkspaceId, WriteBatch, WriteCtx};
+use kaban_core::{Actor, IngestStore, StoreError, WorkspaceId, WriteBatch, WriteCtx};
 use kaban_index::IndexError;
 use kaban_index::cli::{Cli, IndexArgs, NsHelperArgs, Verb};
+use kaban_index::derive;
 use kaban_index::detect::{self, DetectErrorClass, Detected, IndexerOverride, Lang};
 use kaban_index::doctor::{self, DoctorReport};
 use kaban_index::identity_cli::{self, AdmittedDir, IdentityCliError};
@@ -1228,12 +1230,36 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     if meta_rows.policy_redacted_meta > 0 {
         ctx.warn("policy_redacted_meta");
     }
-    let parent = rev_parse(&repo, "HEAD^").and_then(|p| Commit::parse(&p));
-    let committed_at_ms = identity_cli::git(&repo, &["log", "-1", "--format=%ct", "HEAD"])
-        .ok()
-        .and_then(|t| t.trim().parse::<i64>().ok())
-        .map_or(0, |secs| secs.saturating_mul(1000));
-    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    // the parent and the time of the captured commit, never of the mutable `HEAD`: no parent
+    // is a root or a shallow boundary, a failed lookup refuses
+    let (parent, committed_at_ms) = parent_and_time(&repo, &commit).ok_or_else(|| {
+        ctx.fail(
+            "commit_unreadable",
+            "the commit's parent and time could not be read; nothing imported",
+            4,
+        )
+    })?;
+    // every edge endpoint is a symbol row before the rows become a layer (Q6)
+    derive::check_no_dangling(rows.symbols(), rows.edges()).map_err(|_| {
+        ctx.fail_with_reason(
+            "import_refused",
+            "unresolved_endpoint",
+            "an edge names no symbol row; nothing imported",
+            4,
+        )
+    })?;
+    // the workspace `kaban` binds in this repository: `--workspace`/`KABAN_WORKSPACE`, else the
+    // repository root's name
+    let workspace = args.workspace.clone().map_or_else(
+        || {
+            repo.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .map_or_else(WorkspaceId::default, WorkspaceId::new)
+        },
+        WorkspaceId::new,
+    );
+    let mut batch = WriteBatch::new(workspace.clone(), Vec::new());
     batch.code_layer = Some(rows.code_layer(
         &located.repo_id,
         &commit,
@@ -1241,20 +1267,27 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
         committed_at_ms,
         meta_rows.rows,
     ));
-    SqliteStore::open(&args.db, &home.join("keys"))
-        .and_then(|store| {
-            store.apply_batch(
-                batch,
-                &WriteCtx::new(WorkspaceId::default(), Actor::HumanCli),
-            )
-        })
-        .map_err(|_| {
-            ctx.fail(
-                "import_failed",
-                "the commit could not be imported into the database",
-                5,
-            )
-        })?;
+    // written as the configured actor under the configured catalog settings
+    SqliteStore::open_as(
+        &args.db,
+        &home.join("keys"),
+        &args.actor_id,
+        cfg.catalog.clone(),
+    )
+    .and_then(|store| store.apply_batch(batch, &WriteCtx::new(workspace, Actor::HumanCli)))
+    .map_err(|e| match e {
+        StoreError::CodeRefused(reason) => ctx.fail_with_reason(
+            "import_refused",
+            reason,
+            "the database refused the commit's code graph; nothing imported",
+            4,
+        ),
+        _ => ctx.fail(
+            "import_failed",
+            "the commit could not be imported into the database",
+            5,
+        ),
+    })?;
     let mut counts: BTreeMap<String, u64> = rows
         .counts()
         .entries()
@@ -1321,6 +1354,20 @@ fn rev_parse(repo: &Path, spec: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() == 40)
+}
+
+/// The first parent of `commit` (`None` for a root or a shallow boundary) and its committer
+/// time in milliseconds, read from that commit; `None` when git fails or prints anything else.
+fn parent_and_time(repo: &Path, commit: &Commit) -> Option<(Option<Commit>, i64)> {
+    let sha = commit.to_string();
+    let out = identity_cli::git(repo, &["log", "-1", "--format=%ct %P", &sha, "--"]).ok()?;
+    let mut fields = out.split_whitespace();
+    let secs = fields.next()?.parse::<i64>().ok()?;
+    let parent = match fields.next() {
+        Some(p) => Some(Commit::parse(p)?),
+        None => None,
+    };
+    Some((parent, secs.saturating_mul(1000)))
 }
 
 /// The pinned tool path of a run (S5.3, U2 RU2-2): the driver's own directories `first` (the

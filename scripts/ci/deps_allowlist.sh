@@ -10,7 +10,8 @@
 # dependencies (a dependency's own dev-dependencies are never built, as `cargo tree` treats them).
 #
 #   kaban-codegraph    must not list kaban-policy, kaban-store-sqlite, kaban-api, scip   (any kind)
-#   kaban-index        must not list kaban-store-sqlite, kaban-api                      (normal, build)
+#   kaban-index        must not list kaban-api                                          (normal, build;
+#                                                                                        it lists the store as its composition root, spec 11 T16)
 #   kaban-store-sqlite must not list kaban-codegraph                                    (normal, build;
 #                                                                                        the dev edge is allowed, SO-3)
 #   kaban-core         must not list kaban-codegraph                                    (any kind)
@@ -107,7 +108,8 @@ forbid() {
 }
 
 forbid normal,build,dev kaban-codegraph kaban-policy kaban-store-sqlite kaban-api scip || exit 1
-forbid normal,build kaban-index kaban-store-sqlite kaban-api || exit 1
+# spec 11 T16: the indexer imports through the store (its composition root), never the API
+forbid normal,build kaban-index kaban-api || exit 1
 forbid normal,build kaban-store-sqlite kaban-codegraph || exit 1
 forbid normal,build,dev kaban-core kaban-codegraph || exit 1
 # spec 11 T1: the graph index and the core never reach SQL or the virtual-table crate

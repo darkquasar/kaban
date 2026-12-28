@@ -8,13 +8,14 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// The project root the committed go-drivers SCIP names (`mkfixture.sh`).
 const FIXTURE_ROOT: &str = "/tmp/kaban-fixture-go-drivers/go-drivers";
 
-/// A scratch directory removed on drop.
+/// A scratch directory removed on drop (one per test, also when tests share a process).
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -22,7 +23,9 @@ impl Scratch {
     /// SCIP's project root can be rewritten in place (every protobuf length stays valid).
     fn new() -> Self {
         let base = fs::canonicalize("/tmp").unwrap();
-        let prefix = format!("kbnocg{}", std::process::id());
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!("kbnocg{}-{n}", std::process::id());
         let width = FIXTURE_ROOT.len() - base.as_os_str().len() - "//go-drivers".len();
         assert!(width >= prefix.len(), "the temp base is too long");
         let dir = base.join(format!("{prefix:x<width$}"));
@@ -127,7 +130,7 @@ fn fake_scip_go(dir: &Path, repo: &Path) -> PathBuf {
     script
 }
 
-fn kaban_index(home: &Path, args: &[&str]) -> Output {
+fn kaban_index(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let bin = Path::new(env!("CARGO_BIN_EXE_kaban")).with_file_name("kaban-index");
     assert!(bin.is_file(), "build kaban-index first: {}", bin.display());
     // the binary refuses inherited descriptors: close every one above stderr first
@@ -140,8 +143,95 @@ fn kaban_index(home: &Path, args: &[&str]) -> Output {
         .env("KABAN_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(envs.iter().copied())
         .output()
         .unwrap()
+}
+
+/// The `kaban` binary run in `cwd` (its bound workspace is the enclosing repository's name).
+fn kaban(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kaban"))
+        .args(args)
+        .current_dir(cwd)
+        .env("KABAN_HOME", home)
+        .env_remove("KABAN_WORKSPACE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+/// A trusted go-drivers repository at C2, its fake indexer and an empty project directory.
+struct Fixture {
+    s: Scratch,
+    repo: PathBuf,
+    home: PathBuf,
+    db: PathBuf,
+    indexer: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let s = Scratch::new();
+        let repo = s.0.join("go-drivers");
+        go_drivers_repo(&repo);
+        let (home, project, fakes) = (s.0.join("home"), s.0.join("project"), s.0.join("fakes"));
+        for d in [&home, &project, &fakes] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let indexer = fake_scip_go(&fakes, &repo);
+        let fx = Self {
+            db: project.join("kaban.db"),
+            s,
+            repo,
+            home,
+            indexer,
+        };
+        fx.trust();
+        fx
+    }
+
+    fn trust(&self) {
+        let out = kaban_index(&self.home, &["trust", "--repo", self.repo_arg()], &[]);
+        assert!(
+            out.status.success(),
+            "trust: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo_arg(&self) -> &str {
+        self.repo.to_str().unwrap()
+    }
+
+    /// `kaban-index index --db` of the checked-out commit.
+    fn index(&self, envs: &[(&str, &str)]) -> Output {
+        kaban_index(
+            &self.home,
+            &[
+                "index",
+                "--repo",
+                self.repo_arg(),
+                "--db",
+                self.db.to_str().unwrap(),
+                "--indexer",
+                &format!("go={}", self.indexer.display()),
+                "--isolation",
+                "off",
+            ],
+            envs,
+        )
+    }
+
+    fn index_ok(&self, envs: &[(&str, &str)]) {
+        let out = self.index(envs);
+        assert!(
+            out.status.success(),
+            "index: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 /// Every `*.cg.db` path under `dir`.
@@ -158,51 +248,118 @@ fn cg_dbs(dir: &Path, found: &mut Vec<PathBuf>) {
 
 #[test]
 fn indexing_go_drivers_into_a_project_leaves_no_code_db_file() {
-    let s = Scratch::new();
-    let repo = s.0.join("go-drivers");
-    go_drivers_repo(&repo);
-    let (home, project, fakes) = (s.0.join("home"), s.0.join("project"), s.0.join("fakes"));
-    for d in [&home, &project, &fakes] {
-        fs::create_dir_all(d).unwrap();
-    }
-    let indexer = fake_scip_go(&fakes, &repo);
-    let repo_arg = repo.to_str().unwrap();
-    let out = kaban_index(&home, &["trust", "--repo", repo_arg]);
+    let fx = Fixture::new();
+    fx.index_ok(&[]);
     assert!(
-        out.status.success(),
-        "trust: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let db = project.join("kaban.db");
-    let out = kaban_index(
-        &home,
-        &[
-            "index",
-            "--repo",
-            repo_arg,
-            "--db",
-            db.to_str().unwrap(),
-            "--indexer",
-            &format!("go={}", indexer.display()),
-            "--isolation",
-            "off",
-        ],
-    );
-    assert!(
-        out.status.success(),
-        "index: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        db.is_file(),
+        fx.db.is_file(),
         "the commit is imported into the project database"
     );
     let mut found = Vec::new();
-    cg_dbs(&s.0, &mut found);
+    cg_dbs(&fx.s.0, &mut found);
     assert!(
         found.is_empty(),
         "no code DB snapshot is written: {found:?}"
+    );
+}
+
+/// The `Open` method's key in the go-drivers index.
+const OPEN_KEY: &str =
+    "scip-go gomod example.com/drivers . `example.com/drivers/drivers`/PostgresDriver#Open().";
+
+#[test]
+fn kaban_finds_an_indexed_symbol_in_the_repository_workspace() {
+    let fx = Fixture::new();
+    fx.index_ok(&[]);
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&fx.repo)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let gone = OPEN_KEY.replace("#Open().", "#Gone().");
+    let db = fx.db.to_str().unwrap();
+    for key in [OPEN_KEY, gone.as_str()] {
+        let anchor = serde_json::json!({
+            "repo": "go-drivers", "commit": head.trim(), "tool": "manual",
+            "relative_path": "drivers/postgres.go", "symbol": key,
+        });
+        let out = kaban(
+            &fx.home,
+            &fx.repo,
+            &[
+                "--db",
+                db,
+                "remember",
+                "Fact",
+                &format!("anchored at {key}"),
+                "--ref",
+                &anchor.to_string(),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "remember: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = kaban(&fx.home, &fx.repo, &["--db", db, "doctor"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "stale_anchors")
+        .unwrap();
+    let detail = check["detail"].as_str().unwrap();
+    // the imported Symbol rows are in the workspace kaban binds: only the missing key is stale
+    assert!(
+        detail.starts_with("n: 1;") && detail.contains("#Gone().") && !detail.contains("#Open()."),
+        "the anchors are checked against the imported rows: {detail}"
+    );
+}
+
+#[test]
+fn the_import_is_written_as_the_configured_actor() {
+    let fx = Fixture::new();
+    fx.index_ok(&[("KABAN_ACTOR_ID", "indexer-ci")]);
+    let conn = rusqlite::Connection::open(&fx.db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT w.actor_id FROM changes c JOIN writer w ON w.id = c.writer_id \
+             ORDER BY 1",
+        )
+        .unwrap();
+    let actors: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        actors,
+        ["indexer-ci"],
+        "every change names the indexer's actor"
+    );
+}
+
+#[test]
+fn an_import_from_another_repository_is_refused_by_its_reason() {
+    let fx = Fixture::new();
+    fx.index_ok(&[]);
+    // a new repository-id key gives the same checkout another repository identity
+    fs::remove_file(fx.home.join("keys/codegraph.key")).unwrap();
+    fs::remove_dir_all(fx.home.join("codegraph")).unwrap();
+    fx.trust();
+    let out = fx.index(&[]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (out.status.code(), &report["class"], &report["reason"]),
+        (
+            Some(4),
+            &serde_json::json!("import_refused"),
+            &serde_json::json!("foreign_repository")
+        ),
+        "{report}"
     );
 }
 
