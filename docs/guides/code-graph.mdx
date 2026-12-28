@@ -221,6 +221,12 @@ within 200 commits, with `exact: false`. An ancestor answer is useful older evid
 about everything you did not change, not a claim about your working tree; re-index
 when you need the current commit.
 
+To read an older commit, pass `commit` to any code tool: a full or abbreviated id or
+any revision git resolves (a tag, `HEAD~1`). The answer comes from exactly that
+commit's layer, never an ancestor's, so it matches `query` with `view: "code@<commit>"`.
+`commit_unknown` means git cannot resolve the revision; `commit_not_indexed` means git
+knows the commit but no layer of it was imported: index it first.
+
 `no_snapshot` means nothing resolved: no key, the wrong working directory, no indexed
 ancestor or no repository. Check that `kaban-index index --db` named the database the
 server opens, the server's working directory and that producer and server share

@@ -7,8 +7,10 @@
 //!   Code*Request
 //!     | gate every content string under the tool name (S1), flush the audit entries
 //!     v
-//!   KabanApi::resolve_current  (head.rs: rev-parse HEAD ==> HeadCache by sha ==> live code view)
-//!     | NoSnapshot | SnapshotTooNew
+//!   KabanApi::resolve_at(commit)  (head.rs)
+//!     | no commit: rev-parse HEAD ==> HeadCache by sha ==> the head's or an ancestor's view
+//!     | commit:    rev-parse --verify <commit>^{commit} ==> exactly that commit's view
+//!     | NoSnapshot | SnapshotTooNew | CommitUnknown | CommitNotIndexed
 //!     v
 //!   selector::resolve(target, reader)  ==> One(row) | Many(rows)        (selector.rs)
 //!     v
@@ -106,6 +108,12 @@ pub struct CodeImplementersRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_members` input (stage1-spec §6): direct `CONTAINS` children.
@@ -126,6 +134,12 @@ pub struct CodeMembersRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_definition` input (stage1-spec §6): one node with its definition range, signature
@@ -138,6 +152,12 @@ pub struct CodeDefinitionRequest {
     /// from it (content; G1-F16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_path: Option<String>,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_references` input (stage1-spec §6): the reference sites of the target, grouped by
@@ -159,6 +179,12 @@ pub struct CodeReferencesRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_tests_for` input (stage1-spec §6, G1-F6): the `TESTED_BY` targets of a symbol (the
@@ -177,6 +203,12 @@ pub struct CodeTestsForRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// The `depth` of a `code_neighbours` call that names none: one hop.
@@ -213,6 +245,12 @@ pub struct CodeNeighboursRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 impl Default for CodeNeighboursRequest {
@@ -225,6 +263,7 @@ impl Default for CodeNeighboursRequest {
             limit: None,
             current_path: None,
             include_snippets: false,
+            commit: None,
         }
     }
 }
@@ -239,6 +278,12 @@ pub struct CodeContextRequest {
     /// measured from it and the legs are ranked by it (content; G1-F16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_path: Option<String>,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// A source range in SCIP coordinates: 0-based lines and columns, end exclusive
@@ -656,6 +701,10 @@ pub enum CodeError {
     NoSnapshot,
     /// Every candidate view was written by a newer `kaban-index`.
     SnapshotTooNew,
+    /// The request's `commit` names a commit git knows, but no code view of it was imported.
+    CommitNotIndexed,
+    /// Git cannot resolve the request's `commit` to a commit.
+    CommitUnknown,
     /// The selector sets no form, several forms, or a form the tool does not allow.
     SelectorInvalid,
     /// `target.symbol` fails the SCIP grammar.
@@ -697,6 +746,12 @@ impl std::fmt::Display for CodeError {
             ),
             Self::SnapshotTooNew => f.write_str(
                 "snapshot_too_new: the code-graph snapshot was written by a newer kaban-index; upgrade kaban or re-index",
+            ),
+            Self::CommitNotIndexed => f.write_str(
+                "commit_not_indexed: no code-graph snapshot of the requested commit; run `kaban-index index` at that commit",
+            ),
+            Self::CommitUnknown => f.write_str(
+                "commit_unknown: git cannot resolve the requested commit in this repository",
             ),
             Self::SelectorInvalid => f.write_str(
                 "selector_invalid: target must set exactly one of symbol, ref, {label, name} (with an optional path), {path, line} or path",

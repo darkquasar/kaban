@@ -50,9 +50,10 @@ impl KabanApi {
         let target = self.gate_selector(TOOL, &req.target, &mut red)?;
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
         ranking::check_limit(req.limit)?;
-        let resolved = self.resolve_current()?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let targets = selection.into_rows();

@@ -51,6 +51,7 @@ impl KabanApi {
         }
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
         ranking::check_limit(req.limit)?;
         let mut edge_types = Vec::with_capacity(names.len());
@@ -63,7 +64,7 @@ impl KabanApi {
             );
         }
         let depth = Depth::new(req.depth, &Limits::DEFAULT).ok_or(CodeError::SelectorInvalid)?;
-        let resolved = self.resolve_current()?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let start = self.select_one(TOOL, selection)?;

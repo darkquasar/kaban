@@ -20,6 +20,11 @@
 //!         the first live one answers (exact for the head); a live view it cannot admit keeps
 //!         its named failure (no ancestor fallback); a newer schema only => SnapshotTooNew,
 //!         else NoSnapshot
+//!
+//!   explicit commit (KabanApi::resolve_at, a request's `commit`; spec 11 T17 Step 3):
+//!   git rev-parse --verify <commit>^{commit}  --fails-->  CommitUnknown
+//!     ==> bound?  (as above)  ==> SqliteCodeReader::at(code@<sha>) exactly, no ancestor:
+//!         not live => CommitNotIndexed, newer schema => SnapshotTooNew
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -134,6 +139,37 @@ impl HeadSource {
         Ok(ancestors)
     }
 
+    /// The full id of the commit `rev` names in `root` (`rev-parse --verify <rev>^{commit}`
+    /// through the runner): a full or abbreviated id, a tag, `HEAD~1`. A revision starting
+    /// with `-` is refused before git runs, so it never reads as an option.
+    ///
+    /// # Errors
+    /// [`FetchError`] by class: git failed (an unknown revision is a non-zero status), or the
+    /// revision or the output is not a commit id.
+    pub(crate) fn resolve_explicit(
+        git: &GitRunner,
+        root: &Path,
+        rev: &str,
+    ) -> Result<String, FetchError> {
+        if rev.is_empty() || rev.starts_with('-') {
+            return Err(FetchError::NotHex);
+        }
+        let out = git.run(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}^{{commit}}"),
+            ],
+        )?;
+        let commit = out.trim();
+        if !is_commit40(commit) {
+            return Err(FetchError::NotHex);
+        }
+        Ok(commit.to_owned())
+    }
+
     /// The current head of `root` with its ancestry: the pinned head when one was set, else
     /// `rev-parse HEAD` on every call and the ancestors of that sha from the cache or one
     /// `rev-list <sha>` (the one head-fetch implementation, shared by the `code_*` tools and
@@ -200,6 +236,45 @@ impl KabanApi {
         } else {
             CodeError::NoSnapshot
         })
+    }
+
+    /// The code view of `commit` when one is given, exactly (spec 11 T17 Step 3: that commit's
+    /// own view, never an ancestor's), else [`Self::resolve_current`].
+    ///
+    /// # Errors
+    /// [`CodeError::CommitUnknown`] when git cannot resolve the revision to a commit;
+    /// [`CodeError::CommitNotIndexed`] when the commit has no live view;
+    /// [`CodeError::NoSnapshot`] without a repository root, when git cannot run, or when the
+    /// store's code is another repository's; [`CodeError::SnapshotTooNew`] for a view of a
+    /// newer schema; the reader's named failure for a view it cannot admit.
+    pub fn resolve_at(&self, commit: Option<&str>) -> Result<Resolved, CodeError> {
+        let Some(rev) = commit else {
+            return self.resolve_current();
+        };
+        let Some(root) = self.config.repo_root.as_deref() else {
+            tracing::debug!(class = "no_repo", "code graph not resolved");
+            return Err(CodeError::NoSnapshot);
+        };
+        let sha = HeadSource::resolve_explicit(&self.git, root, rev).map_err(|e| {
+            tracing::debug!(class = e.class(), "explicit commit not resolved");
+            match e {
+                FetchError::NotHex | FetchError::Git(GitError::Status(_)) => {
+                    CodeError::CommitUnknown
+                }
+                FetchError::Git(_) => CodeError::NoSnapshot,
+            }
+        })?;
+        self.check_code_binding(root)?;
+        let sha = CommitSha::parse(&sha).ok_or(CodeError::CommitUnknown)?;
+        match SqliteCodeReader::at(Arc::clone(&self.store), ViewName::Code(sha)) {
+            Ok(reader) => Ok(Resolved {
+                r#ref: reader.snapshot_ref(true),
+                snapshot: Arc::new(reader),
+            }),
+            Err(ReadError::Unavailable) => Err(CodeError::CommitNotIndexed),
+            Err(ReadError::TooNew) => Err(CodeError::SnapshotTooNew),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// For a bound service, whether the store's code was imported from the repository at

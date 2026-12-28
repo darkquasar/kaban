@@ -46,6 +46,7 @@ Each candidate row carries `label`, `name`, `path` (`null` for an external node)
 | `target` | all | the selector above |
 | `limit` | the list tools, `code_neighbours` | default 50, max 1500, a larger limit is refused; `truncated: true` says more existed. `code_references` counts sites, `code_neighbours` nodes after the start |
 | `current_path` | all | the caller's current file, repository-relative; results are ranked by path distance from it (`distance` on every card) |
+| `commit` | all | read the code view of exactly this commit instead of the current head's: a full or abbreviated commit id, or any revision git resolves to one (a tag, `HEAD~1`); never an ancestor's view. `code_context` reads `last_change` at that commit |
 | `include_snippets` | the list tools, `code_neighbours` | include each card's source snippet (`code_definition` and `code_context` always carry it) |
 | `include_external` | `code_implementers` | also list implementers defined outside the repository |
 | `labels` | `code_members` | keep only members with these SCIP kind names, for example `["Method"]` |
@@ -110,6 +111,8 @@ Each failure is a fixed first sentence that never echoes a request value:
 | --- | --- |
 | `no_snapshot` | no code-graph snapshot for this repository and commit; run `kaban-index index` |
 | `snapshot_too_new` | the code-graph snapshot was written by a newer kaban-index; upgrade kaban or re-index |
+| `commit_not_indexed` | no code-graph snapshot of the requested commit; run `kaban-index index` at that commit |
+| `commit_unknown` | git cannot resolve the requested commit in this repository |
 | `selector_invalid` | target must set exactly one of symbol, ref, {label, name} (with an optional path), {path, line} or path |
 | `symbol_invalid` | target.symbol is not a SCIP symbol |
 | `ref_invalid` | target.ref is not a scip:, local: or file: ref |

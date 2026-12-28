@@ -315,6 +315,7 @@ fn context(target: SymbolSelector) -> CodeContextRequest {
     CodeContextRequest {
         target,
         current_path: None,
+        commit: None,
     }
 }
 
@@ -365,6 +366,7 @@ fn code_context_golden_go_drivers() {
         .code_definition(CodeDefinitionRequest {
             target: by_symbol(&key),
             current_path: None,
+            commit: None,
         })
         .unwrap()
         .definition;
@@ -752,6 +754,7 @@ fn malformed_meta_values_are_refused() {
         let r = api.code_definition(CodeDefinitionRequest {
             target: by_symbol(&f),
             current_path: None,
+            commit: None,
         });
         let err = match r {
             Ok(r) => panic!("{key} = {value} admitted as {:?}", r.snapshot),

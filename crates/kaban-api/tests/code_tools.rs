@@ -19,14 +19,15 @@ use kaban_api::control::{
     append_key, tool_schemas,
 };
 use kaban_api::{
-    ApiConfig, ApiError, CodeDefinitionRequest, CodeImplementersRequest, CodeListResponse,
-    CodeMembersRequest, CodeNeighboursRequest, CodeReferencesRequest, CodeReferencesResponse,
-    CodeTestsForRequest, CodeTestsForResponse, FollowUp, GitRunner, KabanApi, SymbolSelector,
-    TargetNote, TestTier,
+    ApiConfig, ApiError, CodeContextRequest, CodeDefinitionRequest, CodeImplementersRequest,
+    CodeListResponse, CodeMembersRequest, CodeNeighboursRequest, CodeReferencesRequest,
+    CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse, FollowUp, GitRunner,
+    KabanApi, QueryRequest, SymbolSelector, TargetNote, TestTier,
 };
 use kaban_codegraph::{EdgeType, IsolationTier, NodeKind, Range};
 use kaban_core::{
-    Actor, CodeEdge, CodeLayerInput, CodeNode, CodeOccurrence, WorkspaceId, WriteBatch, WriteCtx,
+    Actor, CodeEdge, CodeLayerInput, CodeNode, CodeOccurrence, CodeRel, WorkspaceId, WriteBatch,
+    WriteCtx,
 };
 use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate};
@@ -653,6 +654,7 @@ fn definition(target: SymbolSelector) -> CodeDefinitionRequest {
     CodeDefinitionRequest {
         target,
         current_path: None,
+        commit: None,
     }
 }
 
@@ -1569,6 +1571,7 @@ fn selector_canary_rejected_before_parse() {
         .code_definition(CodeDefinitionRequest {
             target: by_path("drivers/postgres.go"),
             current_path: Some(canary.clone()),
+            commit: None,
         })
         .unwrap_err();
     assert!(matches!(e, ApiError::Rejected { .. }), "{e}");
@@ -2132,14 +2135,19 @@ fn control_schema_walk_code_tools() {
                 .filter(|p| !want.contains(p))
                 .collect();
             for p in &content {
+                // the request's `commit` is a revision the caller types (a tag, `HEAD~1`):
+                // content, gated like `current_path`; the answer's `snapshot.commit` is control
+                if direction == Direction::Request && *p == "commit" {
+                    continue;
+                }
                 let last = p.rsplit('.').next().unwrap().trim_end_matches("[]");
                 assert!(
                     !control_names.contains(&last),
                     "{tool} {direction:?}: {p} looks like a control field but is unregistered"
                 );
             }
-            // the content side of each tool: the selector strings and `current_path` on the
-            // way in, every card string but the three enums on the way out
+            // the content side of each tool: the selector strings, `current_path` and
+            // `commit` on the way in, every card string but the three enums on the way out
             if direction == Direction::Request {
                 for p in [
                     "target.symbol",
@@ -2147,6 +2155,7 @@ fn control_schema_walk_code_tools() {
                     "target.name",
                     "target.path",
                     "current_path",
+                    "commit",
                 ] {
                     assert!(content.contains(p), "{tool}: {p} must be content");
                 }
@@ -2234,6 +2243,7 @@ fn handlers() -> Vec<Handler> {
                 api.code_definition(CodeDefinitionRequest {
                     target,
                     current_path,
+                    commit: None,
                 })
                 .map(drop)
             },
@@ -3375,6 +3385,7 @@ fn tool_code_neighbours_golden_go_drivers() {
             include_locals: false,
             limit: Some(2),
             current_path: None,
+            commit: None,
             include_snippets: false,
         })
         .unwrap();
@@ -3430,6 +3441,7 @@ fn neighbours_bounded_per_hub_and_by_limit() {
             include_locals: false,
             limit: Some(1500),
             current_path: None,
+            commit: None,
             include_snippets: false,
         })
         .unwrap();
@@ -3456,6 +3468,7 @@ fn neighbours_bounded_per_hub_and_by_limit() {
             include_locals: false,
             limit: Some(1_000),
             current_path: None,
+            commit: None,
             include_snippets: false,
         })
         .unwrap();
@@ -3792,6 +3805,7 @@ fn tests_for_limits() {
                 target: by_symbol(sym),
                 limit,
                 current_path: None,
+                commit: None,
                 include_snippets: false,
             })
             .unwrap();
@@ -3806,6 +3820,7 @@ fn tests_for_limits() {
             target: by_symbol(sym),
             limit: Some(2),
             current_path: None,
+            commit: None,
             include_snippets: false,
         })
         .unwrap();
@@ -3969,6 +3984,7 @@ fn tests_for_keeps_a_direct_test_direct_across_a_multi_target_selector() {
                 target,
                 limit: Some(1),
                 current_path: None,
+                commit: None,
                 include_snippets: false,
             })
             .unwrap();
@@ -4344,6 +4360,7 @@ fn ranking_with_and_without_current_path() {
         api.code_definition(CodeDefinitionRequest {
             target: by_label_name("Struct", "ImplX"),
             current_path: current_path.map(str::to_owned),
+            commit: None,
         })
         .unwrap()
         .definition
@@ -4590,6 +4607,7 @@ fn neighbours_hide_locals_unless_asked_and_count_them() {
         .code_context(kaban_api::CodeContextRequest {
             target: by_ref(&f),
             current_path: None,
+            commit: None,
         })
         .unwrap();
     assert_eq!(
@@ -5008,5 +5026,235 @@ fn a_symbol_is_external_by_its_views_definition() {
                 .unwrap_err(),
             "unknown_symbol",
         );
+    }
+}
+
+/// The two-commit fixture of spec 11 T17 Step 3: `parse_header` is defined in `src/old.rs` at
+/// commit A and moves to `src/header.rs` at commit B (a real `git mv`, so `last_change` sees
+/// both); a test in `tests/t.rs` references and tests it. A third commit C on a side branch
+/// is never imported. The service's head is B. Returns `(api, a, b, c, scratch)`.
+fn two_commit_api(name: &str) -> (KabanApi, String, String, String, Scratch) {
+    let s = Scratch::new(name);
+    let root = s.repo();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("src/old.rs"), "pub fn parse_header() {}\n").unwrap();
+    std::fs::write(root.join("tests/t.rs"), "fn test_parse() {}\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "add parse_header"]);
+    let a = head_sha(&root);
+    git(&root, &["mv", "src/old.rs", "src/header.rs"]);
+    git(&root, &["commit", "-q", "-m", "move parse_header"]);
+    let b = head_sha(&root);
+    git(&root, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(root.join("side.txt"), "side\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "side"]);
+    let c = head_sha(&root);
+    git(&root, &["checkout", "-q", "main"]);
+
+    let key = "scip-rust cargo fixture . header/parse_header().";
+    let test_key = "scip-rust cargo fixture . t/test_parse().";
+    let layer = |commit: &str, parent: Option<&str>, file: &str| {
+        let mut test = layer_node(
+            NodeKind::Symbol,
+            test_key,
+            Some(test_key),
+            "test_parse",
+            "tests/t.rs",
+            0,
+        );
+        test.is_test = true;
+        let edge = |src: &str, rel, dst: &str| CodeEdge {
+            src: src.to_owned(),
+            rel,
+            dst: dst.to_owned(),
+            weight: 1,
+        };
+        CodeLayerInput {
+            repo: "fixture".into(),
+            commit: Commit::parse(commit).unwrap(),
+            parent: parent.map(|p| Commit::parse(p).unwrap()),
+            committed_at_ms: 0,
+            nodes: vec![
+                layer_node(
+                    NodeKind::File,
+                    file,
+                    None,
+                    file.rsplit('/').next().unwrap(),
+                    file,
+                    0,
+                ),
+                layer_node(NodeKind::File, "tests/t.rs", None, "t.rs", "tests/t.rs", 0),
+                layer_node(NodeKind::Symbol, key, Some(key), "parse_header", file, 0),
+                test,
+            ],
+            edges: vec![
+                edge(key, CodeRel::DefinedIn, file),
+                edge(test_key, CodeRel::DefinedIn, "tests/t.rs"),
+                edge(test_key, CodeRel::References, key),
+                edge(key, CodeRel::TestedBy, test_key),
+            ],
+            meta: vec![("isolation".into(), "none".into())],
+        }
+    };
+    let api = api_without_provider(&s, &root);
+    import(&api, layer(&a, None, "src/old.rs"));
+    import(&api, layer(&b, Some(&a), "src/header.rs"));
+    (api, a, b, c, s)
+}
+
+/// Spec 11 T17 W3: every code tool reads the head's view by default and exactly the view of
+/// an explicit `commit` when one is given; that commit's `query` with the same named
+/// statement returns the same rows; a commit git knows but no view holds is
+/// `commit_not_indexed`, a revision git cannot resolve `commit_unknown`.
+#[test]
+fn every_code_tool_reads_the_view_of_an_explicit_commit() {
+    let (api, a, b, c, _s) = two_commit_api("explicit-commit");
+    let target = || by_label_name("Function", "parse_header");
+    let at = |commit: Option<&str>| commit.map(str::to_owned);
+    // (tool, the snapshot commit it answered from) for one optional commit
+    let commits = |commit: Option<&str>| -> Vec<(&'static str, Result<String, ApiError>)> {
+        vec![
+            (
+                "implementers",
+                api.code_implementers(CodeImplementersRequest {
+                    commit: at(commit),
+                    ..implementers(target())
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "members",
+                api.code_members(CodeMembersRequest {
+                    commit: at(commit),
+                    ..members(target(), &[])
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "definition",
+                api.code_definition(CodeDefinitionRequest {
+                    commit: at(commit),
+                    ..definition(target())
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "references",
+                api.code_references(CodeReferencesRequest {
+                    commit: at(commit),
+                    ..references(target())
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "tests_for",
+                api.code_tests_for(CodeTestsForRequest {
+                    commit: at(commit),
+                    ..tests_for(target())
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "neighbours",
+                api.code_neighbours(CodeNeighboursRequest {
+                    commit: at(commit),
+                    ..neighbours(target(), 1, &[])
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+            (
+                "context",
+                api.code_context(CodeContextRequest {
+                    target: target(),
+                    current_path: None,
+                    commit: at(commit),
+                })
+                .map(|r| r.snapshot.commit),
+            ),
+        ]
+    };
+    for (commit, want) in [(None, &b), (Some(a.as_str()), &a), (Some(b.as_str()), &b)] {
+        for (tool, got) in commits(commit) {
+            assert_eq!(&got.unwrap(), want, "{tool} at {commit:?}");
+        }
+    }
+    let short = &a[..12];
+    for (tool, got) in commits(Some(short)) {
+        assert_eq!(
+            got.unwrap(),
+            a,
+            "{tool}: an abbreviated commit names its full view"
+        );
+    }
+
+    // the view's own rows: the definition moved, and its last change is pinned to the commit
+    let context = |commit: Option<&str>| {
+        api.code_context(CodeContextRequest {
+            target: target(),
+            current_path: None,
+            commit: at(commit),
+        })
+        .unwrap()
+    };
+    let (old, new) = (context(Some(&a)), context(None));
+    assert_eq!(old.definition.path.as_deref(), Some("src/old.rs"));
+    assert_eq!(new.definition.path.as_deref(), Some("src/header.rs"));
+    assert_eq!(old.last_change.map(|l| l.commit), Some(a.clone()));
+    assert_eq!(new.last_change.map(|l| l.commit), Some(b.clone()));
+    let tests = api
+        .code_tests_for(CodeTestsForRequest {
+            commit: at(Some(&a)),
+            ..tests_for(target())
+        })
+        .unwrap();
+    assert_eq!(link_rows(&tests).len(), 1, "{:?}", link_rows(&tests));
+
+    // `query` at code@A with the named statement answers the tool's rows
+    let q = api
+        .query(QueryRequest {
+            sql: kaban_codegraph::queries::nodes::BY_LABEL_NAME.to_owned(),
+            params: vec![0.into(), "Function".into(), "parse_header".into()],
+            view: Some(format!("code@{a}")),
+            ..Default::default()
+        })
+        .unwrap();
+    let col = |name: &str| q.columns.iter().position(|c| c == name).unwrap();
+    let queried: Vec<(Value, Value)> = q
+        .rows
+        .iter()
+        .map(|r| (r[col("ref")].clone(), r[col("path")].clone()))
+        .collect();
+    let defined = api
+        .code_definition(CodeDefinitionRequest {
+            commit: at(Some(&a)),
+            ..definition(target())
+        })
+        .unwrap()
+        .definition;
+    assert_eq!(
+        queried,
+        vec![(
+            json_str(&defined.r#ref),
+            json_str(defined.path.as_deref().unwrap())
+        )]
+    );
+
+    // refusals: indexed nowhere, and unknown to git (one class per tool, no request byte)
+    for (commit, class) in [
+        (c.as_str(), "commit_not_indexed"),
+        ("no-such-ref", "commit_unknown"),
+        ("--all", "commit_unknown"),
+    ] {
+        for (tool, got) in commits(Some(commit)) {
+            let text = class_text(got.unwrap_err(), class);
+            assert!(!text.contains(commit), "{tool}: {text}");
+        }
+    }
+    // a canary in `commit` is rejected before git or the reader runs
+    let canary = canary();
+    for (tool, got) in commits(Some(&canary)) {
+        rejected(&got.unwrap_err(), "commit", &canary, tool);
     }
 }

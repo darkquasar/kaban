@@ -11,7 +11,8 @@
 //!                  callees: nodes at e.to   where e.from == row
 //!                  each ranked by (distance, path, ref), cut to 3; approximate: true
 //!   tests      = reader.tests_for(row), ranked, cut to 3
-//!   last_change = git log -1 --format=%H%x00%aI%x00%s -- <path>  (runner deadline; None on
+//!   last_change = git log -1 --format=%H%x00%aI%x00%s [<commit>] -- <path>  (at the request's
+//!                  commit when it names one; runner deadline; None on
 //!                  any failure, never an error)
 //! ```
 //!
@@ -80,10 +81,11 @@ impl KabanApi {
         let target = self.gate_selector(TOOL, &req.target, &mut red)?;
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
 
         let started = Instant::now();
-        let resolved = self.resolve_current()?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let row = self.select_one(TOOL, selection)?;
@@ -95,10 +97,11 @@ impl KabanApi {
         tracing::Span::current().record("reader_ms", whole_ms(reader_took));
 
         let started = Instant::now();
+        let at = commit.is_some().then_some(resolved.r#ref.commit.as_str());
         let last_change = definition
             .path
             .as_deref()
-            .and_then(|path| self.last_change(path));
+            .and_then(|path| self.last_change(path, at));
         let last_change_took = started.elapsed();
         tracing::Span::current().record("last_change_ms", whole_ms(last_change_took));
 
@@ -123,11 +126,11 @@ impl KabanApi {
         ))
     }
 
-    /// The last commit touching `path` under the repository root, through one bounded
-    /// `GitRunner::run`; `None` for a path failing the repository-relative rule, a missing
-    /// root, a slow or failing git, or output that does not parse (the class is traced, the
-    /// path never).
-    fn last_change(&self, path: &str) -> Option<LastChange> {
+    /// The last commit touching `path` under the repository root, at `HEAD` or at the explicit
+    /// commit `at` (its full id, already resolved), through one bounded `GitRunner::run`;
+    /// `None` for a path failing the repository-relative rule, a missing root, a slow or
+    /// failing git, or output that does not parse (the class is traced, the path never).
+    fn last_change(&self, path: &str, at: Option<&str>) -> Option<LastChange> {
         if check_repo_relative_path(path).is_err() {
             tracing::debug!(class = "path_invalid", "last_change not read");
             return None;
@@ -136,10 +139,10 @@ impl KabanApi {
             tracing::debug!(class = "no_repo", "last_change not read");
             return None;
         };
-        let out = match self.git.run(
-            root,
-            &["--literal-pathspecs", "log", "-1", LOG_FORMAT, "--", path],
-        ) {
+        let mut args = vec!["--literal-pathspecs", "log", "-1", LOG_FORMAT];
+        args.extend(at);
+        args.extend(["--", path]);
+        let out = match self.git.run(root, &args) {
             Ok(out) => out,
             Err(e) => {
                 tracing::debug!(class = git_class(&e), "last_change not read");

@@ -170,7 +170,8 @@ pub fn build_dictionary(
 /// external at the head adds none, and none at all when no view resolves.
 ///
 /// # Errors
-/// As [`build_dictionary`].
+/// As [`build_dictionary`], and a failed read of the head's view by its fixed class (a key
+/// matching several symbols adds no alias and is not one).
 pub fn build_dictionary_at(
     store: &dyn GraphStore,
     workspace: &WorkspaceId,
@@ -308,9 +309,15 @@ pub fn build_dictionary_at(
             // latest rows'
             let found: Vec<[Option<String>; 3]> = match &head {
                 Some(None) => Vec::new(),
-                Some(Some(resolved)) => match resolved.snapshot.symbol_unique(key) {
+                // an absent or ambiguous key adds no alias; a failed read fails the build
+                Some(Some(resolved)) => match resolved
+                    .snapshot
+                    .symbol_unique(key)
+                    .map_err(kaban_api::CodeError::from)
+                {
                     Ok(Some(row)) => vec![[Some(row.name), Some(row.label), row.path]],
-                    _ => Vec::new(),
+                    Ok(None) | Err(kaban_api::CodeError::AmbiguousSymbol { .. }) => Vec::new(),
+                    Err(e) => return Err(kaban_api::ApiError::from(e).into()),
                 },
                 None => store
                     .find_dup_key(workspace.as_str(), key)?
