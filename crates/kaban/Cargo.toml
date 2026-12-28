@@ -20,9 +20,9 @@ path = "src/main.rs"
 default = ["ingest", "code-graph", "text-index-tantivy"]
 ingest = ["dep:kaban-ingest"]
 code-graph = []
-# `bench` (never default) adds `kaban bench cg gen|run` (stage1-plan §18, CG7.3) over the
-# synthetic corpus of `kaban_codegraph::testing`; `binary_sizes` never measures it.
-bench = ["kaban-codegraph/test-support", "kaban-index-graph", "kaban-store-sqlite/failpoints"]
+# `bench` (never default) adds the spec 11 benches that need the graph index and the store's
+# failpoints; `binary_sizes` never measures it.
+bench = ["kaban-index-graph", "kaban-store-sqlite/failpoints"]
 # `text-index-tantivy` (default on since spec 05 SS-13b, T5.1): since OWN-M the store owns its
 # Tantivy index in every build (`--no-default-features` included; lane T8b), so the feature only
 # enables `kaban bench recall --text-index tantivy` through the store's `text-index-override` and

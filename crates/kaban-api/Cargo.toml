@@ -24,7 +24,7 @@ blake3.workspace = true       # `index_meta.ontology_hash:<ns>` of a loaded onto
 [dev-dependencies]
 kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # store query tests initialize the allocator before the first SQLite call
 kaban-store-sqlite.workspace = true
-kaban-codegraph = { workspace = true, features = ["test-support", "instrumented"] } # `testing::FixedSnapshot` (CG5.2); `symbol::testing` recorder (CG5.1)
+kaban-codegraph = { workspace = true, features = ["instrumented"] } # `symbol::testing` recorder (CG5.1)
 kaban-index.workspace = true  # publishes the go-drivers and ts-drivers fixture snapshots for `tests/code_tools.rs` (CG7.1)
 scip.workspace = true         # invented Rust publication-to-query regression, test only
 protobuf.workspace = true
