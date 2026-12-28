@@ -195,6 +195,10 @@ impl Guard {
                     (ID_LOOKUP, Some("main"), "cat_meta", None) => {
                         matches!(column_name, "key" | "value")
                     }
+                    // a code view's generation: its newest extent (code_functions)
+                    (ID_LOOKUP, Some("main"), "cat_view_extent", None) => {
+                        matches!(column_name, "view" | "extent_id")
+                    }
                     (BODY_LOOKUP, Some("main"), "node", None) => {
                         matches!(column_name, "id" | "lifecycle" | "text")
                     }

@@ -4,7 +4,8 @@
 //!
 //! ```text
 //!   implementers(id)  <== IMPLEMENTS sources        members(id)   ==> CONTAINS targets
-//!   tests_for(id)     ==> TESTED_BY targets         tests_via(id) <== REFERENCES callers
+//!   tests_for(id)     ==> TESTED_BY targets         tests_via(id) <== REFERENCES callers,
+//!                                                     then their TESTED_BY targets at once
 //!   file_members(file) = the file's symbols with no enclosing or containing symbol in it
 //! ```
 //!
@@ -37,12 +38,21 @@ pub const TESTED_BY: &str = node_rows!(
     "TRUE"
 );
 
-/// The callers of `?2` for `tests_via`: the non-test, non-external functions and methods with a
-/// `REFERENCES` edge to it.
+/// The `TESTED_BY` targets of each of the comma-separated sources `?2` (`tests_via`'s callers),
+/// each row with the source it was reached from (`via`).
+pub const TESTED_BY_EACH: &str = node_rows!(
+    "SELECT e.id AS id, e.from_id AS via FROM expand(?2, 'code:TESTED_BY', 1, 1500) AS e \
+     WHERE e.kind = 'edge'",
+    "TRUE",
+    ", src.via"
+);
+
+/// The callers of `?2` for `tests_via`: the non-test functions and methods with a `REFERENCES`
+/// edge to it that the view defines in a file (an external placeholder has none at the view).
 pub const CALLERS: &str = node_rows!(
     "SELECT id FROM expand(?2, 'code:REFERENCES', 1, 1500, 'in') \
      WHERE kind = 'node' AND depth = 1",
-    "c.is_test = 0 AND coalesce(s.external, 1) = 0 AND s.label IN ('Function', 'Method')"
+    "c.is_test = 0 AND c.file IS NOT NULL AND s.label IN ('Function', 'Method')"
 );
 
 /// The test functions and methods of the view, each with its snippet (`tests_textual`).

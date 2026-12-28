@@ -262,6 +262,7 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
     ),
     ("code_snippet", super::code_functions::CODE_SNIPPET),
     ("code_meta", super::code_functions::CODE_META),
+    ("code_edges", super::code_functions::CODE_EDGES),
 ];
 /// What each table function returns, published as the `description` of its `model()` column
 /// rows (QRY-05). A response's `truncated` reports any cut: the final row cap, `k` or a `cap`.
@@ -371,7 +372,11 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "code_meta",
-        "One row: the statement's code view's meta (the producer's policy, coverage and counts) as a JSON object.",
+        "One row: the statement's code view's meta (the producer's policy, coverage and counts) as a JSON object, and the view's generation, which changes when its extents are replaced.",
+    ),
+    (
+        "code_edges",
+        "Every edge of rels with n at one end, uncapped: outgoing edges, then incoming ones (from_id along rel to to_id).",
     ),
 ];
 /// The syntax of each argument name, published as the `description` of its `model()` row.
@@ -957,6 +962,13 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     budget,
                 )?
             }
+            "code_edges" => {
+                let Some(n) = self.node(graph, a.text("n")?, "n", budget)? else {
+                    return Ok(Data::Empty);
+                };
+                let (rows, _lease) = super::code_functions::incident(v, n, rels, budget)?;
+                Table::new(rows.len(), rows.into_iter(), None, names, budget)?
+            }
             "reachable" | "shortest_path" | "weighted_shortest_path" => {
                 let (Some(src), Some(dst)) = (
                     self.node(graph, a.text("src")?, "src", budget)?,
@@ -1087,13 +1099,33 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         }
         if name == "code_meta" {
             let key = code_class::meta_key(self.view);
-            return Ok(Data::Body(self.internal(|| {
+            let meta = self.internal(|| {
                 self.value(
                     "SELECT value FROM main.cat_meta WHERE key = ?1",
                     &key,
                     budget,
                 )
-            })?));
+            })?;
+            let Some((meta, _lease)) = meta else {
+                return Ok(Data::Empty);
+            };
+            // the newest extent of the view's chain (no function: a lookup calls none)
+            let generation: i64 = self
+                .internal(|| {
+                    self.tx
+                        .query_row(
+                            "SELECT extent_id FROM main.cat_view_extent WHERE view = ?1
+                          ORDER BY extent_id DESC LIMIT 1",
+                            [self.view.to_string()],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .sql()
+                })?
+                .unwrap_or(0);
+            let row = [Out::Text(meta.into_boxed_str()), Out::Integer(generation)];
+            let table = Table::new(1, [row].into_iter(), None, Vec::new(), budget)?;
+            return Ok(Data::Table(table));
         }
         let graph = self
             .graph
