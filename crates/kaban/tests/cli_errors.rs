@@ -101,3 +101,48 @@ fn anyhow_chain_renderings_of_a_store_error_carry_no_driver_text() {
     }
     assert!(format!("{e:#}").contains("storage backend error"));
 }
+
+/// CG5.2a regression (core S-series fixed-error contract, EN-F7; `scripts/mcp/mcp_smoke.py`
+/// `fixed_error`): a CLI error path prints exactly the fixed line on stderr under
+/// `RUST_LOG=trace`.
+#[test]
+fn cli_error_path_stderr_is_the_fixed_line_only() {
+    let s = Scratch::new("kaban-cli-errors", "cli-stderr");
+    // the CLI runs in a repository (as the smoke does); the ontology file sits inside it
+    let repo = s.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = Command::new("git")
+        .args(["-C", repo.to_str().unwrap(), "init", "-q", "-b", "main"])
+        .status()
+        .unwrap();
+    assert!(git.success());
+    std::fs::write(
+        repo.join("ident.yaml"),
+        "ontology: shop\nversion: 1\nkinds:\n  vendor-thing: {description: \"lowercase\"}\nrels: {}\n",
+    )
+    .unwrap();
+    let kaban = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kaban"))
+            .env("KABAN_HOME", s.home())
+            .env("RUST_LOG", "trace")
+            .current_dir(&repo)
+            .args(["--db", s.db().to_str().unwrap(), "--json"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // a first open creates and migrates the database (its own log line); the error path runs
+    // on the warm database, as in the smoke
+    let warm = kaban(&["ontology", "list"]);
+    assert_eq!(warm.status.code(), Some(0));
+    let out = kaban(&["ontology", "load", "ident.yaml"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert!(out.stdout.is_empty(), "stdout stays empty on a fixed error");
+    assert_eq!(
+        stderr.trim(),
+        "error: invalid_identifier",
+        "stderr is the fixed line and nothing else"
+    );
+}

@@ -3,8 +3,8 @@
 //! insert_occurrences, insert_meta, rebuild_fts, finish}` from Rust literals, into a temporary
 //! `<tmp>/codegraph/<repo-id>/<commit40>.cg.db` (directory 0700, file 0600, final basename) so
 //! that `validate_for_attach` and `FixedSnapshot` accept it unchanged. Never a committed `.cg.db`,
-//! never a JSON description. Reused by `crates/kaban-store-sqlite/tests/attach.rs` through
-//! `#[path]` (contract §10), so it depends on nothing else under `tests/common`.
+//! never a JSON description. Reused by `crates/kaban/tests/walkthrough.rs` through `#[path]`
+//! (contract §10), so it depends on nothing else under `tests/common`.
 //!
 //! Variants: `afero` (the `MemMapFs#Create().` key of G1-F9), `afero-renamed` (that key absent, a
 //! new one present), `afero-ambiguous` (two package versions normalising to one key, both
