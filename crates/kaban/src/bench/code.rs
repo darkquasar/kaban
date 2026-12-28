@@ -43,6 +43,12 @@ pub(crate) struct Args {
     /// `--isolation` of every `kaban-index index` (default: its configuration)
     #[arg(long)]
     isolation: Option<String>,
+    /// `catalog.maintenance_memory_mib` of every import (default: the configuration's)
+    #[arg(long)]
+    maintenance_memory_mib: Option<u64>,
+    /// `catalog.maintenance_deadline_ms` of every import (default: the configuration's)
+    #[arg(long)]
+    maintenance_deadline_ms: Option<u64>,
 }
 
 /// Without the benchmark feature, refuse with the same exit as the other catalog benchmarks.
@@ -55,6 +61,8 @@ pub(crate) fn run(args: &Args) -> ExitCode {
         &args.kaban_index,
         &args.indexer,
         &args.isolation,
+        args.maintenance_memory_mib,
+        args.maintenance_deadline_ms,
     );
     crate::cli::stubs::not_available("bench code", "feature bench")
 }
@@ -223,6 +231,17 @@ mod imp {
         let started = Instant::now();
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
+        // the run's catalog budget: one import is one maintenance unit of work
+        let mut catalog = String::new();
+        if let Some(mib) = args.maintenance_memory_mib {
+            let _ = writeln!(catalog, "  maintenance_memory_mib: {mib}");
+        }
+        if let Some(ms) = args.maintenance_deadline_ms {
+            let _ = writeln!(catalog, "  maintenance_deadline_ms: {ms}");
+        }
+        if !catalog.is_empty() {
+            fs::write(home.join("config.yaml"), format!("catalog:\n{catalog}"))?;
+        }
         let children = Children {
             tool,
             home,
