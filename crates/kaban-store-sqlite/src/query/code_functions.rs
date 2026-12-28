@@ -198,6 +198,10 @@ pub(super) fn rows<'v>(
             [Value::Text(path), Value::Integer(from), Value::Integer(to)],
         ) => {
             let enclosing = name == "code_nodes_enclosing";
+            if *from < 0 || *to < 0 {
+                let arg = if *from < 0 { "start_line" } else { "end_line" };
+                return Err(refused(arg, "a line is 0 or more"));
+            }
             let mut out = Vec::new();
             let Some(file) = file(path, &|f| graph.contains(f))? else {
                 return Ok(Rows::Facts(out, lease));
@@ -213,16 +217,23 @@ pub(super) fn rows<'v>(
                 if d.file != Some(file) || n == file || (enclosing && local(n)?) {
                     continue;
                 }
-                push(&mut spans, span, &mut lease)?;
+                if enclosing {
+                    push(&mut spans, span, &mut lease)?;
+                }
                 push(&mut out, row(Out::Node(n), d), &mut lease)?;
             }
             if enclosing {
-                // a span holding another candidate's is its parent: dropped
-                let mut at = spans.iter();
-                out.retain(|_| {
-                    at.next()
-                        .is_some_and(|s| !spans.iter().any(|o| o != s && holds(*s, *o)))
-                });
+                // a span holding another candidate's is its parent: dropped (kept rows keep
+                // their order); the comparisons poll the budget, one candidate at a time
+                let mut kept = 0;
+                for (i, s) in spans.iter().enumerate() {
+                    budget.check()?;
+                    if !spans.iter().any(|o| o != s && holds(*s, *o)) {
+                        out.swap(kept, i);
+                        kept += 1;
+                    }
+                }
+                out.truncate(kept);
             }
             Ok(Rows::Facts(out, lease))
         }
@@ -237,6 +248,8 @@ pub(super) fn rows<'v>(
                     continue;
                 };
                 for o in Occurrence::decode_all(fact)? {
+                    // an occurrence in another file is skipped, the budget polled all the same
+                    budget.check()?;
                     if o.file == file {
                         push(&mut out, occurrence(Out::Node(n), &o), &mut lease)?;
                     }
@@ -250,6 +263,7 @@ pub(super) fn rows<'v>(
                 return Ok(Rows::Occurrences(out, lease));
             };
             for o in Occurrence::decode_all(fact)? {
+                budget.check()?;
                 push(&mut out, occurrence(Out::Node(o.file), &o), &mut lease)?;
             }
             Ok(Rows::Occurrences(out, lease))

@@ -610,6 +610,16 @@ fn the_import_report_lists_new_rekeyed_and_removed_keys_without_locals() {
     );
     assert_eq!(base["import:rekeyed"], "0", "{base}");
     assert_eq!(
+        base["import:new_keys"], r#"["a.go","old f","h"]"#,
+        "a base lists its new keys, locals excluded: {base}"
+    );
+    assert_eq!(base["import:rekeyed_keys"], "[]", "{base}");
+    // the report's keys are reserved: a producer meta key under `import:` is refused
+    let mut taken = input(3, vec![file("a.go")]);
+    taken.meta.push(("import:new".into(), "9".into()));
+    let e = import(&p, taken).unwrap_err();
+    assert!(refusal(&e).contains("reserved"), "{}", refusal(&e));
+    assert_eq!(
         base["policy_version"], "test",
         "the producer's meta is kept: {base}"
     );
@@ -807,4 +817,27 @@ fn view_keys_sit_outside_value_bytes_a_shared_file_key_finds_the_viewed_row_and_
                     -9223372036854775807, -9223372036854775807 - 1, 1, 100)";
     let e = run(reversed, &[&a], &QueryLimits::default()).unwrap_err();
     assert!(refusal(&e).contains("window"), "{}", refusal(&e));
+}
+
+#[test]
+fn a_negative_line_is_refused_by_both_range_functions() {
+    let s = Scratch::new("negative");
+    let p = s.open();
+    import(&p, commits()[0].clone()).unwrap();
+    let view = ViewName::Code(sha(1));
+    for f in ["code_nodes_in_ranges", "code_nodes_enclosing"] {
+        for (from, to, arg) in [(-1, 0, "start_line"), (0, -1, "end_line")] {
+            let statement = Statement {
+                view: view.clone(),
+                sql: format!("SELECT id FROM {f}('a.go', {from}, {to})"),
+                params: Vec::new(),
+            };
+            let e = p.query(&statement, &QueryLimits::default()).unwrap_err();
+            assert!(
+                refusal(&e).contains(arg),
+                "{f}({from}, {to}): {}",
+                refusal(&e)
+            );
+        }
+    }
 }

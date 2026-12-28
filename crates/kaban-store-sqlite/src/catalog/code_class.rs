@@ -90,6 +90,8 @@ pub(crate) enum CodeRefused {
     TooLarge,
     /// A row edge on a per-commit relation: code relations exist only in code views.
     PerCommitRel,
+    /// A producer meta key under the import report's reserved `import:` prefix.
+    ReservedMeta,
 }
 
 impl From<CodeRefused> for StoreError {
@@ -105,6 +107,7 @@ impl From<CodeRefused> for StoreError {
             CodeRefused::SelfParent => "self_parent",
             CodeRefused::TooLarge => "too_large",
             CodeRefused::PerCommitRel => "per_commit_rel",
+            CodeRefused::ReservedMeta => "reserved_meta_key",
         })
     }
 }
@@ -299,6 +302,9 @@ impl CodeClass {
         if input.parent.as_ref() == Some(&input.commit) {
             return Err(CodeRefused::SelfParent.into());
         }
+        if input.meta.iter().any(|(k, _)| k.starts_with("import:")) {
+            return Err(CodeRefused::ReservedMeta.into());
+        }
         bind_repository(txn.conn(), &input.repo)?;
         let view = ViewName::Code(input.commit.clone());
         if view_state(txn.conn(), &view)?.as_deref() == Some("live") {
@@ -365,7 +371,7 @@ impl CodeClass {
             )
             .sql()?;
         }
-        // the import report wins over a producer row of the same key
+        // the producer's keys never collide with the report's (`import:` is refused above)
         let meta: BTreeMap<&str, &str> = input
             .meta
             .iter()
@@ -433,7 +439,7 @@ pub(crate) fn view_info<T>(
 /// The import report (COD-04), locals excluded: the keys new at the commit and the rekeyed
 /// pairs (a removed key and a new key of one kind, name and label, each the only one of that
 /// triple among the removed and the new), then the other removed keys by count. A base (no
-/// imported parent) reports its keys as new by count only; a layer lists them
+/// imported parent) reports every key as new, in input order, and none rekeyed
 /// (`import:new_keys`, `import:rekeyed_keys`: JSON arrays).
 fn report(
     input: &CodeLayerInput,
@@ -444,10 +450,21 @@ fn report(
     type Triple<'a> = (&'a str, &'a str, Option<&'a str>);
     let counted = |k: &str, n: usize| (k.to_owned(), n.to_string());
     let Some(records) = records else {
-        let keys = input.nodes.iter().filter(|n| n.kind != CodeKind::Local);
+        let keys: Vec<&str> = input
+            .nodes
+            .iter()
+            .filter(|n| n.kind != CodeKind::Local)
+            .map(|n| n.key.as_str())
+            .collect();
+        // a list of strings always serializes
         return vec![
-            counted("import:new", keys.count()),
+            counted("import:new", keys.len()),
+            (
+                "import:new_keys".into(),
+                serde_json::to_string(&keys).unwrap_or_default(),
+            ),
             counted("import:rekeyed", 0),
+            ("import:rekeyed_keys".into(), "[]".into()),
             counted("import:removed", 0),
         ];
     };
