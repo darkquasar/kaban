@@ -1826,6 +1826,14 @@ mod tests {
         let f = if point.starts_with("reclaim.") {
             let f = f.reopen(fold_cfg());
             f.store.compact().unwrap();
+            // this process's graph cache still pins the generation the loads above read, which
+            // keeps the fold's retired extents from the child: loading the folded views again
+            // replaces those entries
+            assert_eq!(
+                answers(&f.store),
+                merged,
+                "{point}: the folded views as before"
+            );
             f
         } else {
             f
@@ -1913,8 +1921,11 @@ mod tests {
         assert_eq!(c.after, c.before, "every view's chain as the fold left it");
         assert_eq!(c.after[3].len(), 1, "c4 folded: {:?}", c.after);
         assert!(!c.retired.is_empty(), "the fold retired an extent");
-        for &(id, nonzero, _) in &c.retired {
-            assert!(nonzero, "extent {id} was written");
+        for &(id, nonzero, zeroed) in &c.retired {
+            assert!(
+                nonzero && zeroed,
+                "extent {id}: written {nonzero}, released {zeroed}"
+            );
         }
     }
 }
