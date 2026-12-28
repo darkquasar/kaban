@@ -35,8 +35,8 @@ use std::sync::Arc;
 
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{
-    BackendSource, CodeKind, CodeLayerInput, CodeNode, CodeRange, NewNode, NodeId, Result,
-    StoreError, ViewName,
+    BackendSource, CodeKind, CodeLayerInput, CodeNode, CodeRange, Durability, NewNode, NodeId,
+    Result, StoreError, ViewName,
 };
 use kaban_index_graph::{
     Attr, Direction, EdgeOp, FactOp, LocalId, NodeOp, OpKind, Records, RelId, RelSelection, View,
@@ -705,13 +705,13 @@ fn text_bytes(text: &str, budget: &QueryBudget) -> Result<u64> {
 
 /// The `cat_meta` key of a code view's meta (Q4: the producer's policy, coverage and counts,
 /// and the import report), a JSON object of text values.
-pub(crate) fn meta_key(view: &ViewName) -> String {
+pub(crate) fn meta_key(view: &(impl std::fmt::Display + ?Sized)) -> String {
     format!("code_meta:{view}")
 }
 
 /// The `cat_meta` key of the fact version ([`FACT_VERSION`]) a code view was written in: a
 /// fold copies the facts, so the version holds for the folded view too.
-fn facts_key(view: &ViewName) -> String {
+fn facts_key(view: &(impl std::fmt::Display + ?Sized)) -> String {
     format!("code_facts:{view}")
 }
 
@@ -734,9 +734,43 @@ pub(crate) fn current_facts(conn: &Connection, view: &ViewName) -> Result<()> {
     }
 }
 
+/// Drop the `cat_meta` keys of the code view named `view` (its meta, commit time and fact
+/// version) in the writer transaction on `conn`: a dropped view keeps none of them.
+///
+/// # Errors
+/// SQLite errors.
+pub(super) fn drop_meta(conn: &Connection, view: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM cat_meta WHERE key IN (?1, ?2, ?3)",
+        [meta_key(view), view_key(view), facts_key(view)],
+    )
+    .sql()
+    .map(|_| ())
+}
+
+/// Drop every live code view in `txn` ([`super::views::drop_view`], PC-6): its facts are not in
+/// the rows, so a rebuild cannot restore it, whatever its fact version; `doctor` lists it for
+/// re-import.
+///
+/// # Errors
+/// SQLite errors.
+pub(super) fn drop_views(txn: &mut Txn<'_>) -> Result<()> {
+    let views: Vec<String> = {
+        let mut stmt = txn
+            .conn()
+            .prepare("SELECT name FROM cat_view WHERE state = 'live' AND name != 'main'")
+            .sql()?;
+        let rows = stmt.query_map([], |r| r.get(0)).sql()?;
+        rows.collect::<rusqlite::Result<_>>().sql()?
+    };
+    views
+        .iter()
+        .try_for_each(|view| super::views::drop_view(txn, view))
+}
+
 /// The `cat_meta` key of a code view's commit time and importing workspace, stored as
 /// `<committed_at_ms>:<workspace>` (text whatever the workspace id looks like).
-pub(crate) fn view_key(view: &ViewName) -> String {
+pub(crate) fn view_key(view: &(impl std::fmt::Display + ?Sized)) -> String {
     format!("code_view:{view}")
 }
 
@@ -1435,9 +1469,10 @@ impl IndexClass for CodeClass {
     ) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
-    /// Rebuilds nothing yet (the rebuild work marks code views `needs_reimport`).
-    fn rebuild(&self, _catalog: &Catalog, _rows: &mut Connection) -> Result<()> {
-        Ok(())
+    /// Drops every live code view ([`drop_views`], PC-6): the rows hold no code facts, so each
+    /// view is marked `needs_reimport` and its extents retire.
+    fn rebuild(&self, catalog: &Catalog, rows: &mut Connection) -> Result<()> {
+        catalog.commit(rows, Durability::Normal, drop_views)
     }
 }
 
@@ -2031,6 +2066,20 @@ mod tests {
             commit(2, Some(1), &[("s1", Some(1)), ("s2", Some(2))]),
         );
         assert!(reimport(child), "an additions-only child");
+        // a rebuild drops every code view, the older one too: each is re-imported afresh
+        CodeClass::new()
+            .rebuild(f.store.catalog(), &mut f.store.lock())
+            .unwrap();
+        let older = [sha(1), sha(3)].map(|c| ViewName::Code(c).to_string());
+        assert_eq!(f.store.verify_catalog().unwrap().needs_reimport, older);
+        import(&f.store, commit(1, None, &[("s1", Some(1))])).unwrap();
+        let statement = Statement {
+            view: ViewName::Code(sha(1)),
+            sql: "SELECT id FROM code_nodes_in_file('a.go')".into(),
+            params: Vec::new(),
+        };
+        let rows = f.store.query(&statement, &QueryLimits::default()).unwrap();
+        assert!(!rows.rows.is_empty(), "the re-imported view answers");
     }
 
     /// The rows, the catalog meta and the views, as text.

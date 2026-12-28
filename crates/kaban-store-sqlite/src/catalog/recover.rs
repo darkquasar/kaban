@@ -249,7 +249,7 @@ impl Catalog {
                 self.reclaim_ranges(&[(0, len)])?;
             }
             txn.conn().execute("DELETE FROM cat_claim WHERE extent IN (SELECT id FROM cat_extent WHERE kbx_offset IS NOT NULL)", []).sql()?;
-            txn.conn().execute("UPDATE cat_view SET state = 'needs_reimport' WHERE name <> 'main'", []).sql()?;
+            super::code_class::drop_views(txn)?;
             txn.conn().execute("DELETE FROM cat_extent WHERE kbx_offset IS NOT NULL", []).sql()?;
             // Cold references survive the loss, including their view membership. Compact
             // their remaining positions before new derived extents are appended.

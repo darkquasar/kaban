@@ -6,6 +6,7 @@ use kaban_core::{Durability, Result, ViewName};
 use rusqlite::Connection;
 
 use super::Catalog;
+use super::commit::Txn;
 use super::tables::sql_int;
 use crate::sql_error::SqlResultExt;
 
@@ -110,27 +111,38 @@ impl Catalog {
                 return Ok(retired);
             }
             retired.sort();
-            let generation = sql_int(txn.generation()?.0).sql()?;
             for view in &retired {
-                let conn = txn.conn();
-                conn.execute(
-                    "UPDATE cat_view SET state = 'needs_reimport' WHERE name = ?1",
-                    [view],
-                )
-                .sql()?;
-                conn.execute(
-                    "UPDATE cat_extent SET dead_since = ?1
-                     WHERE dead_since IS NULL
-                       AND id IN (SELECT extent_id FROM cat_view_extent WHERE view = ?2)
-                       AND NOT EXISTS (SELECT 1 FROM cat_view_extent v
-                                       WHERE v.extent_id = cat_extent.id AND v.view != ?2)",
-                    rusqlite::params![generation, view],
-                )
-                .sql()?;
-                conn.execute("DELETE FROM cat_view_extent WHERE view = ?1", [view])
-                    .sql()?;
+                drop_view(txn, view)?;
             }
             Ok(retired)
         })
     }
+}
+
+/// Drop `view` in `txn` (amendment 3.2, PC-6): mark it `needs_reimport`, retire the extents no
+/// other chain holds (they reclaim like any retired extent), drop its chain and its code meta
+/// ([`super::code_class::drop_meta`]). A re-import publishes it afresh.
+///
+/// # Errors
+/// SQLite errors.
+pub(super) fn drop_view(txn: &mut Txn<'_>, view: &str) -> Result<()> {
+    let generation = sql_int(txn.generation()?.0).sql()?;
+    let conn = txn.conn();
+    conn.execute(
+        "UPDATE cat_view SET state = 'needs_reimport' WHERE name = ?1",
+        [view],
+    )
+    .sql()?;
+    conn.execute(
+        "UPDATE cat_extent SET dead_since = ?1
+         WHERE dead_since IS NULL
+           AND id IN (SELECT extent_id FROM cat_view_extent WHERE view = ?2)
+           AND NOT EXISTS (SELECT 1 FROM cat_view_extent v
+                           WHERE v.extent_id = cat_extent.id AND v.view != ?2)",
+        rusqlite::params![generation, view],
+    )
+    .sql()?;
+    conn.execute("DELETE FROM cat_view_extent WHERE view = ?1", [view])
+        .sql()?;
+    super::code_class::drop_meta(conn, view)
 }

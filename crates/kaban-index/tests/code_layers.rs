@@ -1358,3 +1358,108 @@ fn the_import_report_names_a_renamed_file_new_and_a_renamed_symbol_rekeyed() {
         "{three}"
     );
 }
+
+/// What `store` answers at `main`: the recall hits of "zebra" and what `expand` reaches from `a`.
+fn observe_main(store: &SqliteStore, a: &str) -> (Vec<String>, Vec<String>) {
+    let mut hits: Vec<String> = store
+        .recall(&kaban_core::RecallQuery {
+            query: "zebra".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|h| h.node.id)
+        .collect();
+    hits.sort();
+    let mut reached: Vec<String> = query(
+        store,
+        &ViewName::Main,
+        "SELECT id, kind, from_id, rel FROM expand(?1, 'RELATES_TO', 1, 10)",
+        &[a],
+    )
+    .iter()
+    .map(|r| format!("{r:?}"))
+    .collect();
+    reached.sort();
+    (hits, reached)
+}
+
+#[test]
+fn a_lost_container_keeps_main_lists_every_code_view_and_a_reimport_restores_them() {
+    let commits = chain();
+    let (keys, files) = chain_keys(&commits);
+    let dir = Scratch::new("go-rebuild");
+    let p = dir.open();
+    let write = WriteCtx::new(WorkspaceId::default(), Actor::Agent);
+    let fact = |text: &str| {
+        let outcome = p
+            .remember(
+                NewNode {
+                    kind: "Fact".into(),
+                    text: text.into(),
+                    ..Default::default()
+                },
+                &[],
+                &write,
+            )
+            .unwrap();
+        let kaban_core::RememberOutcome::Created(node) = outcome else {
+            panic!("{text} is new")
+        };
+        node.id
+    };
+    let (a, b) = (fact("zebra alpha"), fact("zebra beta"));
+    let nid = |id: &str| kaban_core::NodeId::parse(id).unwrap();
+    p.link(&nid(&a), &nid(&b), "RELATES_TO", None, None, &write)
+        .unwrap();
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    let main = observe_main(&p, &a);
+    let code: Vec<_> = commits
+        .iter()
+        .map(|input| observe_chain(&p, input, &keys, &files))
+        .collect();
+    drop(p);
+    std::fs::remove_file(dir.0.join("kaban.kbx")).unwrap();
+    let p = dir.open();
+    assert_eq!(observe_main(&p, &a), main, "main after the rebuild");
+    let views: Vec<String> = commits
+        .iter()
+        .map(|c| ViewName::Code(c.commit.clone()).to_string())
+        .collect();
+    let mut sorted = views.clone();
+    sorted.sort();
+    assert_eq!(p.verify_catalog().unwrap().needs_reimport, sorted);
+    let rows = rusqlite::Connection::open(dir.0.join("kaban.db")).unwrap();
+    for view in &views {
+        let left: i64 = rows
+            .query_row(
+                "SELECT count(*) FROM cat_meta WHERE key IN (?1, ?2, ?3)",
+                [
+                    format!("code_meta:{view}"),
+                    format!("code_view:{view}"),
+                    format!("code_facts:{view}"),
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "no meta of the dropped {view}");
+    }
+    drop(rows);
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    assert_eq!(
+        p.verify_catalog().unwrap().needs_reimport,
+        Vec::<String>::new()
+    );
+    for (input, before) in commits.iter().zip(&code) {
+        assert_eq!(
+            &observe_chain(&p, input, &keys, &files),
+            before,
+            "re-imported {}",
+            input.commit
+        );
+    }
+}
