@@ -16,8 +16,12 @@
 /// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
 /// `(path, ref, id, $extra..)` order (total, so pages never overlap or skip a tie) from the
 /// page offset `?1`; `$filter` narrows the projected rows further (`c` is the node's
-/// `code_node` row, `TRUE` for none); `$extra`, when given, appends columns of the source
-/// after the projection (`, src.<column>, ..`).
+/// `code_node` row, `src.s_label` its symbol label, `TRUE` for none); `$extra`, when given,
+/// appends columns of the source after the projection (`, src.<column>, ..`).
+///
+/// Each label fact is a scalar lookup by id ([`label_fact!`]): a label view is a join, and
+/// SQLite cannot flatten a join on the right of a LEFT JOIN, so it would materialize every
+/// row of the label once per statement.
 macro_rules! node_rows {
     ($source:literal, $filter:literal) => {
         node_rows!($source, $filter, "")
@@ -25,29 +29,56 @@ macro_rules! node_rows {
     ($source:literal, $filter:literal, $extra:literal) => {
         concat!(
             "SELECT src.id, ",
-            "CASE WHEN s.id IS NOT NULL THEN 'symbol' WHEN l.id IS NOT NULL THEN 'local' ",
+            "CASE WHEN src.s_id IS NOT NULL THEN 'symbol' WHEN src.l_id IS NOT NULL THEN 'local' ",
             "ELSE 'file' END AS kind, ",
-            "coalesce(s.key, l.key, f.key) AS key, ",
-            "CASE WHEN s.id IS NOT NULL THEN s.label WHEN l.id IS NOT NULL THEN l.label ",
-            "ELSE 'File' END AS label, ",
-            "coalesce(s.name, l.name, f.name) AS name, s.signature, s.doc, ",
-            "CASE WHEN s.id IS NOT NULL AND c.file IS NULL THEN 1 ELSE 0 END AS external, ",
-            "f.id AS file_id, f.path AS path, ",
+            "coalesce(src.s_key, src.l_key, ",
+            label_fact!("CodeFile", "key", "coalesce(c.file, src.id)"),
+            ") AS key, ",
+            "CASE WHEN src.s_id IS NOT NULL THEN src.s_label ",
+            "WHEN src.l_id IS NOT NULL THEN src.l_label ELSE 'File' END AS label, ",
+            "coalesce(src.s_name, src.l_name, ",
+            label_fact!("CodeFile", "name", "coalesce(c.file, src.id)"),
+            ") AS name, src.s_signature AS signature, src.s_doc AS doc, ",
+            "CASE WHEN src.s_id IS NOT NULL AND c.file IS NULL THEN 1 ELSE 0 END AS external, ",
+            label_fact!("CodeFile", "id", "coalesce(c.file, src.id)"),
+            " AS file_id, ",
+            label_fact!("CodeFile", "path", "coalesce(c.file, src.id)"),
+            " AS path, ",
             "c.def_start_line, c.def_start_col, c.def_end_line, c.def_end_col, ",
             "c.enc_start_line, c.enc_start_col, c.enc_end_line, c.enc_end_col, ",
             "c.raw, fc.language, c.is_test, sn.snippet, ",
-            "CASE WHEN s.id IS NOT NULL THEN 'scip:' || c.raw ",
-            "WHEN l.id IS NOT NULL THEN 'local:' || f.path || ':' || c.raw ",
-            "ELSE 'file:' || f.path END AS ref",
+            "CASE WHEN src.s_id IS NOT NULL THEN 'scip:' || c.raw ",
+            "WHEN src.l_id IS NOT NULL THEN 'local:' || ",
+            label_fact!("CodeFile", "path", "coalesce(c.file, src.id)"),
+            " || ':' || c.raw ",
+            "ELSE 'file:' || ",
+            label_fact!("CodeFile", "path", "coalesce(c.file, src.id)"),
+            " END AS ref",
             $extra,
-            " ",
-            "FROM (",
+            " FROM (SELECT src.*, ",
+            label_fact!("Symbol", "id", "src.id"),
+            " AS s_id, ",
+            label_fact!("Symbol", "key", "src.id"),
+            " AS s_key, ",
+            label_fact!("Symbol", "label", "src.id"),
+            " AS s_label, ",
+            label_fact!("Symbol", "name", "src.id"),
+            " AS s_name, ",
+            label_fact!("Symbol", "signature", "src.id"),
+            " AS s_signature, ",
+            label_fact!("Symbol", "doc", "src.id"),
+            " AS s_doc, ",
+            label_fact!("CodeLocal", "id", "src.id"),
+            " AS l_id, ",
+            label_fact!("CodeLocal", "key", "src.id"),
+            " AS l_key, ",
+            label_fact!("CodeLocal", "label", "src.id"),
+            " AS l_label, ",
+            label_fact!("CodeLocal", "name", "src.id"),
+            " AS l_name FROM (",
             $source,
-            ") AS src ",
+            ") AS src) AS src ",
             "JOIN code_node(src.id) AS c ",
-            "LEFT JOIN \"code:Symbol\" AS s ON s.id = src.id ",
-            "LEFT JOIN \"code:CodeLocal\" AS l ON l.id = src.id ",
-            "LEFT JOIN \"code:CodeFile\" AS f ON f.id = coalesce(c.file, src.id) ",
             "LEFT JOIN code_node(coalesce(c.file, src.id)) AS fc ",
             "LEFT JOIN code_snippet(src.id) AS sn ",
             "WHERE c.present = 1 AND (",
@@ -55,6 +86,22 @@ macro_rules! node_rows {
             ") ORDER BY path, ref, src.id",
             $extra,
             " LIMIT -1 OFFSET ?1"
+        )
+    };
+}
+
+/// The `$column` of the row of the code label view `code:$label` whose id is `$id`, as a
+/// scalar subquery (`NULL` when the row is not of that label).
+macro_rules! label_fact {
+    ($label:literal, $column:literal, $id:literal) => {
+        concat!(
+            "(SELECT ",
+            $column,
+            " FROM \"code:",
+            $label,
+            "\" WHERE id = ",
+            $id,
+            ")"
         )
     };
 }

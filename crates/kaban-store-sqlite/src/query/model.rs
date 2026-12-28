@@ -371,17 +371,23 @@ impl Model {
     ) -> Result<()> {
         let mut fields = fixed(&[("id", "n.id")]);
         let mut from = "FROM main.node n".to_owned();
+        let mut plus = "";
         let mut allow = reads(&[("node", &["id", "kind", "lifecycle"])]);
         if !d.columns.is_empty() {
             let table = format!("col_{}", d.name);
             // SQLite's view flattening drops the read of the rowid alias `rid`, which leaves
             // an unnamed read of the column table when no declared column is selected. The
             // always-true self-comparison keeps one named read of an ordinary column.
-            let _ = write!(
-                from,
-                " JOIN main.{} c ON c.rid=n.rid AND c._active IS c._active",
+            from = format!(
+                "FROM main.{} c JOIN main.node n ON n.rid=c.rid AND c._active IS c._active",
                 identifier(&table)
             );
+            // Without statistics SQLite prefers node_scope (kind, lifecycle) over a column's
+            // own index, a walk of every row of the label per lookup. Unary `+` keeps the
+            // lifecycle off node's indexes, which leaves node_kind (kind) and the column's
+            // index one equality each, and the column table leading the join wins that tie;
+            // node's id still drives an id lookup and node_kind a read of the whole label.
+            plus = "+";
             allow.entry("node".into()).or_default().insert("rid".into());
             let mut cols = BTreeSet::from(["rid".to_owned(), "_active".to_owned()]);
             extend_fields(
@@ -398,7 +404,7 @@ impl Model {
         }
         let _ = write!(
             from,
-            " WHERE n.lifecycle IN ('active','archived') AND n.kind={}",
+            " WHERE {plus}n.lifecycle IN ('active','archived') AND n.kind={}",
             literal(&d.name)
         );
         self.view(tx, prefix, obj, fields, &from, allow)

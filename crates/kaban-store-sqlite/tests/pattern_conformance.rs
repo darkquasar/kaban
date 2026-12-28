@@ -1166,12 +1166,18 @@ fn a_declared_label_reads_core_fields_alone_and_its_column_table_stays_private()
             .unwrap(),
         )
         .unwrap();
-    for (sql, param) in [
+    // A lookup by an indexed column searches the column's own index, not the label's kind.
+    for (sql, param, index) in [
         (
             "SELECT n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id WHERE t.id = ?1",
             sed[0][0].as_str(),
+            None,
         ),
-        ("SELECT p.id FROM Probe p WHERE p.tag = ?1", "rare"),
+        (
+            "SELECT p.id FROM Probe p WHERE p.tag = ?1",
+            "rare",
+            Some("col_idx_5_Probe_tag (tag=?)"),
+        ),
     ] {
         let plan = rows(
             &store,
@@ -1186,7 +1192,9 @@ fn a_declared_label_reads_core_fields_alone_and_its_column_table_stays_private()
             .filter(|d| d.starts_with("SCAN ") || d.starts_with("SEARCH "))
             .collect();
         assert!(
-            !loops.is_empty() && loops.iter().all(|d| d.starts_with("SEARCH ")),
+            !loops.is_empty()
+                && loops.iter().all(|d| d.starts_with("SEARCH "))
+                && index.is_none_or(|i| loops.iter().any(|d| d.contains(i))),
             "{sql}: {plan:?}"
         );
     }

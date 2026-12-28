@@ -52,7 +52,7 @@ pub const TESTED_BY_EACH: &str = node_rows!(
 pub const CALLERS: &str = node_rows!(
     "SELECT id FROM expand(?2, 'code:REFERENCES', 1, 1500, 'in') \
      WHERE kind = 'node' AND depth = 1",
-    "c.is_test = 0 AND c.file IS NOT NULL AND s.label IN ('Function', 'Method')"
+    "c.is_test = 0 AND c.file IS NOT NULL AND src.s_label IN ('Function', 'Method')"
 );
 
 /// The test functions and methods of the view, each with its snippet (`tests_textual`).
