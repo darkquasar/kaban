@@ -1415,6 +1415,31 @@ fn policy_scan_off_by_default_publishes_a_meta_hit_untouched() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(json(&out)["counts"]["files"], 1, "{}", json(&out));
+    assert_eq!(json(&out)["class"], "already_indexed", "{}", json(&out));
+    // a replay under `policy_scan: true` reports the unscanned stored layer, not its own scan
+    fs::write(home.join("config.yaml"), "index:\n  policy_scan: true\n").unwrap();
+    let out = kaban_index(
+        &home,
+        &[
+            "--policy",
+            policy.to_str().unwrap(),
+            "index",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--indexer",
+            &indexer_arg(&indexer),
+            "--isolation",
+            "off",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["policy_scan"], false, "{report}");
+    assert!(
+        report.get("policy_redacted_meta_per_indexer").is_none(),
+        "{report}"
+    );
+    assert_eq!(report["isolation"], "none", "{report}");
 }
 
 // ---------------------------------------------------------------------------------------------
