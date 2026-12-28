@@ -243,29 +243,36 @@ impl<'a> View<'a> {
         })
     }
 
-    /// The surviving edges of `n` in one direction, presence not applied (writer paths).
-    pub(crate) fn alive(&self, n: u32, out: bool) -> Vec<(u32, u16, Attr)> {
+    /// The surviving edges of `n` in one direction, presence not applied (writer paths),
+    /// metered on `t` like [`View::neighbours`].
+    pub(crate) fn alive(
+        &self,
+        n: u32,
+        out: bool,
+        t: &Ticker<'_>,
+    ) -> Result<Vec<(u32, u16, Attr)>, GraphError> {
         let mut rows = Vec::new();
-        let t = Ticker::unmetered();
-        let Ok(mut list) = self.list(n, out, None, None, &t) else {
-            return rows;
-        };
-        while let Ok(Some(row)) = list.next(&t) {
+        let mut list = self.list(n, out, None, None, t)?;
+        while let Some(row) = list.next(t)? {
             rows.push(row);
         }
-        rows
+        Ok(rows)
     }
 
-    /// Nodes with an edge list in one direction in any source, ascending (writer paths).
-    pub(crate) fn listed(&self, out: bool) -> BTreeSet<u32> {
-        let mut set: BTreeSet<u32> = self
-            .extents()
-            .flat_map(|e| e.edges(out).touched())
-            .collect();
-        for run in self.sediment.sorted_runs() {
-            set.extend(run.edges(out).iter().map(|e| e.key.0));
+    /// Nodes with an edge list in one direction in any source, ascending (writer paths); one
+    /// unit of `t` per list read.
+    pub(crate) fn listed(&self, out: bool, t: &Ticker<'_>) -> Result<BTreeSet<u32>, GraphError> {
+        let mut set = BTreeSet::new();
+        let extents = self.extents().flat_map(|e| e.edges(out).touched());
+        for n in t.each(Phase::Merge, extents) {
+            set.insert(n?);
         }
-        set
+        for run in self.sediment.sorted_runs() {
+            for e in t.each(Phase::Merge, run.edges(out)) {
+                set.insert(e?.key.0);
+            }
+        }
+        Ok(set)
     }
 
     /// Whether `n` is present.
@@ -342,25 +349,35 @@ impl<'a> View<'a> {
     }
 
     /// Every surviving fact, presence not applied (writer paths). Runs apply oldest first: a
-    /// run's removals delete the older facts of their nodes before its own facts apply.
-    pub(crate) fn alive_facts(&self) -> BTreeMap<(u32, u8), &'a [u8]> {
+    /// run's removals delete the older facts of their nodes before its own facts apply. One
+    /// unit of `t` per fact read or kept.
+    pub(crate) fn alive_facts(
+        &self,
+        t: &Ticker<'_>,
+    ) -> Result<BTreeMap<(u32, u8), &'a [u8]>, GraphError> {
         let mut map = BTreeMap::new();
         for e in self.extents() {
-            map.extend(e.facts.iter().map(|(k, kind, p)| (k, (kind, p))));
+            for f in t.each(Phase::Merge, e.facts.iter()) {
+                let (k, kind, p) = f?;
+                map.insert(k, (kind, p));
+            }
         }
         for run in self.sediment.sorted_runs() {
             if !run.removed().is_empty() {
-                map.retain(|&(n, _), _| !run.removes(n));
+                // once a check refuses, the rest is kept unchecked and the breach reported
+                map.retain(|&(n, _), _| t.refused() || !t.step(Phase::Merge) || !run.removes(n));
+                t.stopped()?;
             }
-            map.extend(
-                run.facts()
-                    .iter()
-                    .map(|f| (f.key, (f.kind, run.payload(f)))),
-            );
+            for f in t.each(Phase::Merge, run.facts()) {
+                let f = f?;
+                map.insert(f.key, (f.kind, run.payload(f)));
+            }
         }
-        map.into_iter()
-            .filter(|(_, (kind, _))| *kind == OpKind::Add)
-            .map(|(k, (_, p))| (k, p))
+        t.each(Phase::Merge, map)
+            .filter_map(|entry| match entry {
+                Ok((k, (kind, p))) => (kind == OpKind::Add).then_some(Ok((k, p))),
+                Err(e) => Some(Err(e)),
+            })
             .collect()
     }
 

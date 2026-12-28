@@ -465,6 +465,19 @@ mod cancellation {
             1,
         );
         let filtered = View::new(Some(&filtered_base), &filtered_layers, &EMPTY, &free).unwrap();
+        // Removing the base's hub: the seal writes a tombstone for each of its N edges.
+        let hub = View::new(Some(&filtered_base), &[], &EMPTY, &free).unwrap();
+        let removal = PreparedSediment::prepare(
+            &[Records {
+                nodes: vec![NodeOp {
+                    node: LocalId(0),
+                    kind: OpKind::Remove,
+                }],
+                ..Records::default()
+            }],
+            &free,
+        )
+        .unwrap();
         // A bitmap presence whose population sits at the top of the domain: a long run of
         // empty words before the first entry.
         let words_base = base(
@@ -695,6 +708,12 @@ mod cancellation {
                 Phase::Merge,
                 first,
                 Box::new(|b| runs.seal(&parent, runs.batches(), b).map(|_| ())),
+            ),
+            (
+                "writing a removed hub's tombstones",
+                Phase::Copy,
+                At::FromEnd(300),
+                Box::new(|b| removal.seal(&hub, removal.batches(), b).map(|_| ())),
             ),
             (
                 "union coverage over empty edge indexes",

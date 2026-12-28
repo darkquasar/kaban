@@ -3,7 +3,7 @@
 use kaban_core::query_budget::QueryBudget;
 use tantivy::directory::OwnedBytes;
 
-use crate::charge::{Phase, Ticker};
+use crate::charge::{Phase, Ticker, sort_checked};
 use crate::error::GraphError;
 use crate::id::LocalId;
 use crate::layer::{Extent, KIND_BASE, Net};
@@ -58,7 +58,16 @@ pub fn build_base(r: &Records, n: u32) -> Vec<u8> {
     net.inc.retain(|_, (k, _)| *k == OpKind::Add);
     net.facts.retain(|_, (k, _)| *k == OpKind::Add);
     let domain = u64::from(n).max(net.domain());
-    Extent::write(KIND_BASE, 0, domain, &net.sections(), None)
+    // an unmetered ticker never refuses
+    Extent::write(
+        KIND_BASE,
+        0,
+        domain,
+        &net.sections(),
+        None,
+        &Ticker::unmetered(),
+    )
+    .unwrap_or_default()
 }
 
 /// Flatten `view` into base bytes, dropping the `omit` nodes, their edges (both directions)
@@ -74,8 +83,9 @@ pub fn fold(
     omit: &[LocalId],
     budget: Option<&QueryBudget>,
 ) -> Result<Vec<u8>, GraphError> {
+    let t = Ticker::maybe(budget);
     let mut omit = omit.to_vec();
-    omit.sort_unstable();
+    sort_checked(&mut omit, |&n| n, &t)?;
     let kept = |n: u32| omit.binary_search(&LocalId(n)).is_err();
     let mut net = Net::default();
     for n in view.present(budget) {
@@ -84,10 +94,9 @@ pub fn fold(
             net.nodes.insert(n.0, OpKind::Add);
         }
     }
-    let t = Ticker::maybe(budget);
-    for n in view.listed(true).into_iter().filter(|&n| kept(n)) {
+    for n in view.listed(true, &t)?.into_iter().filter(|&n| kept(n)) {
         t.tick(Phase::Merge)?;
-        for (m, rel, attr) in view.alive(n, true) {
+        for (m, rel, attr) in view.alive(n, true, &t)? {
             t.tick(Phase::Merge)?;
             if kept(m) {
                 net.out.insert((n, m, rel), (OpKind::Add, attr));
@@ -95,17 +104,11 @@ pub fn fold(
             }
         }
     }
-    for (k, p) in view.alive_facts() {
+    for (k, p) in view.alive_facts(&t)? {
         t.tick(Phase::Merge)?;
         if kept(k.0) {
             net.facts.insert(k, (OpKind::Add, p));
         }
     }
-    Ok(Extent::write(
-        KIND_BASE,
-        0,
-        view.domain(),
-        &net.sections(),
-        None,
-    ))
+    Extent::write(KIND_BASE, 0, view.domain(), &net.sections(), None, &t)
 }

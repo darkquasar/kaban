@@ -34,7 +34,7 @@ use std::ops::Range;
 use kaban_core::query_budget::QueryBudget;
 use tantivy::directory::OwnedBytes;
 
-use crate::charge::{Phase, Ticker};
+use crate::charge::{Phase, Ticker, sort_checked};
 use crate::error::GraphError;
 use crate::facts::{FactEntry, Facts};
 use crate::id::LocalId;
@@ -369,23 +369,30 @@ impl Extent {
         domain: u64,
         rows: &Sections<'_>,
         union: Option<(&[u32], &[u32])>,
-    ) -> Vec<u8> {
+        t: &Ticker<'_>,
+    ) -> Result<Vec<u8>, GraphError> {
         let mut sections: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut buf = Vec::new();
+        t.tick(Phase::Copy)?;
         Presence::write(&mut buf, &rows.nodes, domain);
         sections.push((TAG_PRESENCE, std::mem::take(&mut buf)));
+        t.tick(Phase::Copy)?;
         Edges::write(&mut buf, &rows.out, domain);
         sections.push((TAG_OUT, std::mem::take(&mut buf)));
+        t.tick(Phase::Copy)?;
         Edges::write(&mut buf, &rows.inc, domain);
         sections.push((TAG_IN, std::mem::take(&mut buf)));
-        Facts::write(&mut buf, &rows.facts);
+        Facts::write(&mut buf, &rows.facts, t)?;
         sections.push((TAG_FACTS, std::mem::take(&mut buf)));
         if let Some((out, inc)) = union {
+            t.tick(Phase::Copy)?;
             IdIndex::write(&mut buf, out, domain);
             sections.push((TAG_UNION_OUT, std::mem::take(&mut buf)));
+            t.tick(Phase::Copy)?;
             IdIndex::write(&mut buf, inc, domain);
             sections.push((TAG_UNION_IN, std::mem::take(&mut buf)));
         }
+        t.tick(Phase::Copy)?;
         let body: usize = sections.iter().map(|(_, s)| s.len()).sum();
         let mut file = Vec::with_capacity(24 + 12 * sections.len() + body);
         file.extend_from_slice(MAGIC);
@@ -406,7 +413,7 @@ impl Extent {
         for (_, s) in &sections {
             file.extend_from_slice(s);
         }
-        file
+        Ok(file)
     }
 
     /// Parse extent bytes of `kind`; the sections keep sub-slices of `bytes`.
@@ -583,68 +590,93 @@ pub fn seal(parent: &View<'_>, r: &Records) -> Vec<u8> {
     let removed: Vec<u32> = removed.into_iter().collect();
     let mut net = Net::default();
     net.apply(r);
-    seal_over(parent, &removed, net.sections())
+    // an unmetered ticker never refuses
+    seal_over(parent, &removed, net.sections(), &Ticker::unmetered()).unwrap_or_default()
 }
 
 /// Overlay `over` on `under` (both sorted and key-unique by `key`) by one linear merge: at an
-/// equal key the `over` row wins.
-fn overlay<T, K: Ord>(under: Vec<T>, over: Vec<T>, key: fn(&T) -> K) -> Vec<T> {
+/// equal key the `over` row wins. Each row moved is one unit of `t`.
+fn overlay<T, K: Ord>(
+    under: Vec<T>,
+    over: Vec<T>,
+    key: fn(&T) -> K,
+    t: &Ticker<'_>,
+) -> Result<Vec<T>, GraphError> {
     let mut merged = Vec::with_capacity(under.len() + over.len());
     let mut under = under.into_iter().peekable();
     for row in over {
+        t.tick(Phase::Copy)?;
         while let Some(old) = under.next_if(|old| key(old) < key(&row)) {
+            t.tick(Phase::Copy)?;
             merged.push(old);
         }
         under.next_if(|old| key(old) == key(&row));
         merged.push(row);
     }
-    merged.extend(under);
-    merged
+    for old in t.each(Phase::Copy, under) {
+        merged.push(old?);
+    }
+    Ok(merged)
 }
 
 /// Write `own` (the net change being sealed, each section sorted, newest record per key,
 /// barriers among its own records applied) as a layer over the chain of `parent`. Every
 /// `removed` node (ascending) is a barrier over the chain: its chain edges (both directions,
 /// presence not applied) and facts get tombstones, over which `own`'s rows apply. Only the
-/// tombstones are sorted (they come from scattered lists); `own` is merged as it is.
-pub(crate) fn seal_over(parent: &View<'_>, removed: &[u32], own: Sections<'_>) -> Vec<u8> {
+/// tombstones are sorted (they come from scattered lists); `own` is merged as it is. Every
+/// tombstone, row and union entry written is one unit of `t`.
+pub(crate) fn seal_over(
+    parent: &View<'_>,
+    removed: &[u32],
+    own: Sections<'_>,
+    t: &Ticker<'_>,
+) -> Result<Vec<u8>, GraphError> {
     let parent = parent.chain();
     let gone = |key| (key, OpKind::Remove, Attr::default());
     let (mut out, mut inc, mut facts) = (Vec::new(), Vec::new(), Vec::new());
-    for &n in removed {
-        for (m, rel, _) in parent.alive(n, true) {
+    for n in t.each(Phase::Copy, removed) {
+        let n = *n?;
+        for (m, rel, _) in parent.alive(n, true, t)? {
+            t.tick(Phase::Copy)?;
             out.push(gone((n, m, rel)));
             inc.push(gone((m, n, rel)));
         }
-        for (m, rel, _) in parent.alive(n, false) {
+        for (m, rel, _) in parent.alive(n, false, t)? {
+            t.tick(Phase::Copy)?;
             inc.push(gone((n, m, rel)));
             out.push(gone((m, n, rel)));
         }
+        // at most one key per fact slot of `n` and source: bounded per node
         for key in parent.alive_fact_keys(n) {
             facts.push(((n, key), OpKind::Remove, &[][..]));
         }
     }
     for tombs in [&mut out, &mut inc] {
-        tombs.sort_unstable_by_key(|&(k, _, _)| k);
+        sort_checked(tombs, |&(k, _, _)| k, t)?;
         tombs.dedup_by_key(|&mut (k, _, _)| k);
     }
     let rows = Sections {
         nodes: own.nodes,
-        out: overlay(out, own.out, |&(k, _, _)| k),
-        inc: overlay(inc, own.inc, |&(k, _, _)| k),
-        facts: overlay(facts, own.facts, |&(k, _, _)| k),
+        out: overlay(out, own.out, |&(k, _, _)| k, t)?,
+        inc: overlay(inc, own.inc, |&(k, _, _)| k, t)?,
+        facts: overlay(facts, own.facts, |&(k, _, _)| k, t)?,
     };
     let domain = parent.domain().max(rows.domain());
     let depth = u32::try_from(parent.layers().len() + 1).unwrap_or(u32::MAX);
-    let union = |side: &[EdgeRow], out: bool| -> Vec<u32> {
-        let mut set: BTreeSet<u32> = parent
-            .layers()
-            .iter()
-            .flat_map(|l| l.extent.edges(out).touched())
-            .collect();
-        set.extend(side.iter().map(|&((n, _, _), _, _)| n));
-        set.into_iter().collect()
+    let union = |side: &[EdgeRow], out: bool| -> Result<Vec<u32>, GraphError> {
+        let mut set = BTreeSet::new();
+        let layers = parent.layers().iter();
+        for n in t.each(
+            Phase::Copy,
+            layers.flat_map(|l| l.extent.edges(out).touched()),
+        ) {
+            set.insert(n?);
+        }
+        for row in t.each(Phase::Copy, side) {
+            set.insert(row?.0.0);
+        }
+        Ok(set.into_iter().collect())
     };
-    let (out, inc) = (union(&rows.out, true), union(&rows.inc, false));
-    Extent::write(KIND_LAYER, depth, domain, &rows, Some((&out, &inc)))
+    let (out, inc) = (union(&rows.out, true)?, union(&rows.inc, false)?);
+    Extent::write(KIND_LAYER, depth, domain, &rows, Some((&out, &inc)), t)
 }
