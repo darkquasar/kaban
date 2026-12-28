@@ -230,6 +230,38 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WITH count(a) AS n COLUMNS (n AS x))",
             Rows(&["5"]),
         ),
+        // Composition: each UNION arm and EXISTS subquery binds its own variables.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) RETURN a.id AS x \
+             UNION MATCH (b) COLUMNS (a.id AS x))",
+            Refused("a"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) RETURN a.id AS x \
+             UNION ALL MATCH (b) COLUMNS (b.id AS y))",
+            Refused("UNION"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE EXISTS { MATCH (a)-->(b) } \
+             COLUMNS (b.id AS x))",
+            Refused("b"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE NOT EXISTS { MATCH (a)-->(b) } \
+             COLUMNS (a.id AS x))",
+            Refused("negated pattern predicate"),
+        ),
+        // Functions: a multi-row one only as `x IN fn(...)`, a one-row one never there.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+             COLUMNS (expand(a, 'RELATES_TO', 1, 10) AS x))",
+            Refused("table function in expression"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+             WHERE a IN degree(a, 'RELATES_TO', 'out') COLUMNS (a.id AS x))",
+            Refused("degree"),
+        ),
         // Clause shape.
         case(
             "SELECT * FROM GRAPH_TABLE(other MATCH (a) COLUMNS (a.id AS x))",

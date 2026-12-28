@@ -11,9 +11,10 @@ use kaban_vtab::Value;
 use open_cypher::ast::{
     BinaryOperator as B, ClauseKind, Expr, ExprKind, FunctionInvocation, IntegerRadix,
     LabelExpression, LabelExpressionKind, LiteralKind, MatchClause, Name, NodePattern, NullOrder,
-    ParameterName, PathFactor, PathFactorKind, PathMode, ProjectionClause, ProjectionItemKind,
-    QuantifierKind, QueryKind, RelationshipDirection, RelationshipPattern, SetQuantifier,
-    SortDirection, StatementKind, UnaryOperator, WithClause,
+    ParameterName, PathFactor, PathFactorKind, PathMode, Pattern, ProjectionClause,
+    ProjectionItemKind, QuantifierKind, QueryKind, RelationshipDirection, RelationshipPattern,
+    SetQuantifier, SingleQuery, SortDirection, StatementKind, SubqueryExpressionKind,
+    UnaryOperator, UnionOperator, WithClause,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -51,30 +52,57 @@ pub(super) fn lower(
     let QueryKind::Regular(regular) = &query.query.kind else {
         return Err(refused("pattern syntax", "not a query"));
     };
-    if !regular.unions.is_empty() {
-        return Err(refused("UNION", "not lowered yet"));
+    let (head, names, mut lease) = single(&regular.head, model, view, budget)?;
+    if regular.unions.is_empty() {
+        return Ok(head);
     }
-    let mut lowering = Lowering {
-        model,
-        view,
-        budget,
-        lease: budget.reserve(0)?,
-        vars: BTreeMap::new(),
-        values: BTreeMap::new(),
-        sources: Vec::new(),
-        filters: Vec::new(),
-        branches: Vec::new(),
-        optional: false,
-        aggregates: None,
-    };
-    let clauses = &regular.head.kind.clauses;
+    // Each arm is its own scope; the arms' leases hold their text until the union is built.
+    let mut arms = Vec::with_capacity(regular.unions.len());
+    let mut sql = format!("(SELECT * FROM {head}");
+    for branch in &regular.unions {
+        budget.check()?;
+        let operator = match branch.operator.kind {
+            UnionOperator::All => "UNION ALL",
+            UnionOperator::Default | UnionOperator::Distinct => "UNION",
+            _ => return Err(refused("UNION", "UNION or UNION ALL")),
+        };
+        let (arm, arm_names, arm_lease) = single(&branch.query, model, view, budget)?;
+        if arm_names != names {
+            return Err(refused("UNION", "every arm returns the same column names"));
+        }
+        let piece = format!(" {operator} SELECT * FROM {arm}");
+        charge(&mut lease, piece.len() as u64)?;
+        sql.push_str(&piece);
+        arms.push(arm_lease);
+    }
+    sql.push(')');
+    Ok(sql)
+}
+
+/// One query of a UNION in a fresh scope: its clauses, then its `RETURN` as one subquery, the
+/// Cypher names of its columns and the lease charged for its text.
+fn single(
+    query: &SingleQuery,
+    model: &Model,
+    view: &ViewName,
+    budget: &QueryBudget,
+) -> Result<(String, Vec<String>, BudgetLease)> {
+    let mut lowering = Lowering::new(model, view, budget)?;
+    let clauses = &query.kind.clauses;
     for (i, clause) in clauses.iter().enumerate() {
         budget.check()?;
         match &clause.kind {
             ClauseKind::Match(m) => lowering.pattern(m)?,
             ClauseKind::With(w) => lowering.with(w)?,
             ClauseKind::Return(r) if i + 1 == clauses.len() => {
-                return Ok(lowering.select(&r.projection, false)?.0);
+                let (sql, carried) = lowering.select(&r.projection, false)?;
+                let names = carried
+                    .into_iter()
+                    .map(|c| match c {
+                        Carry::Node(name, _) | Carry::Value(name) => name,
+                    })
+                    .collect();
+                return Ok((sql, names, lowering.lease));
             }
             other => return Err(refused(clause_name(other), "outside the pattern language")),
         }
@@ -130,6 +158,8 @@ enum Join {
     Carried,
     /// A source of OPTIONAL MATCH branch `n`.
     Optional(usize),
+    /// A source of the query around an `EXISTS` subquery: read there by its alias, not joined.
+    Outer,
 }
 
 /// The sources `first..end` of one OPTIONAL MATCH and the filters of its pattern and `WHERE`.
@@ -163,6 +193,7 @@ enum Stream {
 }
 
 /// One aliased row source of the subquery: a node or edge view, or a correlated `expand`.
+#[derive(Clone)]
 struct Source {
     role: Role,
     alias: String,
@@ -215,7 +246,23 @@ fn name(n: &Name) -> Result<&str> {
     Ok(&n.kind.text)
 }
 
-impl Lowering<'_> {
+impl<'a> Lowering<'a> {
+    fn new(model: &'a Model, view: &'a ViewName, budget: &'a QueryBudget) -> Result<Self> {
+        Ok(Self {
+            model,
+            view,
+            budget,
+            lease: budget.reserve(0)?,
+            vars: BTreeMap::new(),
+            values: BTreeMap::new(),
+            sources: Vec::new(),
+            filters: Vec::new(),
+            branches: Vec::new(),
+            optional: false,
+            aggregates: None,
+        })
+    }
+
     /// The SQL view name of the model object `kind`/`declared`, and whether it is per-commit.
     fn object(&self, kind: &str, declared: &str) -> Result<Option<(String, bool)>> {
         let mut found: Option<(String, bool)> = None;
@@ -313,7 +360,38 @@ impl Lowering<'_> {
                 "planner hints are outside the pattern language",
             ));
         }
-        let [part] = m.pattern.parts.as_slice() else {
+        self.path(&m.pattern)?;
+        if let Some(w) = &m.where_clause {
+            let filter = self.expr(w, 0)?;
+            self.filters.push(filter);
+        }
+        if m.optional {
+            let end = self.sources.len();
+            if end == first {
+                return Err(refused(
+                    "OPTIONAL MATCH",
+                    "an OPTIONAL MATCH binds a new node or relationship",
+                ));
+            }
+            let branch = self.branches.len();
+            for s in &mut self.sources[first..] {
+                s.join = Join::Optional(branch);
+            }
+            let filters = self.filters.split_off(mark);
+            self.branches.push(Branch {
+                first,
+                end,
+                filters,
+            });
+            self.optional = false;
+        }
+        Ok(())
+    }
+
+    /// One connected pattern: its node and relationship sources and its filters, each
+    /// relationship bound at most once.
+    fn path(&mut self, pattern: &Pattern) -> Result<()> {
+        let [part] = pattern.parts.as_slice() else {
             return Err(refused(
                 "multi-pattern MATCH",
                 "one connected pattern per MATCH",
@@ -399,30 +477,6 @@ impl Lowering<'_> {
                 charge(&mut self.lease, filter.len() as u64)?;
                 self.filters.push(filter);
             }
-        }
-        if let Some(w) = &m.where_clause {
-            let filter = self.expr(w, 0)?;
-            self.filters.push(filter);
-        }
-        if m.optional {
-            let end = self.sources.len();
-            if end == first {
-                return Err(refused(
-                    "OPTIONAL MATCH",
-                    "an OPTIONAL MATCH binds a new node or relationship",
-                ));
-            }
-            let branch = self.branches.len();
-            for s in &mut self.sources[first..] {
-                s.join = Join::Optional(branch);
-            }
-            let filters = self.filters.split_off(mark);
-            self.branches.push(Branch {
-                first,
-                end,
-                filters,
-            });
-            self.optional = false;
         }
         Ok(())
     }
@@ -805,6 +859,12 @@ impl Lowering<'_> {
             }
             ExprKind::Parenthesized(inner) => sub(inner, self)?,
             ExprKind::Unary { operator, operand } => {
+                if operator.kind == UnaryOperator::Not && pattern_predicate(operand) {
+                    return Err(refused(
+                        "negated pattern predicate",
+                        "outside the pattern language",
+                    ));
+                }
                 let operand = sub(operand, self)?;
                 match operator.kind {
                     UnaryOperator::Not => format!("(NOT {operand})"),
@@ -830,17 +890,22 @@ impl Lowering<'_> {
                     other => return Err(refused(operator_name(other), "not lowered yet")),
                 };
                 let l = sub(left, self)?;
-                let r = if op == "IN" {
-                    let ExprKind::List(items) = &right.kind else {
-                        return Err(refused("IN", "the right side is a literal list"));
-                    };
-                    let mut list = Vec::with_capacity(items.len());
-                    for item in items {
-                        list.push(sub(item, self)?);
+                let r = match &right.kind {
+                    ExprKind::List(items) if op == "IN" => {
+                        let mut list = Vec::with_capacity(items.len());
+                        for item in items {
+                            list.push(sub(item, self)?);
+                        }
+                        format!("({})", list.join(", "))
                     }
-                    format!("({})", list.join(", "))
-                } else {
-                    sub(right, self)?
+                    ExprKind::Function(f) if op == "IN" => self.call(f, nesting, true)?,
+                    _ if op == "IN" => {
+                        return Err(refused(
+                            "IN",
+                            "the right side is a literal list or a table function",
+                        ));
+                    }
+                    _ => sub(right, self)?,
                 };
                 format!("({l} {op} {r})")
             }
@@ -852,14 +917,55 @@ impl Lowering<'_> {
                 let inner = sub(expression, self)?;
                 format!("({inner} IS {}NULL)", if *negated { "NOT " } else { "" })
             }
-            ExprKind::Function(f) => self.aggregate(f, nesting)?,
+            ExprKind::Function(f) => self.function(f, nesting)?,
+            ExprKind::Case(c) => {
+                let mut sql = String::from("(CASE");
+                if let Some(operand) = &c.operand {
+                    let _ = write!(sql, " {}", sub(operand, self)?);
+                }
+                for alternative in &c.alternatives {
+                    let then = sub(&alternative.then, self)?;
+                    // `WHEN 1, 2 THEN x` of a simple CASE is one WHEN per operand.
+                    for when in &alternative.when {
+                        let _ = write!(sql, " WHEN {} THEN {then}", sub(when, self)?);
+                    }
+                }
+                if let Some(e) = &c.else_expression {
+                    let _ = write!(sql, " ELSE {}", sub(e, self)?);
+                }
+                sql.push_str(" END)");
+                sql
+            }
+            ExprKind::Subquery(q) if q.kind.kind == SubqueryExpressionKind::Exists => {
+                self.exists(|child| {
+                    let QueryKind::Regular(regular) = &q.query.kind else {
+                        return Err(refused("EXISTS", "not a query"));
+                    };
+                    if !regular.unions.is_empty() {
+                        return Err(refused("UNION", "outside an EXISTS subquery"));
+                    }
+                    for clause in &regular.head.kind.clauses {
+                        match &clause.kind {
+                            ClauseKind::Match(m) if !m.optional => child.pattern(m)?,
+                            other => {
+                                return Err(refused(
+                                    clause_name(other),
+                                    "an EXISTS subquery holds MATCH clauses only",
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                })?
+            }
             other => return Err(refused(expr_name(other), "not lowered yet")),
         })
     }
 
-    /// `count`, `sum`, `avg`, `min`, `max` and `collect` (a JSON array of the non-null values),
-    /// inside a projection item only and never nested.
-    fn aggregate(&mut self, f: &FunctionInvocation, nesting: u64) -> Result<String> {
+    /// An aggregate (`count`, `sum`, `avg`, `min`, `max` and `collect`, a JSON array of the
+    /// non-null values) inside a projection item only and never nested; `exists(pattern)`; or
+    /// a GRA-01 function as a value.
+    fn function(&mut self, f: &FunctionInvocation, nesting: u64) -> Result<String> {
         let [function] = f.name.parts.as_slice() else {
             return Err(refused("function call", "outside the pattern language"));
         };
@@ -868,7 +974,19 @@ impl Lowering<'_> {
         let sql = match lowered.as_str() {
             "count" | "sum" | "avg" | "min" | "max" => lowered.as_str(),
             "collect" => "json_group_array",
-            _ => return Err(refused(function, "not lowered yet")),
+            "exists" => {
+                let [
+                    Expr {
+                        kind: ExprKind::Pattern(pattern),
+                        ..
+                    },
+                ] = f.arguments.as_slice()
+                else {
+                    return Err(refused(function, "takes one pattern"));
+                };
+                return self.exists(|child| child.path(pattern));
+            }
+            _ => return self.call(f, nesting, false),
         };
         if self.aggregates.is_none() {
             return Err(refused(
@@ -901,6 +1019,81 @@ impl Lowering<'_> {
         } else {
             format!("{sql}({distinct}{argument})")
         })
+    }
+
+    /// A GRA-01 function or `search` (GRA-01 from Cypher): arguments in the SQL order, a node
+    /// variable standing for its id. A one-row function is its value; a ranked one takes the
+    /// node first and is that node's value; a multi-row one is only the right side of `IN`
+    /// (`set`), its node rows.
+    fn call(&mut self, f: &FunctionInvocation, nesting: u64, set: bool) -> Result<String> {
+        let [function] = f.name.parts.as_slice() else {
+            return Err(refused("function call", "outside the pattern language"));
+        };
+        let function = name(function)?;
+        let lowered = function.to_ascii_lowercase();
+        let Some(&(sql, call)) = CALLS.iter().find(|(n, _)| *n == lowered) else {
+            return Err(refused(function, "not lowered yet"));
+        };
+        if f.quantifier.is_some() {
+            return Err(refused(function, "takes no ALL or DISTINCT"));
+        }
+        // An aggregate never nests inside a call's arguments.
+        let aggregates = self.aggregates.take();
+        let mut args = Vec::with_capacity(f.arguments.len());
+        for argument in &f.arguments {
+            args.push(self.expr(argument, nesting + 1)?);
+        }
+        self.aggregates = aggregates;
+        Ok(match (call, set) {
+            (Call::Row(column), false) => {
+                format!("(SELECT \"{column}\" FROM {sql}({}))", args.join(", "))
+            }
+            (Call::Ranked(column), false) => {
+                if args.is_empty() {
+                    return Err(refused(function, "takes the node first"));
+                }
+                let node = args.remove(0);
+                format!(
+                    "(SELECT \"{column}\" FROM {sql}({}) WHERE \"id\" = {node})",
+                    args.join(", ")
+                )
+            }
+            (Call::Rows(filter), true) => {
+                format!("(SELECT \"id\" FROM {sql}({}){filter})", args.join(", "))
+            }
+            (Call::Rows(_), false) => {
+                return Err(refused(
+                    "table function in expression",
+                    "a multi-row function is read as x IN fn(...)",
+                ));
+            }
+            (Call::Row(_) | Call::Ranked(_), true) => {
+                return Err(refused(function, "one value: compare it, not IN"));
+            }
+        })
+    }
+
+    /// `EXISTS { MATCH ... }` or `exists(pattern)`, lowered by `body` in a child scope: it reads
+    /// the variables in scope through their aliases, and its own sources and variables stay
+    /// inside the correlated subquery.
+    fn exists(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<String> {
+        let mut child = Lowering::new(self.model, self.view, self.budget)?;
+        child.vars.clone_from(&self.vars);
+        child.values.clone_from(&self.values);
+        child.sources.clone_from(&self.sources);
+        for s in &mut child.sources {
+            s.join = Join::Outer;
+        }
+        body(&mut child)?;
+        // A core field of an outer source read inside joins its core row outside.
+        for (outer, inner) in self.sources.iter_mut().zip(&child.sources) {
+            if outer.core.is_none() {
+                outer.core.clone_from(&inner.core);
+            }
+        }
+        let sql = child.render("(SELECT 1".to_owned(), "")?;
+        charge(&mut self.lease, sql.len() as u64 + 7)?;
+        Ok(format!("EXISTS {sql}"))
     }
 
     /// `WITH`: the scope so far becomes one subquery; the next scope reads it through the
@@ -940,8 +1133,9 @@ impl Lowering<'_> {
     }
 
     /// The scope as one parenthesized SELECT of the projection `p`, and what a `WITH` (`with`)
-    /// carries: its columns are `w0, w1, ...`, a `COLUMNS` list's are the aliases. Items holding
-    /// no aggregate group the rows when another item holds one.
+    /// carries (a `COLUMNS` list: its names, as values): its columns are `w0, w1, ...`, a
+    /// `COLUMNS` list's are the aliases. Items holding no aggregate group the rows when another
+    /// item holds one.
     fn select(&mut self, p: &ProjectionClause, with: bool) -> Result<(String, Vec<Carry>)> {
         let clause = if with { "WITH" } else { "COLUMNS" };
         let distinct = match p.quantifier.as_ref().map(|q| q.kind) {
@@ -986,16 +1180,15 @@ impl Lowering<'_> {
             } else {
                 out.to_owned()
             };
-            if with {
-                carried.push(match variable.and_then(|v| self.vars.get(v)) {
-                    // `expr` refused a relationship variable: it is read by its properties.
-                    Some(&n) => {
-                        let (kind, declared) = &self.sources[n].object;
-                        Carry::Node(out.to_owned(), (*kind == "label").then(|| declared.clone()))
-                    }
-                    None => Carry::Value(out.to_owned()),
-                });
-            }
+            // Only a WITH item carries a node (`variable` is none in COLUMNS); `expr` refused a
+            // relationship variable: it is read by its properties.
+            carried.push(match variable.and_then(|v| self.vars.get(v)) {
+                Some(&n) => {
+                    let (kind, declared) = &self.sources[n].object;
+                    Carry::Node(out.to_owned(), (*kind == "label").then(|| declared.clone()))
+                }
+                None => Carry::Value(out.to_owned()),
+            });
             items.push(format!("{value} AS {}", identifier(&column)));
             names.push((out, column));
         }
@@ -1056,10 +1249,13 @@ impl Lowering<'_> {
         charge(&mut self.lease, head.len() as u64)?;
         let mut sql = head;
         let mut filters = self.filters.clone();
+        let mut first = true;
         for (i, s) in self.sources.iter().enumerate() {
             let mut on = s.on.clone();
             let keyword = match s.join {
-                _ if i == 0 => {
+                Join::Outer => continue,
+                _ if first => {
+                    first = false;
                     filters.append(&mut on);
                     "FROM"
                 }
@@ -1126,6 +1322,56 @@ impl Lowering<'_> {
                 on.join(" AND ")
             )),
         }
+    }
+}
+
+/// How a GRA-01 function reads inside a pattern expression.
+#[derive(Clone, Copy)]
+enum Call {
+    /// One row: this column.
+    Row(&'static str),
+    /// One row per node: this column of the node's row.
+    Ranked(&'static str),
+    /// Many rows: their ids, after this filter, as the right side of `IN`.
+    Rows(&'static str),
+}
+
+/// Node rows only: an edge row's `id` is its endpoint, the start itself for incoming edges.
+const NODE_ROWS: &str = " WHERE \"kind\" = 'node'";
+
+/// The GRA-01 functions and `search`, by SQL name.
+const CALLS: &[(&str, Call)] = &[
+    ("degree", Call::Row("degree")),
+    ("reachable", Call::Row("reachable")),
+    ("jaccard", Call::Row("score")),
+    ("adamic_adar", Call::Row("score")),
+    ("clustering", Call::Row("score")),
+    ("triangle_count", Call::Row("count")),
+    ("pagerank", Call::Ranked("score")),
+    ("ppr", Call::Ranked("score")),
+    ("wcc", Call::Ranked("component")),
+    ("expand", Call::Rows(NODE_ROWS)),
+    ("closure", Call::Rows(NODE_ROWS)),
+    ("reverse_closure", Call::Rows(NODE_ROWS)),
+    ("time_window_expand", Call::Rows(NODE_ROWS)),
+    ("shortest_path", Call::Rows("")),
+    ("weighted_shortest_path", Call::Rows("")),
+    ("meet", Call::Rows("")),
+    ("common_neighbours", Call::Rows("")),
+    ("topo_order", Call::Rows("")),
+    ("search", Call::Rows("")),
+];
+
+/// Whether `e` is an `EXISTS` subquery, `exists(pattern)` or a pattern, bracketed or not.
+fn pattern_predicate(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Parenthesized(inner) => pattern_predicate(inner),
+        ExprKind::Subquery(q) => q.kind.kind == SubqueryExpressionKind::Exists,
+        ExprKind::Pattern(_) => true,
+        ExprKind::Function(f) => {
+            matches!(f.name.parts.as_slice(), [n] if n.kind.text.eq_ignore_ascii_case("exists"))
+        }
+        _ => false,
     }
 }
 

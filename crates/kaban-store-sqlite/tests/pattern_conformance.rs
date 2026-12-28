@@ -680,3 +680,298 @@ fn per_commit_one_step_hops_read_the_code_view_graph() {
         }
     }
 }
+
+/// Class (d): `UNION` arms, `EXISTS` subqueries and `CASE` each keep their own binding scope.
+const COMPOSITION: &[Case] = &[
+    Case {
+        name: "UNION ALL keeps the rows of both arms",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:Entity) RETURN a.summary AS x \
+                      UNION ALL MATCH (b)-[:RELATES_TO]->(:Entity) COLUMNS (b.summary AS x))",
+        hand_sql: "SELECT summary FROM nodes WHERE label = 'Entity' UNION ALL SELECT s.summary \
+                   FROM edges e JOIN nodes s ON s.id = e.src JOIN nodes d ON d.id = e.dst \
+                   WHERE e.rel = 'RELATES_TO' AND d.label = 'Entity'",
+        params: &[],
+        expected: &[&["harbor"], &["log"], &["parse"], &["parse"]],
+    },
+    Case {
+        name: "UNION drops duplicate rows",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:Entity) RETURN a.summary AS x \
+                      UNION MATCH (b)-[:RELATES_TO]->(:Entity) COLUMNS (b.summary AS x))",
+        hand_sql: "SELECT summary FROM nodes WHERE label = 'Entity' UNION SELECT s.summary \
+                   FROM edges e JOIN nodes s ON s.id = e.src JOIN nodes d ON d.id = e.dst \
+                   WHERE e.rel = 'RELATES_TO' AND d.label = 'Entity'",
+        params: &[],
+        expected: &[&["harbor"], &["log"], &["parse"]],
+    },
+    Case {
+        name: "each UNION arm binds its variables afresh",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:ToolCall) RETURN a.tool AS x \
+                      UNION MATCH (a:Fact) COLUMNS (a.summary AS x))",
+        hand_sql: "SELECT tool FROM ToolCall UNION SELECT summary FROM nodes WHERE label = 'Fact'",
+        params: &[],
+        expected: &[&["grep"], &["harbor"], &["sed"]],
+    },
+    Case {
+        name: "EXISTS { MATCH } reads the outer variable and binds its own",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE EXISTS { \
+                      MATCH (a)-[:INVOKES]->(b:Entity) WHERE b.summary = 'log' } \
+                      COLUMNS (a.summary AS x))",
+        hand_sql: "SELECT a.summary FROM nodes a WHERE EXISTS (SELECT 1 FROM edges e \
+                   JOIN nodes b ON b.id = e.dst WHERE e.src = a.id AND e.rel = 'INVOKES' \
+                   AND b.label = 'Entity' AND b.summary = 'log')",
+        params: &[],
+        expected: &[&["sed call"]],
+    },
+    Case {
+        name: "EXISTS reads a core field of an outer labelled node",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) WHERE EXISTS { \
+                      MATCH (t)-->(e) WHERE t.summary = 'grep call' } COLUMNS (t.tool AS x))",
+        hand_sql: "SELECT t.tool FROM ToolCall t JOIN nodes n ON n.id = t.id \
+                   WHERE n.summary = 'grep call' AND EXISTS (SELECT 1 FROM edges e WHERE e.src = t.id)",
+        params: &[],
+        expected: &[&["grep"]],
+    },
+    Case {
+        name: "exists(pattern) filters on a correlated pattern",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) \
+                      WHERE exists((a)-[:RELATES_TO]->(:Entity)) COLUMNS (a.summary AS x))",
+        hand_sql: "SELECT a.summary FROM nodes a WHERE EXISTS (SELECT 1 FROM edges e \
+                   JOIN nodes d ON d.id = e.dst WHERE e.src = a.id AND e.rel = 'RELATES_TO' \
+                   AND d.label = 'Entity')",
+        params: &[],
+        expected: &[&["harbor"], &["parse"]],
+    },
+    Case {
+        name: "EXISTS as a projected value, its new variable left of the outer one",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) \
+                      COLUMNS (a.summary AS x, EXISTS { MATCH (b)-[:MENTIONS]->(a) } AS m))",
+        hand_sql: "SELECT a.summary, EXISTS (SELECT 1 FROM edges e WHERE e.dst = a.id \
+                   AND e.rel = 'MENTIONS') FROM nodes a WHERE a.label = 'Entity'",
+        params: &[],
+        expected: &[&["log", "1"], &["parse", "0"]],
+    },
+    Case {
+        name: "a simple CASE compares its operand",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) \
+                      COLUMNS (CASE t.tool WHEN 'grep' THEN 'search' ELSE 'edit' END AS x))",
+        hand_sql: "SELECT CASE tool WHEN 'grep' THEN 'search' ELSE 'edit' END FROM ToolCall",
+        params: &[],
+        expected: &[&["edit"], &["search"]],
+    },
+    Case {
+        name: "a searched CASE takes the first true branch, null without ELSE",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) COLUMNS (t.tool AS t, \
+                      CASE WHEN t.ms > 6 THEN 'slow' WHEN t.ms > 5 THEN 'ok' END AS s))",
+        hand_sql: "SELECT tool, CASE WHEN ms > 6 THEN 'slow' WHEN ms > 5 THEN 'ok' END \
+                   FROM ToolCall",
+        params: &[],
+        expected: &[&["grep", "-"], &["sed", "slow"]],
+    },
+    Case {
+        name: "a CASE branch holding EXISTS reads the row's own variable",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (a.summary AS a, \
+                      CASE WHEN EXISTS { MATCH (a)-[:INVOKES]->() } THEN 'caller' ELSE 'other' END \
+                      AS k))",
+        hand_sql: "SELECT summary, CASE WHEN EXISTS (SELECT 1 FROM edges e WHERE e.src = n.id \
+                   AND e.rel = 'INVOKES') THEN 'caller' ELSE 'other' END FROM nodes n",
+        params: &[],
+        expected: &[
+            &["grep call", "caller"],
+            &["harbor", "other"],
+            &["log", "other"],
+            &["parse", "other"],
+            &["sed call", "caller"],
+        ],
+    },
+    Case {
+        name: "scalar NOT negates a property comparison",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) \
+                      WHERE NOT t.tool = 'grep' COLUMNS (t.tool AS x))",
+        hand_sql: "SELECT tool FROM ToolCall WHERE NOT tool = 'grep'",
+        params: &[],
+        expected: &[&["sed"]],
+    },
+];
+
+#[test]
+fn class_d_composition_patterns_return_the_rows_of_hand_written_sql() {
+    let scratch = Scratch::new("pattern", "composition");
+    check(&pattern_store(&scratch), &ViewName::Main, COMPOSITION);
+}
+
+/// Class (e): GRA-01 functions and `search` in their three lowered forms: one-row calls as
+/// values, per-node ranked calls selecting the node's row, multi-row calls as `x IN fn(...)`.
+const FUNCTIONS: &[Case] = &[
+    Case {
+        name: "degree is a one-row value",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a:Entity) \
+                      COLUMNS (a.summary AS a, degree(a, 'RELATES_TO', 'in') AS d))",
+        hand_sql: "SELECT n.summary, (SELECT degree FROM degree(n.id, 'RELATES_TO', 'in')) \
+                   FROM nodes n WHERE n.label = 'Entity'",
+        params: &[],
+        expected: &[&["log", "1"], &["parse", "1"]],
+    },
+    Case {
+        name: "reachable takes two node variables",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) \
+                      MATCH (b) WHERE b.summary IN ['log', 'sed call'] COLUMNS (b.summary AS b, \
+                      reachable(h, b, 'RELATES_TO', 3, 1500) AS r))",
+        hand_sql: "SELECT b.summary, (SELECT reachable FROM reachable(h.id, b.id, 'RELATES_TO', \
+                   3, 1500)) FROM nodes h JOIN nodes b WHERE h.summary = 'harbor' \
+                   AND b.summary IN ('log', 'sed call')",
+        params: &[],
+        expected: &[&["log", "1"], &["sed call", "0"]],
+    },
+    Case {
+        name: "jaccard, adamic_adar and clustering are one-row scores",
+        pattern_sql: "SELECT abs(j - 0.3333) < 0.001, abs(aa - 1.4427) < 0.001, c FROM GRAPH_TABLE(kaban \
+                      MATCH (h {summary: 'harbor'}) MATCH (p {summary: 'parse'}) COLUMNS ( \
+                      jaccard(h, p, 'RELATES_TO,MENTIONS') AS j, \
+                      adamic_adar(h, p, 'RELATES_TO,MENTIONS') AS aa, \
+                      clustering(h, 'RELATES_TO,MENTIONS') AS c))",
+        hand_sql: "SELECT abs(j.score - 0.3333) < 0.001, abs(aa.score - 1.4427) < 0.001, c.score \
+                   FROM nodes h JOIN nodes p \
+                   JOIN jaccard(h.id, p.id, 'RELATES_TO,MENTIONS') j \
+                   JOIN adamic_adar(h.id, p.id, 'RELATES_TO,MENTIONS') aa \
+                   JOIN clustering(h.id, 'RELATES_TO,MENTIONS') c \
+                   WHERE h.summary = 'harbor' AND p.summary = 'parse'",
+        params: &[],
+        // Neighbours either way: harbor {parse, log}, parse {harbor, log}; log has two.
+        expected: &[&["1", "1", "1"]],
+    },
+    Case {
+        name: "triangle_count takes no node",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) \
+                      COLUMNS (triangle_count('RELATES_TO,MENTIONS', 100) AS t))",
+        hand_sql: "SELECT count FROM triangle_count('RELATES_TO,MENTIONS', 100)",
+        params: &[],
+        expected: &[&["1"]],
+    },
+    Case {
+        name: "pagerank selects the node's score",
+        pattern_sql: "SELECT a FROM GRAPH_TABLE(kaban MATCH (a:Entity) COLUMNS (a.summary AS a, \
+                      pagerank(a, 'RELATES_TO,MENTIONS', 10) AS s)) ORDER BY s DESC LIMIT 1",
+        hand_sql: "SELECT n.summary FROM nodes n JOIN pagerank('RELATES_TO,MENTIONS', 10) p \
+                   ON p.id = n.id WHERE n.label = 'Entity' ORDER BY p.score DESC LIMIT 1",
+        params: &[],
+        expected: &[&["log"]],
+    },
+    Case {
+        name: "ppr takes the node, then its seeds",
+        pattern_sql: "SELECT a FROM GRAPH_TABLE(kaban MATCH (g {summary: 'grep call'}) \
+                      MATCH (a:Entity) COLUMNS (a.summary AS a, \
+                      ppr(a, g, 'INVOKES,RELATES_TO', 10) AS s)) ORDER BY s DESC LIMIT 1",
+        hand_sql: "SELECT n.summary FROM nodes g JOIN ppr(g.id, 'INVOKES,RELATES_TO', 10) p \
+                   JOIN nodes n ON n.id = p.id WHERE g.summary = 'grep call' \
+                   AND n.label = 'Entity' ORDER BY p.score DESC LIMIT 1",
+        params: &[],
+        // `log` is the only dangling node: its mass, spread over all five, flows back to it
+        // through `sed call` and `parse` (about 0.37 against parse's 0.30).
+        expected: &[&["log"]],
+    },
+    Case {
+        name: "wcc selects the node's component",
+        pattern_sql: "SELECT x.a, y.a FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (a.summary AS a, \
+                      wcc(a, 'INVOKES', 10) AS c)) x JOIN GRAPH_TABLE(kaban MATCH (a) \
+                      COLUMNS (a.summary AS a, wcc(a, 'INVOKES', 10) AS c)) y \
+                      ON x.c = y.c AND x.a < y.a",
+        hand_sql: "SELECT x.summary, y.summary FROM wcc('INVOKES', 10) a \
+                   JOIN wcc('INVOKES', 10) b ON a.component = b.component \
+                   JOIN nodes x ON x.id = a.id JOIN nodes y ON y.id = b.id \
+                   WHERE x.summary < y.summary",
+        params: &[],
+        expected: &[&["grep call", "parse"], &["log", "sed call"]],
+    },
+    Case {
+        name: "x.id IN expand(...) reads the reached nodes",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) MATCH (x) \
+                      WHERE x.id IN expand(h, 'RELATES_TO', 2, 1500) COLUMNS (x.summary AS x))",
+        hand_sql: "SELECT n.summary FROM nodes h JOIN expand(h.id, 'RELATES_TO', 2, 1500) e \
+                   JOIN nodes n ON n.id = e.id WHERE h.summary = 'harbor' AND e.kind = 'node'",
+        params: &[],
+        expected: &[&["log"], &["parse"]],
+    },
+    Case {
+        name: "closure, reverse_closure and time_window_expand read the reached nodes",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) \
+                      MATCH (l {summary: 'log'}) MATCH (x) \
+                      COLUMNS (x.summary AS x, x IN closure(h, 'RELATES_TO', 1, 1500) AS c, \
+                      x IN reverse_closure(l, 'RELATES_TO', 2, 1500) AS r, \
+                      x IN time_window_expand(h, 'RELATES_TO', 0, 4102444800000, 2, 1500) AS t))",
+        hand_sql: "SELECT n.summary, \
+                   n.id IN (SELECT id FROM closure(h.id, 'RELATES_TO', 1, 1500) \
+                   WHERE kind = 'node'), \
+                   n.id IN (SELECT id FROM reverse_closure(l.id, 'RELATES_TO', 2, 1500) \
+                   WHERE kind = 'node'), \
+                   n.id IN (SELECT id FROM time_window_expand(h.id, 'RELATES_TO', 0, \
+                   4102444800000, 2, 1500) WHERE kind = 'node') \
+                   FROM nodes h JOIN nodes l JOIN nodes n \
+                   WHERE h.summary = 'harbor' AND l.summary = 'log'",
+        params: &[],
+        expected: &[
+            &["grep call", "0", "0", "0"],
+            &["harbor", "0", "1", "0"],
+            &["log", "0", "0", "1"],
+            &["parse", "1", "1", "1"],
+            &["sed call", "0", "0", "0"],
+        ],
+    },
+    Case {
+        name: "shortest_path and weighted_shortest_path read the path's nodes",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) \
+                      MATCH (l {summary: 'log'}) MATCH (x) \
+                      COLUMNS (x.summary AS x, x IN shortest_path(h, l, 'RELATES_TO', 3, 1500) AS s, \
+                      x IN weighted_shortest_path(h, l, 'RELATES_TO', 3, 1500) AS w))",
+        hand_sql: "SELECT n.summary, \
+                   n.id IN (SELECT id FROM shortest_path(h.id, l.id, 'RELATES_TO', 3, 1500)), \
+                   n.id IN (SELECT id FROM weighted_shortest_path(h.id, l.id, 'RELATES_TO', 3, \
+                   1500)) FROM nodes h JOIN nodes l JOIN nodes n \
+                   WHERE h.summary = 'harbor' AND l.summary = 'log'",
+        params: &[],
+        expected: &[
+            &["grep call", "0", "0"],
+            &["harbor", "1", "1"],
+            &["log", "1", "1"],
+            &["parse", "1", "1"],
+            &["sed call", "0", "0"],
+        ],
+    },
+    Case {
+        name: "meet, common_neighbours and topo_order read their node rows",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (h {summary: 'harbor'}) \
+                      MATCH (p {summary: 'parse'}) MATCH (g {summary: 'grep call'}) \
+                      MATCH (s {summary: 'sed call'}) MATCH (x) COLUMNS (x.summary AS x, \
+                      x IN meet(g, s, 'INVOKES,RELATES_TO', 3, 1500) AS m, \
+                      x IN common_neighbours(h, p, 'RELATES_TO,MENTIONS', 'out') AS c, \
+                      x IN topo_order(h, 'RELATES_TO', 3, 1500) AS o))",
+        hand_sql: "SELECT n.summary, \
+                   n.id IN (SELECT id FROM meet(g.id, s.id, 'INVOKES,RELATES_TO', 3, 1500)), \
+                   n.id IN (SELECT id FROM common_neighbours(h.id, p.id, 'RELATES_TO,MENTIONS', \
+                   'out')), n.id IN (SELECT id FROM topo_order(h.id, 'RELATES_TO', 3, 1500)) \
+                   FROM nodes h JOIN nodes p JOIN nodes g JOIN nodes s JOIN nodes n \
+                   WHERE h.summary = 'harbor' AND p.summary = 'parse' \
+                   AND g.summary = 'grep call' AND s.summary = 'sed call'",
+        params: &[],
+        expected: &[
+            &["grep call", "0", "0", "0"],
+            &["harbor", "0", "0", "1"],
+            &["log", "1", "1", "1"],
+            &["parse", "0", "0", "1"],
+            &["sed call", "0", "0", "0"],
+        ],
+    },
+    Case {
+        name: "x IN search(q, k) reads the hits",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (x) WHERE x IN search('parse', 5) \
+                      COLUMNS (x.summary AS x))",
+        hand_sql: "SELECT n.summary FROM search('parse', 5) s JOIN nodes n ON n.id = s.id",
+        params: &[],
+        expected: &[&["parse"]],
+    },
+];
+
+#[test]
+fn class_e_function_calls_return_the_rows_of_hand_written_sql() {
+    let scratch = Scratch::new("pattern", "functions");
+    check(&pattern_store(&scratch), &ViewName::Main, FUNCTIONS);
+}
