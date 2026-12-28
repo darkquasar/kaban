@@ -67,9 +67,11 @@ memory). A larger repository, such as about 500,000 lines of Go, needs a larger
 value; the import otherwise fails with `import_failed` and imports nothing.
 
 Old layers are kept by `kaban compact` (see
-[maintenance](../operations/maintenance.mdx)): it always keeps the layer of a commit
-a branch, tag or worktree points at, keeps the `catalog.view_retention` (default 200)
-most recently used others, and marks the older ones `needs_reimport`.
+[maintenance](../operations/maintenance.mdx)). When the database's code came from the
+repository it runs in, it keeps the layer of a commit a branch, tag or worktree points
+at, keeps the `catalog.view_retention` (default 200) most recently used others, and
+marks the older ones `needs_reimport`. Otherwise it skips retention for that pass and
+says why in `retention_skipped`.
 
 Every verb takes `--repo` (default: the working directory) and `--policy <file>`
 (before or after the verb; unlike `kaban`, `kaban-index` does not read

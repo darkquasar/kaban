@@ -355,11 +355,13 @@ no longer that one) and leaves the parent readable.
 - A purge folds every code view that holds the purged record with the record omitted, so no
   view and no later compaction brings it back.
 - `kaban compact` retention keeps every git-live layer: the commits a ref points at
-  (annotated tags peeled) and every worktree's `HEAD`. Of the others it keeps the
-  `catalog.view_retention` most recently used and marks the rest `needs_reimport`
-  (`views_retired`). Without a repository, or when the refs cannot be read, the pass skips
-  retention and the report's `retention_skipped` says why; an empty protected set is never
-  assumed.
+  (annotated tags peeled) and every worktree's `HEAD`. It runs only when the database's
+  code was imported from the current repository, whose id compaction derives the way the
+  indexer does. Of the others it keeps the `catalog.view_retention` most recently used and
+  marks the rest `needs_reimport` (`views_retired`). Without a repository, when the refs
+  cannot be read, when no code was imported, or when the code came from another
+  repository, the pass skips retention and the report's `retention_skipped` says why; an
+  empty protected set is never assumed.
 
 ## Limitations
 

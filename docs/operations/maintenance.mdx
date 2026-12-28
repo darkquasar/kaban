@@ -56,13 +56,15 @@ kaban compact
 ```
 
 `compact` seals, folds and reclaims the catalog by its policy, then vacuums and
-checkpoints, and prints one JSON report. Retention runs in the same pass. A code
-layer whose commit a branch, tag or worktree of the repository points at is always
-kept; of the others, the `catalog.view_retention` (default 200) most recently used
-stay and the older ones are marked `needs_reimport` and listed in `views_retired`.
-When `kaban` runs outside a git repository, or the repository's refs cannot be read,
-the pass skips retention rather than treating every layer as unprotected, and
-`retention_skipped` says why; it is `null` when retention ran.
+checkpoints, and prints one JSON report. Retention runs in the same pass when the
+database's code was imported from the repository `kaban` runs in. A code layer whose
+commit a branch, tag or worktree of that repository points at is kept; of the others,
+the `catalog.view_retention` (default 200) most recently used stay and the older ones
+are marked `needs_reimport` and listed in `views_retired`. When `kaban` runs outside a
+git repository, the repository's refs cannot be read, the database holds no code, or
+its code came from another repository, the pass skips retention rather than treating
+every layer as unprotected, and `retention_skipped` says why; it is `null` when
+retention ran.
 
 A code import (`kaban-index index --db`) runs under its own upper limit,
 `catalog.code_import_deadline_ms` (default 300000, five minutes), not the 30-second
