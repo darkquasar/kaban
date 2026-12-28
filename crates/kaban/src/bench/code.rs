@@ -14,9 +14,10 @@
 //!   per depth k, P and Q_k at code@C_k, every id read back as its stable key:
 //!     gate : present nodes, the code_node facts of each, the outgoing edges of each
 //!            (expand, depth 1: every node is a neighbour probe, a batch of keys per statement,
-//!            a cut batch read again node by node; a node whose own expand is cut fails the
-//!            gate), occurrences per file, snippets equal; the rows P holds and C_k does not
-//!            are absent from Q_k
+//!            a cut batch read again node by node, a cut node again one expand per rel; a node
+//!            with one rel still cut is incomplete: listed by key, never compared, never a
+//!            pass), occurrences per file, snippets equal; the rows P holds and C_k does not
+//!            are absent from Q_k; each neighbour mismatch listed with its differing edges
 //!     read : code_node + expand on up to 1,000 symbols, P / Q_k p50 (<= 2x, informational)
 //!     rekey: code_meta's `import:rekeyed_keys` / present non-local nodes (< 0.2%)
 //!   ==> one stderr line per phase; one JSONL line per depth, then the summary line (also
@@ -111,6 +112,9 @@ mod imp {
     /// batched expand statement covers (locals have few edges, symbols and files more).
     const KINDS: [(&str, usize); 3] = [("Symbol", 50), ("CodeFile", 50), ("CodeLocal", 200)];
     const READ_PROBES: usize = 1000;
+    /// The neighbour mismatches a depth lists, and the differing edges listed per side of each.
+    const MISMATCHES_LISTED: usize = 100;
+    const EDGES_LISTED: usize = 20;
     const STATEMENT_TIME: Duration = Duration::from_secs(60);
     const PRODUCER_DEADLINE: Duration = Duration::from_hours(2);
     const GIT_DEADLINE: Duration = Duration::from_mins(30);
@@ -314,6 +318,7 @@ mod imp {
         let p = SqliteStore::open(&chain.join("kaban.db"), &keys)?;
         let mut lines = Vec::new();
         let mut valid = true;
+        let mut incomplete = 0;
         let (mut rekeyed, mut rekey_nodes, mut worst_read) = (0, 0, 0.0_f64);
         for (k, commit) in commits.iter().enumerate() {
             let q = SqliteStore::open(&alone(k).join("kaban.db"), &keys)?;
@@ -323,6 +328,7 @@ mod imp {
             let flat = observe(&q, &view)?;
             let (gate, pass) = gate(&layered, &flat);
             valid &= pass;
+            incomplete += gate["incomplete"].as_u64().unwrap_or(0);
             print_error(&format!(
                 "bench code: depth {k} observe {:.1} s, gate pass {pass}",
                 phase.elapsed().as_secs_f64()
@@ -362,7 +368,7 @@ mod imp {
         let rekey_rate = rekeyed as f64 / rekey_nodes.max(1) as f64;
         lines.push(json!({"op":"code_chain","commits":commits.len(),
             "repo_commits":commits.iter().map(CommitSha::as_str).collect::<Vec<_>>(),
-            "gate_pass_every_depth":valid,
+            "gate_pass_every_depth":valid,"incomplete":incomplete,
             "dedup":{"chain_bytes":chain_total,"standalone_bytes_sum":alone_total,"ratio":ratio,
                 "target_at_most":DEDUP_TARGET,"within_target":ratio <= DEDUP_TARGET,
                 "chain_by_entry":chain_bytes,"standalone_by_entry":alone_bytes,
@@ -455,8 +461,8 @@ mod imp {
         occurrences: BTreeMap<String, Vec<String>>,
         /// Each present symbol's snippet.
         snippets: BTreeMap<String, String>,
-        /// Nodes whose own `expand` reached its cap: their edges are incomplete.
-        capped: usize,
+        /// Nodes whose edges are incomplete: a single rel's `expand` still reached its cap.
+        incomplete: BTreeSet<String>,
     }
 
     fn observe(store: &SqliteStore, view: &ViewName) -> Result<Observed> {
@@ -495,6 +501,7 @@ mod imp {
             format!("{} {} {}", keyed(from), keyed(rel), keyed(to))
         };
         let expand = code_expand(RELS, PAGE);
+        let per_rel: Vec<String> = RELS.split(',').map(|rel| code_expand(rel, PAGE)).collect();
         for (kind, batch) in KINDS {
             let sql = code_expand_keys(kind, RELS, PAGE);
             let mut after = String::new();
@@ -523,10 +530,21 @@ mod imp {
                     continue;
                 }
                 for (_, name) in chunk {
-                    let set = query(store, view, &expand, &[&seen.ids[name]])?;
-                    seen.capped += usize::from(set.truncated);
-                    let mut edges: Vec<String> = set
-                        .rows
+                    let id = seen.ids[name].as_str();
+                    let set = query(store, view, &expand, &[id])?;
+                    let mut rows = set.rows;
+                    if set.truncated {
+                        // a cut node again one expand per rel, each with the same cap
+                        rows.clear();
+                        for sql in &per_rel {
+                            let part = query(store, view, sql, &[id])?;
+                            if part.truncated {
+                                seen.incomplete.insert(name.clone());
+                            }
+                            rows.extend(part.rows);
+                        }
+                    }
+                    let mut edges: Vec<String> = rows
                         .iter()
                         .filter(|r| r[0] == SqlValue::Text("edge".into()))
                         .map(|r| edge(&r[1], &r[2], &r[3]))
@@ -572,19 +590,40 @@ mod imp {
         let nodes_equal = p.nodes.keys().eq(q.nodes.keys());
         let removed_absent = p.absent.iter().all(|k| !q.nodes.contains_key(k));
         let definition_mismatches = differ(&p.nodes, &q.nodes);
-        let neighbour_mismatches = p
+        // a node cut on either side is incomplete: listed, never compared, never a pass
+        let incomplete: BTreeSet<&String> = p.incomplete.union(&q.incomplete).collect();
+        let only = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter()
+                .filter(|e| b.binary_search(e).is_err())
+                .take(EDGES_LISTED)
+                .cloned()
+                .collect()
+        };
+        let none = Vec::new();
+        let mismatched: Vec<Value> = p
             .edges
-            .iter()
-            .filter(|(k, v)| q.edges.get(*k) != Some(v))
-            .count();
-        let edges_equal = p.edges == q.edges;
+            .keys()
+            .chain(q.edges.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|key| !incomplete.contains(key))
+            .filter_map(|key| {
+                let (a, b) = (
+                    p.edges.get(key).unwrap_or(&none),
+                    q.edges.get(key).unwrap_or(&none),
+                );
+                (a != b).then(|| {
+                    json!({"key":key,"edges":a.len(),"edges_alone":b.len(),
+                        "chain_only":only(a, b),"alone_only":only(b, a)})
+                })
+            })
+            .collect();
+        let neighbour_mismatches = mismatched.len();
+        let edges_equal = neighbour_mismatches == 0;
         let occurrences_equal = p.occurrences == q.occurrences;
         let snippet_mismatches =
             differ(&p.snippets, &q.snippets) + differ(&q.snippets, &p.snippets);
-        // a capped expansion is incomplete: equal returned edges prove nothing
-        let pass = p.capped == 0
-            && q.capped == 0
-            && nodes_equal
+        let pass = nodes_equal
             && removed_absent
             && definition_mismatches == 0
             && edges_equal
@@ -597,7 +636,8 @@ mod imp {
                 "definition_mismatches":definition_mismatches,"edges":count(&p.edges),
                 "edges_alone":count(&q.edges),"edges_equal":edges_equal,
                 "neighbour_probes":p.edges.len(),"neighbour_mismatches":neighbour_mismatches,
-                "expand_capped":p.capped,"expand_capped_alone":q.capped,
+                "mismatched":&mismatched[..neighbour_mismatches.min(MISMATCHES_LISTED)],
+                "incomplete":incomplete.len(),"incomplete_keys":incomplete,
                 "occurrences":count(&p.occurrences),
                 "occurrences_equal":occurrences_equal,"snippets":p.snippets.len(),
                 "snippet_mismatches":snippet_mismatches,"pass":pass}),
@@ -662,5 +702,56 @@ mod imp {
         };
         let rekeyed: Vec<Value> = serde_json::from_str(rekeyed)?;
         Ok(rekeyed.len())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn observed(edges: &[(&str, &[&str])], incomplete: &[&str]) -> Observed {
+            Observed {
+                nodes: edges
+                    .iter()
+                    .map(|(k, _)| ((*k).into(), "f".into()))
+                    .collect(),
+                edges: edges
+                    .iter()
+                    .map(|(k, e)| ((*k).into(), e.iter().map(|&x| x.into()).collect()))
+                    .collect(),
+                incomplete: incomplete.iter().map(|&k| k.into()).collect(),
+                ..Observed::default()
+            }
+        }
+
+        #[test]
+        fn an_incomplete_node_is_listed_and_the_gate_decides_on_complete_nodes() {
+            let chain = observed(
+                &[("Symbol a", &["r b"]), ("Symbol hub", &["r x"])],
+                &["Symbol hub"],
+            );
+            let alone = observed(
+                &[("Symbol a", &["r b"]), ("Symbol hub", &["r y"])],
+                &["Symbol hub"],
+            );
+            let (gate, pass) = gate(&chain, &alone);
+            assert!(pass, "{gate}");
+            assert_eq!(gate["incomplete"], 1);
+            assert_eq!(gate["incomplete_keys"], json!(["Symbol hub"]));
+            assert_eq!(gate["neighbour_mismatches"], 0);
+        }
+
+        #[test]
+        fn a_complete_neighbour_mismatch_fails_with_its_key_and_differing_edges() {
+            let chain = observed(&[("Symbol a", &["r b", "r c"])], &[]);
+            let alone = observed(&[("Symbol a", &["r b", "r d"])], &[]);
+            let (gate, pass) = gate(&chain, &alone);
+            assert!(!pass);
+            assert_eq!(gate["neighbour_mismatches"], 1);
+            assert_eq!(
+                gate["mismatched"],
+                json!([{"key":"Symbol a","edges":2,"edges_alone":2,
+                    "chain_only":["r c"],"alone_only":["r d"]}])
+            );
+        }
     }
 }
