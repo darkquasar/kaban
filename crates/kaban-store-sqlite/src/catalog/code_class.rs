@@ -1526,9 +1526,10 @@ mod tests {
             .map(|k| meta[format!("import:{k}")].as_str().unwrap().to_owned())
     }
 
-    /// P = c3 (over c2 over c1) holds `old` labelled A and `x`; `x` gets a second, active
-    /// row; the sibling c4 relabels `old` B (its row now says B) and P replays live; then c5 replaces `old` by `new` labelled A and c6 by
-    /// `new` labelled B, both over P.
+    /// P = c3 (over c2 over the base c1, where `old` is labelled Z) holds `old` labelled A and
+    /// `x`; `x` gets a second, active row of a lower rid than P's; the sibling c4 relabels
+    /// `old` B (its row now says B) and P replays live; then c5 replaces `old` by `new`
+    /// labelled A and c6 by `new` labelled B, both over P.
     fn rekeyed_over_a_relabelled_parent(name: &str, folded: bool) {
         let dir =
             std::env::temp_dir().join(format!("kaban-code-rekey-{}-{name}", std::process::id()));
@@ -1548,7 +1549,10 @@ mod tests {
                 ],
             )
         };
-        import(&f.store, at(1, None, "old", "A")).unwrap();
+        // the base's `pad` row (a lower rid than `x`'s) becomes the competing row of `x`
+        let mut base = at(1, None, "old", "Z");
+        base.nodes.insert(1, described("pad", "pad", "Function", 2));
+        import(&f.store, base).unwrap();
         import(&f.store, at(2, Some(1), "old", "A")).unwrap();
         import(&f.store, at(3, Some(2), "old", "A")).unwrap();
         if folded {
@@ -1559,14 +1563,13 @@ mod tests {
         // (a raw connection: the store's writer refuses a commit it did not open)
         let raw = Connection::open(f.dir.0.join("kaban.db")).unwrap();
         crate::stamp::bind(&raw, &kaban_core::ActorId::default()).unwrap();
-        raw.execute_batch(&format!(
+        raw.execute_batch(
             "UPDATE node SET lifecycle = 'archived' WHERE dup_key = 'x';
-                 INSERT INTO node(id, kind, text, created_at, updated_at, workspace_id, props,
-                                  content_hash, dup_key)
-                 SELECT '{}', kind, text, created_at, updated_at, workspace_id, props,
-                        content_hash || '-sibling', dup_key FROM node WHERE dup_key = 'x';",
-            NodeId::new()
-        ))
+             UPDATE node SET (text, props, content_hash, dup_key) =
+                 (SELECT text, props, content_hash || '-sibling', dup_key FROM node
+                  WHERE dup_key = 'x')
+             WHERE dup_key = 'pad';",
+        )
         .unwrap();
         import(&f.store, at(4, Some(3), "old", "B")).unwrap();
         import(&f.store, at(3, Some(2), "old", "A")).unwrap();
