@@ -151,6 +151,8 @@ fn fields(node: &Node) -> Vec<(&str, Method, DictSource)> {
 }
 
 /// Build dictionary from workspace-scoped role methods only, gating every source before normalization.
+/// A symbol's aliases come from its latest imported row; [`build_dictionary_at`] is the head-checked
+/// build the ingest pipeline runs.
 ///
 /// # Errors
 /// Store read errors or an automaton construction failure (fixed content-free text).
@@ -159,6 +161,22 @@ pub fn build_dictionary(
     workspace: &WorkspaceId,
     policy: &Policy,
     cfg: &Gazetteer,
+) -> Result<Dictionary, crate::IngestError> {
+    build_dictionary_at(store, workspace, policy, cfg, None)
+}
+
+/// [`build_dictionary`] whose symbol aliases, with `head` set, come only from the symbols the
+/// head's code view holds, as `doctor` checks anchors (spec 11 T17 N2): a symbol removed or
+/// external at the head adds none, and none at all when no view resolves.
+///
+/// # Errors
+/// As [`build_dictionary`].
+pub fn build_dictionary_at(
+    store: &dyn GraphStore,
+    workspace: &WorkspaceId,
+    policy: &Policy,
+    cfg: &Gazetteer,
+    head: Option<&kaban_api::KabanApi>,
 ) -> Result<Dictionary, crate::IngestError> {
     let mut patterns: BTreeMap<String, BTreeMap<String, (NodeId, Method, String)>> =
         BTreeMap::new();
@@ -284,17 +302,40 @@ pub fn build_dictionary(
     if cfg.v4_symbols {
         // the imported `Symbol` row of each anchored key (spec 11 T16; TXT-04: the name's
         // parts come from the one identifier splitter)
+        let head = head.map(|api| api.resolve_current().ok());
         for (key, targets) in &symbols {
-            for symbol in store.find_dup_key(workspace.as_str(), key)? {
-                let text = |k: &str| symbol.props.get(k).and_then(serde_json::Value::as_str);
-                let external = symbol
-                    .props
-                    .get("external")
-                    .and_then(serde_json::Value::as_i64);
-                if symbol.kind != kaban_core::CodeKind::Symbol.stored() || external == Some(1) {
-                    continue;
-                }
-                let name = text("name").unwrap_or_default();
+            // (name, label, path) of each symbol the key names: the head view's one, else the
+            // latest rows'
+            let found: Vec<[Option<String>; 3]> = match &head {
+                Some(None) => Vec::new(),
+                Some(Some(resolved)) => match resolved.snapshot.symbol_unique(key) {
+                    Ok(Some(row)) => vec![[Some(row.name), Some(row.label), row.path]],
+                    _ => Vec::new(),
+                },
+                None => store
+                    .find_dup_key(workspace.as_str(), key)?
+                    .into_iter()
+                    .filter(|symbol| {
+                        symbol.kind == kaban_core::CodeKind::Symbol.stored()
+                            && symbol
+                                .props
+                                .get("external")
+                                .and_then(serde_json::Value::as_i64)
+                                != Some(1)
+                    })
+                    .map(|symbol| {
+                        ["name", "label", "path"].map(|k| {
+                            symbol
+                                .props
+                                .get(k)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                    })
+                    .collect(),
+            };
+            for [name, label, path] in &found {
+                let name = name.as_deref().unwrap_or_default();
                 // A generated phrase needs at least one distinctive part. The
                 // canonical name and other explicit aliases retain their usual policy.
                 let split_name = admitted(policy, name).and_then(|name| {
@@ -303,7 +344,7 @@ pub fn build_dictionary(
                         .then(|| parts.join(" "))
                 });
                 for target in targets {
-                    for raw in [Some(name), text("label"), text("path")]
+                    for raw in [Some(name), label.as_deref(), path.as_deref()]
                         .into_iter()
                         .flatten()
                     {

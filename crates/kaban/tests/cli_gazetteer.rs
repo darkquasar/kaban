@@ -32,7 +32,8 @@ fn import_symbol(
         roles: 0,
         occurrences: Vec::new(),
         snippet: None,
-        raw: None,
+        // an imported symbol carries its SCIP text, which the head view's key reads
+        raw: (kind == CodeKind::Symbol).then(|| key.to_owned()),
         language: None,
         is_test: false,
     };
@@ -351,4 +352,74 @@ fn split_symbol_alias_requires_a_distinctive_part_in_the_document_corpus() {
         hits.iter()
             .any(|hit| hit.target == symbol && hit.method == Method::Symbol)
     );
+}
+
+/// The ingest pipeline aliases a symbol only when the head's code view holds it (spec 11 T17
+/// N2, the membership `doctor` checks): a symbol an older import keeps but the head's view
+/// removed adds no alias, while the head's own symbol does.
+#[test]
+fn a_symbol_removed_at_the_head_adds_no_alias() {
+    use kaban_api::{ApiConfig, KabanApi};
+    use kaban_core::config::Gazetteer;
+    use kaban_core::{Actor, MemoryStore, NewNode, NodeId, RememberOutcome, WorkspaceId, WriteCtx};
+    use kaban_ingest::{build_dictionary_at, find_mentions};
+    use kaban_policy::Policy;
+    use kaban_store_sqlite::SqliteStore;
+    use std::sync::Arc;
+    const OLD: (&str, &str) = (
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "scip-go gomod m . Fs#CreateFile().",
+    );
+    const HEAD: (&str, &str) = (
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "scip-go gomod m . Fs#OpenFile().",
+    );
+
+    let scratch = Scratch::new("symbol-gazetteer", "head");
+    let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.home().join("keys")).unwrap());
+    import_symbol(&store, OLD.0, (OLD.1, "CreateFile", "Method", "memmap.go"));
+    import_symbol(&store, HEAD.0, (HEAD.1, "OpenFile", "Method", "memmap.go"));
+    let workspace = WorkspaceId::default();
+    let ctx = WriteCtx::new(workspace.clone(), Actor::Agent);
+    let anchor = |key: &str| {
+        let node = NewNode {
+            kind: "CodeRef".into(),
+            text: format!("Source anchor {key}"),
+            props: Some(serde_json::json!({ "symbol": key })),
+            ..Default::default()
+        };
+        match store.remember(node, &[], &ctx).unwrap() {
+            RememberOutcome::Created(n) | RememberOutcome::Existing { node: n, .. } => {
+                NodeId::parse(&n.id).unwrap()
+            }
+        }
+    };
+    let (removed, kept) = (anchor(OLD.1), anchor(HEAD.1));
+    let api = KabanApi::with_config(
+        store.clone(),
+        Policy::empty(),
+        store.signer(),
+        ApiConfig {
+            repo_root: Some(scratch.0.clone()),
+            ..Default::default()
+        },
+    )
+    .with_pinned_head(HEAD.0);
+    let dictionary = build_dictionary_at(
+        store.as_ref(),
+        &workspace,
+        &Policy::empty(),
+        &Gazetteer::default(),
+        Some(&api),
+    )
+    .unwrap();
+    let chunk = NodeId::new();
+    let targets = |text: &str| -> Vec<NodeId> {
+        find_mentions(&dictionary, &chunk, text)
+            .into_iter()
+            .map(|hit| hit.target)
+            .collect()
+    };
+    assert!(!targets("Call CreateFile").contains(&removed));
+    assert!(targets("Call OpenFile").contains(&kept));
 }
