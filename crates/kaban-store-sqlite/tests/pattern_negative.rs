@@ -128,6 +128,16 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "z".repeat(n)
         )
     };
+    let big_case_ordered = format!(
+        "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (CASE WHEN a.summary = '{}' THEN 1 END \
+         AS x ORDER BY {}))",
+        "z".repeat(16_000),
+        vec!["(x)"; 900].join(",")
+    );
+    let dollar = format!(
+        "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE true{} COLUMNS (a.summary AS x))",
+        " OR$1".repeat(2100)
+    );
     let cases = vec![
         // Scanner controls: the same words outside a pattern stay plain SQL.
         case(
@@ -624,6 +634,40 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
         case(
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) COLUMNS (count(*) > t.ms AS x))",
             Refused("COLUMNS"),
+        ),
+        // An outer node used as an EXISTS endpoint is a read of it beside the aggregate.
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS \
+             (CASE WHEN EXISTS { MATCH (a)-->() } THEN count(*) ELSE 0 END AS x))",
+            Refused("COLUMNS"),
+        ),
+        // A node bound inside the EXISTS is its own, not a read beside the aggregate.
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (t:ToolCall) COLUMNS \
+             (CASE WHEN EXISTS { MATCH (b)-->() WHERE b.summary = 'none' } THEN 1 \
+             ELSE count(*) END AS x))",
+            Rows(&["2"]),
+        ),
+        // Every copy of a projected CASE is charged: ORDER BY reads it once per term.
+        Case {
+            statement: big_case_ordered,
+            memory_bytes: Some(4 << 20),
+            outcome: Limit("memory_bytes"),
+        },
+        // `$` starts a parameter token: `OR$1` is two tokens toward the bound.
+        case(&dollar, Limit("pattern_tokens")),
+        // Administrative commands are refused by name, alone or after a valid prefix.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban SHOW USERS COLUMNS (1 AS x))",
+            Refused("SHOW"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) SHOW DATABASES COLUMNS (a.id AS x))",
+            Refused("SHOW"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban GRANT ROLE reader TO bob COLUMNS (1 AS x))",
+            Refused("GRANT"),
         ),
     ];
     let mut wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();

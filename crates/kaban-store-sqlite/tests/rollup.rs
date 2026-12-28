@@ -5,8 +5,8 @@ mod common;
 
 use common::{Scratch, ctx};
 use kaban_core::{
-    ForgetMode, IngestStore, MemoryStore, NewNode, NodeId, Op, SchemaStore, SqlValue, TypeDef,
-    WriteBatch,
+    ForgetMode, IngestStore, MemoryStore, NewNode, NodeId, Op, QueryLimits, SchemaStore, SqlValue,
+    Statement, TypeDef, ViewName, WriteBatch,
 };
 use kaban_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
@@ -534,20 +534,44 @@ fn redeclaration_rebuilds_grouped_and_ungrouped_totals_from_the_final_rows() {
         json!({"tool":"edit","ms":-1,"cost":-1e20}),
         json!({}),
     ];
+    let ids: Vec<NodeId> = rows.iter().map(|_| NodeId::new()).collect();
     store
         .apply_batch(
             WriteBatch::new(
                 kaban_core::WorkspaceId::default(),
-                rows.into_iter()
-                    .map(|p| upsert(&NodeId::new(), p))
-                    .collect(),
+                ids.iter().zip(rows).map(|(id, p)| upsert(id, p)).collect(),
             ),
             &ctx(),
         )
         .unwrap();
-    // A missing prior physical row is restored from the canonical node during redeclaration.
+    // The node, then its label view read by core field alone and by a declared column.
+    let membership = |id: &NodeId| -> Vec<SqlValue> {
+        [
+            format!("SELECT count(*) FROM nodes WHERE id = '{id}'"),
+            format!("SELECT count(*) FROM ToolCall WHERE id = '{id}'"),
+            format!("SELECT count(tool) FROM ToolCall WHERE id = '{id}'"),
+        ]
+        .into_iter()
+        .map(|sql| {
+            let statement = Statement {
+                view: ViewName::Main,
+                sql,
+                params: vec![],
+            };
+            let rows = reader
+                .query(&statement, &QueryLimits::default())
+                .unwrap()
+                .rows;
+            rows[0][0].clone()
+        })
+        .collect()
+    };
+    let (one, zero) = (SqlValue::Integer(1), SqlValue::Integer(0));
+    // A missing prior physical row is restored from the canonical node during redeclaration;
+    // until then the node stays a node but leaves its label's view.
     kaban_store_sqlite::catalog_testing::corrupt(&store, "DELETE FROM col_ToolCall WHERE ms=1")
         .unwrap();
+    assert_eq!(membership(&ids[1]), [one.clone(), zero.clone(), zero]);
     def.declaration.rollups = grouped.clone();
     for mut r in grouped {
         r.name.push_str("_total");
@@ -555,6 +579,7 @@ fn redeclaration_rebuilds_grouped_and_ungrouped_totals_from_the_final_rows() {
         def.declaration.rollups.push(r);
     }
     store.schema_extend(def.clone()).unwrap();
+    assert_eq!(membership(&ids[1]), [one.clone(), one.clone(), one]);
     let edit = [SqlValue::Text("edit".into())];
     for (key, suffix) in [(edit.as_slice(), ""), (&[][..], "_total")] {
         for (name, expected) in [

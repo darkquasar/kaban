@@ -64,7 +64,7 @@ const SEARCH: &[ColumnDef] = &[
 /// all of them (GRA-01, GRA-04); the optional `dir` (`out`, the default, `in` or `both`) picks
 /// the edges followed. Each reached node is one `kind = 'node'` row with its first depth; each
 /// edge met, back-edges included, is one `kind = 'edge'` row from `from_id` along `rel` to `id`
-/// in the edge's own direction (GRA-08). A cut reports `truncated`.
+/// in the edge's own direction (GRA-08). A cut reports `truncated`; a NULL `src` reaches nothing.
 const EXPAND: &[ColumnDef] = &[
     column("id", Text, false),
     column("depth", Integer, false),
@@ -796,7 +796,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 // NodeId arguments, looked up when the function reads them; `expand` called
                 // without its optional `dir` follows outgoing edges.
                 ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_)) => {}
-                ("dir", Value::Null) if name == "expand" => {}
+                // A NULL `src` (a pattern start an OPTIONAL MATCH left null) reaches nothing.
+                ("dir" | "src", Value::Null) if name == "expand" => {}
                 (argument, _) => return Err(refused(argument, "wrong argument type")),
             }
         }
@@ -827,7 +828,10 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         let names = std::mem::take(&mut a.names);
         let table = match name {
             "expand" | "closure" | "reverse_closure" | "time_window_expand" => {
-                let src = self.nodes(graph, a.text("src")?, "src", budget)?;
+                let src = match a.arguments.iter().find(|(argument, _)| *argument == "src") {
+                    Some((_, Value::Null)) => Vec::new(),
+                    _ => self.nodes(graph, a.text("src")?, "src", budget)?,
+                };
                 let reached = match name {
                     "expand" => g::expand(v, &src, rels, a.dir, caps, budget),
                     "reverse_closure" => g::reverse_closure(v, &src, rels, caps, budget),

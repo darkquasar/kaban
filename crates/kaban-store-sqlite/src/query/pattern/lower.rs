@@ -31,16 +31,19 @@ pub(super) fn lower(
     view: &ViewName,
     budget: &QueryBudget,
 ) -> Result<String> {
-    let parsed = open_cypher::parse(cypher).map_err(|e| {
-        if let Some(construct) = excluded(cypher) {
-            return refused(construct, "outside the pattern language");
+    let parsed = match open_cypher::parse(cypher) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            if let Some(construct) = excluded(cypher, budget)? {
+                return Err(refused(construct, "outside the pattern language"));
+            }
+            let reason = e
+                .diagnostics()
+                .first()
+                .map_or_else(|| "invalid pattern".to_owned(), |d| d.message.clone());
+            return Err(refused("pattern syntax", &reason));
         }
-        let reason = e
-            .diagnostics()
-            .first()
-            .map_or_else(|| "invalid pattern".to_owned(), |d| d.message.clone());
-        refused("pattern syntax", &reason)
-    })?;
+    };
     let [statement] = parsed.program.statements.as_slice() else {
         return Err(refused(
             "statements",
@@ -48,7 +51,8 @@ pub(super) fn lower(
         ));
     };
     let StatementKind::Query(query) = &statement.kind else {
-        return Err(refused("pattern syntax", "not a query"));
+        let construct = excluded(cypher, budget)?.unwrap_or("pattern syntax");
+        return Err(refused(construct, "not a query"));
     };
     if query.mode.is_some() {
         return Err(refused("EXPLAIN", "a pattern query has no execution mode"));
@@ -90,38 +94,47 @@ pub(super) fn lower(
 /// The first excluded clause keyword in `cypher`, read token by token as the clause scanner
 /// reads it (never inside a string, name or comment): it names a refusal the parser rejects
 /// before the lowering can.
-fn excluded(cypher: &str) -> Option<&'static str> {
-    const WORDS: [(&str, &str); 10] = [
+fn excluded(cypher: &str, budget: &QueryBudget) -> Result<Option<&'static str>> {
+    const WORDS: [(&str, &str); 16] = [
+        ("alter", "ALTER"),
         ("call", "CALL"),
         ("create", "CREATE"),
         ("delete", "DELETE"),
+        ("deny", "DENY"),
         ("detach", "DELETE"),
         ("drop", "DROP"),
         ("foreach", "FOREACH"),
+        ("grant", "GRANT"),
         ("load", "LOAD CSV"),
         ("merge", "MERGE"),
         ("remove", "REMOVE"),
+        ("revoke", "REVOKE"),
         ("set", "SET"),
+        ("show", "SHOW"),
+        ("terminate", "TERMINATE"),
     ];
     let b = cypher.as_bytes();
+    let mut poll = super::Poll::new(budget);
     let mut at = 0;
     while at < b.len() {
+        poll.tick()?;
         let blank = super::space(b, at);
         if blank > 0 {
             at += blank;
             continue;
         }
-        let next = super::cypher_token(b, at).ok()?;
+        // The clause scanner already read these tokens: none is unterminated.
+        let next = super::cypher_token(b, at, &mut poll)?;
         let token = &b[at..next];
         if let Some((_, construct)) = WORDS
             .iter()
             .find(|(word, _)| token.eq_ignore_ascii_case(word.as_bytes()))
         {
-            return Some(construct);
+            return Ok(Some(construct));
         }
         at = next;
     }
-    None
+    Ok(None)
 }
 
 /// One query of a UNION in a fresh scope: its clauses, then its `RETURN` as one subquery, the
@@ -222,9 +235,6 @@ enum Carry {
     Value(String),
 }
 
-/// A well-formed node id no node holds (version 7, time zero).
-const NO_NODE: &str = "00000000-0000-7000-8000-000000000000";
-
 /// The `expand` columns a [`Role::Path`] variable reads.
 const PATH_COLUMNS: [&str; 5] = ["id", "depth", "kind", "from_id", "rel"];
 
@@ -281,6 +291,9 @@ struct Lowering<'a> {
     /// Variable and property reads lowered so far, outside aggregate arguments: an item holding
     /// an aggregate reads none of its own.
     references: usize,
+    /// Inside an EXISTS: the sources bound outside it (the first `inherited`); only reads of
+    /// those count as [`Self::references`]. Every source outside an EXISTS.
+    inherited: usize,
 }
 
 fn text(v: &Value) -> Option<&str> {
@@ -312,13 +325,23 @@ impl<'a> Lowering<'a> {
             optional: false,
             aggregates: None,
             references: 0,
+            inherited: usize::MAX,
         })
+    }
+
+    /// Records a read of source `n` when it is bound outside the EXISTS being lowered.
+    fn read(&mut self, n: usize) {
+        if n < self.inherited {
+            self.references += 1;
+        }
     }
 
     /// The SQL view name of the model object `kind`/`declared`, and whether it is per-commit.
     fn object(&self, kind: &str, declared: &str) -> Result<Option<(String, bool)>> {
         let mut found: Option<(String, bool)> = None;
+        let mut poll = super::Poll::new(self.budget);
         for row in &self.model.rows {
+            poll.tick()?;
             if row.first().and_then(text) != Some(kind)
                 || row.get(2).and_then(text) != Some(declared)
             {
@@ -340,15 +363,19 @@ impl<'a> Lowering<'a> {
     }
 
     /// The SQL column of `column` on the model object `kind`/`declared`.
-    fn column(&self, kind: &str, declared: &str, column: &str) -> Option<String> {
-        self.model.rows.iter().find_map(|row| {
-            (row.first().and_then(text) == Some(kind)
+    fn column(&self, kind: &str, declared: &str, column: &str) -> Result<Option<String>> {
+        let mut poll = super::Poll::new(self.budget);
+        for row in &self.model.rows {
+            poll.tick()?;
+            if row.first().and_then(text) == Some(kind)
                 && row.get(2).and_then(text) == Some(declared)
                 && row.get(6).and_then(text) == Some("column")
-                && row.get(4).and_then(text) == Some(column))
-            .then(|| row.get(5).and_then(text).map(str::to_owned))
-            .flatten()
-        })
+                && row.get(4).and_then(text) == Some(column)
+            {
+                return Ok(row.get(5).and_then(text).map(str::to_owned));
+            }
+        }
+        Ok(None)
     }
 
     fn push(&mut self, role: Role, view: &str, object: (&'static str, String)) -> usize {
@@ -378,7 +405,11 @@ impl<'a> Lowering<'a> {
             return Err(refused(var, "a value, not a node or relationship"));
         }
         match self.vars.get(var) {
-            Some(&n) if self.sources[n].role == role && role == Role::Node => Ok(Some(n)),
+            Some(&n) if self.sources[n].role == role && role == Role::Node => {
+                // An endpoint bound before reads it, as an EXISTS endpoint reads its outer node.
+                self.read(n);
+                Ok(Some(n))
+            }
             Some(_) => Err(refused(var, "a variable bound twice")),
             None => Ok(None),
         }
@@ -734,14 +765,17 @@ impl<'a> Lowering<'a> {
     ) -> Result<usize> {
         let rels = if types.is_empty() {
             let main = matches!(self.view, ViewName::Main);
-            let visible: BTreeSet<&str> = self
-                .model
-                .rows
-                .iter()
-                .filter(|row| row.first().and_then(text) == Some("rel"))
-                .filter(|row| !(main && matches!(row.get(7), Some(Value::Integer(1)))))
-                .filter_map(|row| row.get(2).and_then(text))
-                .collect();
+            let mut poll = super::Poll::new(self.budget);
+            let mut visible = BTreeSet::new();
+            for row in &self.model.rows {
+                poll.tick()?;
+                if row.first().and_then(text) == Some("rel")
+                    && !(main && matches!(row.get(7), Some(Value::Integer(1))))
+                    && let Some(rel) = row.get(2).and_then(text)
+                {
+                    visible.insert(rel);
+                }
+            }
             visible.into_iter().collect::<Vec<_>>().join(",")
         } else {
             types.join(",")
@@ -753,9 +787,10 @@ impl<'a> Lowering<'a> {
             _ => return Err(refused("relationship direction", "not supported")),
         };
         let l = self.sources[left].alias.clone();
-        // A start an OPTIONAL MATCH left null reads as a node no store holds: no rows.
+        // A start an OPTIONAL MATCH left null reaches nothing: `expand` reads a NULL `src` as no
+        // node at all.
         let call = format!(
-            "main.expand(coalesce({l}.\"id\", '{NO_NODE}'), {}, {upper}, {ROW_CEILING}, '{dir}')",
+            "main.expand({l}.\"id\", {}, {upper}, {ROW_CEILING}, '{dir}')",
             literal(&rels)
         );
         let n = self.push(Role::Path, "", ("view", "expand".to_owned()));
@@ -822,14 +857,14 @@ impl<'a> Lowering<'a> {
             return Ok(format!("{}.{}", self.sources[n].alias, identifier(key)));
         }
         let (kind, declared) = &self.sources[n].object;
-        if let Some(column) = self.column(kind, declared, key) {
+        if let Some(column) = self.column(kind, declared, key)? {
             return Ok(format!("{}.{}", self.sources[n].alias, identifier(&column)));
         }
         let core = match self.sources[n].role {
             Role::Node | Role::Scope => "nodes",
             Role::Edge | Role::Path => "edges",
         };
-        let Some(column) = self.column("view", core, key) else {
+        let Some(column) = self.column("view", core, key)? else {
             return Err(refused(key, "unknown property"));
         };
         // `c<n>` joins the core row of source `g<n>`.
@@ -895,12 +930,15 @@ impl<'a> Lowering<'a> {
             },
             ExprKind::Variable(v) => {
                 let var = name(v)?;
-                self.references += 1;
-                if let Some(value) = self.values.get(var) {
-                    return Ok(value.clone());
+                if let Some(len) = self.values.get(var).map(String::len) {
+                    self.references += 1;
+                    // A projected value may be long (a CASE): each copy is charged first.
+                    charge(&mut self.lease, len as u64)?;
+                    return Ok(self.values[var].clone());
                 }
                 match self.vars.get(var) {
                     Some(&n) if self.sources[n].role == Role::Node => {
+                        self.read(n);
                         format!("{}.\"id\"", self.sources[n].alias)
                     }
                     Some(_) => {
@@ -917,7 +955,7 @@ impl<'a> Lowering<'a> {
                 let Some(&n) = self.vars.get(var) else {
                     return Err(refused(var, "unknown variable"));
                 };
-                self.references += 1;
+                self.read(n);
                 self.property(n, name(key)?)?
             }
             ExprKind::Parenthesized(inner) => sub(inner, self)?,
@@ -1088,6 +1126,8 @@ impl<'a> Lowering<'a> {
             _ => return Err(refused(function, "takes one argument")),
         };
         self.aggregates = Some(true);
+        // `collect` copies its argument twice.
+        charge(&mut self.lease, 2 * argument.len() as u64 + 64)?;
         Ok(match sql {
             "json_group_array" => format!(
                 "json_group_array({distinct}{argument}) FILTER (WHERE {argument} IS NOT NULL)"
@@ -1181,6 +1221,7 @@ impl<'a> Lowering<'a> {
     /// inside the correlated subquery.
     fn exists(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<String> {
         let mut child = Lowering::new(self.model, self.view, self.budget)?;
+        child.inherited = self.inherited.min(self.sources.len());
         // The child renders no outer source: it copies only their bindings, charged first,
         // never their SQL.
         let names = self.vars.keys().chain(self.values.keys());
@@ -1326,6 +1367,8 @@ impl<'a> Lowering<'a> {
             // Only a WITH item carries a node (`variable` is none in COLUMNS); `expr` refused a
             // relationship variable: it is read by its properties.
             let node = variable.and_then(|v| self.vars.get(v)).copied();
+            // The value is copied for ORDER BY and into its item.
+            charge(&mut self.lease, (2 * value.len() + column.len()) as u64 + 8)?;
             projected.push((out.to_owned(), value.clone(), node));
             carried.push(match node {
                 Some(n) => {
@@ -1381,6 +1424,8 @@ impl<'a> Lowering<'a> {
                     Some(NullOrder::Last) => " NULLS LAST",
                     Some(_) => return Err(refused("null order", "NULLS FIRST or NULLS LAST")),
                 };
+                // Copied into its term, then into the joined ORDER BY.
+                charge(&mut self.lease, 2 * term.len() as u64 + 32)?;
                 terms.push(format!("{term}{direction}{nulls}"));
             }
             let _ = write!(tail, " ORDER BY {}", terms.join(", "));
@@ -1399,6 +1444,8 @@ impl<'a> Lowering<'a> {
             (None, Some(s)) => _ = write!(tail, " LIMIT -1 OFFSET {s}"),
             (None, None) => {}
         }
+        let size = items.iter().map(|i| i.len() + 2).sum::<usize>() + 16;
+        charge(&mut self.lease, size as u64)?;
         let head = format!("(SELECT {distinct}{}", items.join(", "));
         let sql = self.render(head, &tail)?;
         Ok((sql, carried))
@@ -1422,7 +1469,8 @@ impl<'a> Lowering<'a> {
     /// the branch, and a row taking that source but not all of the rest is dropped, so it
     /// matches whole or leaves every variable of it null. Its filters are copied twice.
     fn render(&mut self, head: String, tail: &str) -> Result<String> {
-        charge(&mut self.lease, head.len() as u64)?;
+        let size = head.len() + self.filters.iter().map(String::len).sum::<usize>();
+        charge(&mut self.lease, size as u64)?;
         let mut filters = self.filters.clone();
         for branch in &self.branches {
             let sources = &self.sources[branch.first..branch.end];
@@ -1450,6 +1498,11 @@ impl<'a> Lowering<'a> {
         let mut sql = head;
         let mut first = true;
         for (i, s) in self.sources.iter().enumerate() {
+            // The source's view (a WITH scope's whole text) and its conditions are copied into
+            // the piece: charged before they are copied, the rest of the piece after.
+            let copied =
+                s.view.len() + s.alias.len() + 2 * s.on.iter().map(String::len).sum::<usize>();
+            charge(&mut self.lease, copied as u64)?;
             let mut on = s.on.clone();
             let keyword = match s.join {
                 Join::Outer => continue,
@@ -1482,16 +1535,19 @@ impl<'a> Lowering<'a> {
                 };
                 let _ = write!(piece, " {keyword} {core} ON {on}");
             }
-            charge(&mut self.lease, piece.len() as u64)?;
+            charge(&mut self.lease, piece.len().saturating_sub(copied) as u64)?;
             sql.push_str(&piece);
         }
+        // The filters are joined, then copied with the tail into the last piece.
+        let copied = 2 * filters.iter().map(|f| f.len() + 5).sum::<usize>() + tail.len() + 8;
+        charge(&mut self.lease, copied as u64)?;
         let mut piece = String::new();
         if !filters.is_empty() {
             let _ = write!(piece, " WHERE {}", filters.join(" AND "));
         }
         piece.push_str(tail);
         piece.push(')');
-        charge(&mut self.lease, piece.len() as u64)?;
+        charge(&mut self.lease, piece.len().saturating_sub(copied) as u64)?;
         sql.push_str(&piece);
         Ok(sql)
     }

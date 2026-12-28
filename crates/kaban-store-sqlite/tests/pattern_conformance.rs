@@ -679,6 +679,53 @@ fn class_b_traversal_patterns_return_the_rows_of_hand_written_sql() {
     check(&traversal_store(&scratch), &ViewName::Main, TRAVERSAL);
 }
 
+/// A traversal from a start an OPTIONAL MATCH left null reaches nothing, even when a node holds
+/// the all-zero version 7 id.
+#[test]
+fn a_traversal_from_a_null_start_reaches_no_stored_node() {
+    use kaban_core::{IngestStore, NewNode, NodeId, Op, WorkspaceId, WriteBatch};
+    let scratch = Scratch::new("pattern", "null-start");
+    let store = kaban_store_sqlite::SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let node = |id: &NodeId, summary: &str| Op::UpsertNode {
+        id: id.clone(),
+        node: NewNode {
+            kind: "Entity".into(),
+            text: format!("the {summary} node"),
+            summary: Some(summary.into()),
+            ..Default::default()
+        },
+    };
+    let zero = NodeId::parse("00000000-0000-7000-8000-000000000000").unwrap();
+    let (leak, lone) = (NodeId::new(), NodeId::new());
+    let ops = vec![
+        node(&zero, "zero"),
+        node(&leak, "leak"),
+        node(&lone, "lone"),
+        Op::UpsertEdge {
+            src: zero,
+            dst: leak,
+            rel: "RELATES_TO".into(),
+            props: None,
+        },
+    ];
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &common::ctx())
+        .unwrap();
+    let cases = [Case {
+        name: "a null start reaches nothing",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a {summary: 'lone'}) \
+                      OPTIONAL MATCH (a)-[:RELATES_TO]->(b) \
+                      OPTIONAL MATCH (b)-[:RELATES_TO*1..2]->(c) \
+                      COLUMNS (a.summary AS a, c.summary AS c))",
+        hand_sql: "SELECT s.summary, (SELECT d.summary FROM RELATES_TO r, \
+                   expand(r.dst, 'RELATES_TO', 2, 1500) x JOIN nodes d ON d.id = x.id \
+                   WHERE r.src = s.id) FROM nodes s WHERE s.summary = 'lone'",
+        params: &[],
+        expected: &[&["lone", "-"]],
+    }];
+    check(&store, &ViewName::Main, &cases);
+}
+
 /// One-step hops over a per-commit relationship read the `code@` view's graph through `expand`.
 #[cfg(feature = "failpoints")]
 #[test]

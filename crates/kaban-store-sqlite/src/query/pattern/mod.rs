@@ -21,6 +21,29 @@ const MAX_DEPTH: u64 = 64;
 const MAX_TOKENS: u64 = 4096;
 /// Bytes reserved per body byte before parsing: the token stream and the owned syntax tree.
 const PARSE_FACTOR: u64 = 64;
+/// Scanner steps between two budget polls.
+const POLL_STEPS: u32 = 4096;
+
+/// The budget the scanners poll every [`POLL_STEPS`] steps, so that cancellation and the deadline
+/// stop a long run of whitespace, a long comment or a long string while it is read.
+struct Poll<'b> {
+    budget: &'b QueryBudget,
+    steps: u32,
+}
+
+impl<'b> Poll<'b> {
+    fn new(budget: &'b QueryBudget) -> Self {
+        Self { budget, steps: 0 }
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(POLL_STEPS) {
+            self.budget.check()?;
+        }
+        Ok(())
+    }
+}
 
 /// `sql` with every pattern clause replaced by its lowered subquery, borrowed when it holds
 /// none, and the lease on the rewritten text's memory, which the caller holds while SQLite
@@ -43,7 +66,7 @@ pub(super) fn rewrite<'s>(
             && let Some(open) = sql_paren(bytes, next)
         {
             budget.check()?;
-            let clause = Clause::scan(sql, open)?;
+            let clause = Clause::scan(sql, open, &mut Poll::new(budget))?;
             let _parse =
                 budget.reserve(((clause.end - open) as u64).saturating_mul(PARSE_FACTOR))?;
             let cypher = format!(
@@ -118,7 +141,7 @@ struct Clause {
 impl Clause {
     /// Splits the clause whose `(` is at `open` with Cypher's lexical rules, bounding its
     /// bracket depth and token count before anything is parsed.
-    fn scan(sql: &str, open: usize) -> Result<Self> {
+    fn scan(sql: &str, open: usize, poll: &mut Poll<'_>) -> Result<Self> {
         let b = sql.as_bytes();
         // The open brackets inside the clause's own `(`, innermost last.
         let mut open_brackets = Vec::new();
@@ -129,6 +152,7 @@ impl Clause {
         let mut items_end = None;
         let mut at = open + 1;
         loop {
+            poll.tick()?;
             let Some(&c) = b.get(at) else {
                 return Err(refused("GRAPH_TABLE", "unbalanced brackets"));
             };
@@ -142,7 +166,7 @@ impl Clause {
                 return Err(limit("pattern_tokens", MAX_TOKENS + 1));
             }
             let start = at;
-            at = cypher_token(b, at)?;
+            at = cypher_token(b, at, poll)?;
             if comment(&b[start..at]) {
                 continue;
             }
@@ -201,7 +225,7 @@ impl Clause {
                 _ if open_brackets.is_empty()
                     && columns.is_none()
                     && b[start..at].eq_ignore_ascii_case(b"columns")
-                    && next_significant(b, at)? == Some(b'(') =>
+                    && next_significant(b, at, poll)? == Some(b'(') =>
                 {
                     columns = Some(start);
                 }
@@ -232,21 +256,24 @@ fn comment(token: &[u8]) -> bool {
     matches!(token, [b'/', b'/' | b'*', ..])
 }
 
-/// The end of the Cypher token at `at`: a word, a string, an escaped name, a comment, or one
-/// byte, as the pinned parser's lexer reads them. Strings and names escape with a backslash or
-/// a doubled delimiter, a `//` comment ends at CR or LF, and block comments nest.
-fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
+/// The end of the Cypher token at `at`: a word, a parameter, a string, an escaped name, a
+/// comment, or one byte, as the pinned parser's lexer reads them. A `$` starts a parameter,
+/// never continues a word; strings and names escape with a backslash or a doubled delimiter,
+/// a `//` comment ends at CR or LF, and block comments nest.
+fn cypher_token(b: &[u8], at: usize, poll: &mut Poll<'_>) -> Result<usize> {
     let unterminated = || refused("GRAPH_TABLE", "unterminated string, name or comment");
     let mut i = at + 1;
     Ok(match b[at] {
         c if word_byte(c) => {
-            let mut end = at;
-            while b.get(end).is_some_and(|c| word_byte(*c)) && space(b, end) == 0 {
+            let mut end = at + 1;
+            while b.get(end).is_some_and(|c| word_byte(*c) && *c != b'$') && space(b, end) == 0 {
+                poll.tick()?;
                 end += 1;
             }
             end
         }
         q @ (b'\'' | b'"' | b'`') => loop {
+            poll.tick()?;
             match (b.get(i), b.get(i + 1)) {
                 (None, _) => return Err(unterminated()),
                 (Some(b'\\'), _) => i += 2,
@@ -255,14 +282,18 @@ fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
                 _ => i += 1,
             }
         },
-        b'/' if b.get(i) == Some(&b'/') => b[i..]
-            .iter()
-            .position(|c| matches!(c, b'\r' | b'\n'))
-            .map_or(b.len(), |n| i + n),
+        b'/' if b.get(i) == Some(&b'/') => {
+            while b.get(i).is_some_and(|c| !matches!(c, b'\r' | b'\n')) {
+                poll.tick()?;
+                i += 1;
+            }
+            i
+        }
         b'/' if b.get(i) == Some(&b'*') => {
             let mut depth = 1_u32;
             i += 1;
             loop {
+                poll.tick()?;
                 match (b.get(i), b.get(i + 1)) {
                     (None, _) | (_, None) => return Err(unterminated()),
                     (Some(b'/'), Some(b'*')) => {
@@ -285,14 +316,15 @@ fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
 }
 
 /// The first byte after `at` that is neither whitespace nor inside a Cypher comment.
-fn next_significant(b: &[u8], mut at: usize) -> Result<Option<u8>> {
+fn next_significant(b: &[u8], mut at: usize, poll: &mut Poll<'_>) -> Result<Option<u8>> {
     while let Some(&c) = b.get(at) {
+        poll.tick()?;
         let blank = space(b, at);
         if blank > 0 {
             at += blank;
             continue;
         }
-        let end = cypher_token(b, at)?;
+        let end = cypher_token(b, at, poll)?;
         if !comment(&b[at..end]) {
             return Ok(Some(c));
         }
