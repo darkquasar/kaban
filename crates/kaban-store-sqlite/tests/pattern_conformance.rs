@@ -90,6 +90,13 @@ const PATHS: &[Case] = &[
         expected: &[&["sed", "sed call"]],
     },
     Case {
+        name: "a label with declared columns is read through core fields alone",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:ToolCall) COLUMNS (a.summary AS x))",
+        hand_sql: "SELECT n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id",
+        params: &[],
+        expected: &[&["grep call"], &["sed call"]],
+    },
+    Case {
         name: "a typed one-step edge joins its relationship view",
         pattern_sql: "SELECT a, b FROM GRAPH_TABLE(kaban MATCH (a)-[:RELATES_TO]->(b) \
                       COLUMNS (a.summary AS a, b.summary AS b))",
@@ -1054,4 +1061,108 @@ const FUNCTIONS: &[Case] = &[
 fn class_e_function_calls_return_the_rows_of_hand_written_sql() {
     let scratch = Scratch::new("pattern", "functions");
     check(&pattern_store(&scratch), &ViewName::Main, FUNCTIONS);
+}
+
+/// A declared label's view reads its column table for the label's own rows, archived ones
+/// included, with the multiplicities of a query that also reads a declared column; the column
+/// table itself stays private however it is spelled.
+#[test]
+fn a_declared_label_reads_core_fields_alone_and_its_column_table_stays_private() {
+    use kaban_core::{ForgetMode, SchemaStore, TypeDef};
+    let scratch = Scratch::new("pattern", "label-core");
+    let store = pattern_store(&scratch);
+    let view = ViewName::Main;
+    let sed = rows(
+        &store,
+        &view,
+        "SELECT id FROM nodes WHERE summary = 'sed call'",
+        &[],
+    )
+    .unwrap();
+    store
+        .forget(
+            &common::nid(&sed[0][0]),
+            ForgetMode::Archive,
+            &common::ctx(),
+        )
+        .unwrap();
+    let calls = vec![vec!["grep call".to_owned()], vec!["sed call".to_owned()]];
+    for (sql, oracle) in [
+        (
+            "SELECT n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id",
+            "SELECT n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id WHERE t.tool IS t.tool",
+        ),
+        (
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:ToolCall) COLUMNS (a.summary AS x))",
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a:ToolCall) WHERE a.tool = a.tool \
+             COLUMNS (a.summary AS x))",
+        ),
+    ] {
+        assert_eq!(rows(&store, &view, oracle, &[]).unwrap(), calls, "{oracle}");
+        let got = rows(&store, &view, sql, &[]).map_err(|e| format!("{e:?}"));
+        assert_eq!(got, Ok(calls.clone()), "{sql}");
+    }
+    let two = vec![vec!["2".to_owned()]];
+    assert_eq!(
+        rows(&store, &view, "SELECT count(tool) FROM ToolCall", &[]).unwrap(),
+        two
+    );
+    let count = rows(&store, &view, "SELECT count(*) FROM ToolCall", &[]);
+    assert_eq!(count.map_err(|e| format!("{e:?}")), Ok(two));
+
+    // A bound id and a selective indexed column each reach their rows by index.
+    store
+        .schema_extend(
+            serde_json::from_value::<TypeDef>(serde_json::json!({"kind": "label",
+                "name": "Probe", "description": "A probe",
+                "columns": [{"name": "tag", "ty": "text", "indexed": true}]}))
+            .unwrap(),
+        )
+        .unwrap();
+    for (sql, param) in [
+        (
+            "SELECT n.summary FROM ToolCall t JOIN nodes n ON n.id = t.id WHERE t.id = ?1",
+            sed[0][0].as_str(),
+        ),
+        ("SELECT p.id FROM Probe p WHERE p.tag = ?1", "rare"),
+    ] {
+        let plan = rows(
+            &store,
+            &view,
+            &format!("EXPLAIN QUERY PLAN {sql}"),
+            &[param],
+        )
+        .unwrap();
+        let loops: Vec<&String> = plan
+            .iter()
+            .flatten()
+            .filter(|d| d.starts_with("SCAN ") || d.starts_with("SEARCH "))
+            .collect();
+        assert!(
+            !loops.is_empty() && loops.iter().all(|d| d.starts_with("SEARCH ")),
+            "{sql}: {plan:?}"
+        );
+    }
+
+    for sql in [
+        "SELECT count(*) FROM col_ToolCall",
+        "SELECT count(*) FROM main.col_ToolCall",
+        "SELECT count(*) FROM \"COL_toolcall\"",
+        "SELECT count(*) FROM main.\"Col_ToolCall\"",
+        "SELECT count(_active) FROM col_ToolCall",
+        "SELECT count(*) FROM col_ToolCall c WHERE c._active IS c._active",
+        "SELECT count(*) FROM col_ToolCall AS t",
+        "WITH x AS (SELECT * FROM main.col_ToolCall) SELECT count(*) FROM x",
+        "WITH x AS (SELECT _active FROM col_ToolCall) SELECT count(*) FROM x",
+        "WITH col_ToolCall AS (SELECT 1 AS a) SELECT count(*) FROM col_ToolCall",
+        "WITH col_ToolCall AS (SELECT * FROM main.col_ToolCall) SELECT count(*) FROM col_ToolCall",
+    ] {
+        assert!(
+            matches!(
+                rows(&store, &view, sql, &[]),
+                Err(StoreError::QueryRefused { .. })
+            ),
+            "{sql}"
+        );
+    }
 }

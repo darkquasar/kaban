@@ -374,9 +374,16 @@ impl Model {
         let mut allow = reads(&[("node", &["id", "kind", "lifecycle"])]);
         if !d.columns.is_empty() {
             let table = format!("col_{}", d.name);
-            let _ = write!(from, " JOIN main.{} c ON c.rid=n.rid", identifier(&table));
+            // SQLite's view flattening drops the read of the rowid alias `rid`, which leaves
+            // an unnamed read of the column table when no declared column is selected. The
+            // always-true self-comparison keeps one named read of an ordinary column.
+            let _ = write!(
+                from,
+                " JOIN main.{} c ON c.rid=n.rid AND c._active IS c._active",
+                identifier(&table)
+            );
             allow.entry("node".into()).or_default().insert("rid".into());
-            let mut cols = BTreeSet::from(["rid".to_owned()]);
+            let mut cols = BTreeSet::from(["rid".to_owned(), "_active".to_owned()]);
             extend_fields(
                 &mut fields,
                 d.columns
