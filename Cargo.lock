@@ -1516,7 +1516,6 @@ dependencies = [
  "kaban-core",
  "nix 0.29.0",
  "proptest",
- "rusqlite",
  "rustix",
  "serde_json",
  "sha2 0.10.9",
