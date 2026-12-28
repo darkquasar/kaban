@@ -570,7 +570,7 @@ fn a_symbol_renamed_away_in_the_imported_code_is_listed_stale() {
         roles: 0,
         occurrences: Vec::new(),
         snippet: None,
-        raw: None,
+        raw: (kind == CodeKind::Symbol).then(|| key.to_owned()),
         language: None,
         is_test: false,
     };
@@ -595,7 +595,9 @@ fn a_symbol_renamed_away_in_the_imported_code_is_listed_stale() {
     assert_eq!(listed["ok"], true, "a stale anchor is a fact: {listed}");
     assert_eq!(
         listed["detail"],
-        format!("n: 1; anchors: {renamed} code: symbol_missing symbol: {RENAMED}"),
+        format!(
+            "n: 1; snapshot: {head}; anchors: {renamed} code: snapshot_mismatch symbol: {RENAMED}"
+        ),
         "{listed}"
     );
     assert!(!listed["detail"].as_str().unwrap().contains(&intact));
