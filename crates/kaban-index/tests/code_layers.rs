@@ -758,7 +758,8 @@ fn view_keys_sit_outside_value_bytes_a_shared_file_key_finds_the_viewed_row_and_
     let p = s.open();
     let commits = commits();
     import(&p, commits[0].clone()).unwrap();
-    // a second file row of the same path: the next import keeps it, not the first one
+    // a second file row of the same path, in no view: the next import keeps the parent's row
+    // (a lookup must answer with the row the view holds)
     let write = WriteCtx::new(WorkspaceId::default(), Actor::Agent);
     p.remember(
         NewNode {

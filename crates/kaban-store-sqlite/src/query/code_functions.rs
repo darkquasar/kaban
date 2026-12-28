@@ -224,11 +224,20 @@ pub(super) fn rows<'v>(
             }
             if enclosing {
                 // a span holding another candidate's is its parent: dropped (kept rows keep
-                // their order); the comparisons poll the budget, one candidate at a time
+                // their order); the comparisons poll the budget every POLL_EVERY of them
                 let mut kept = 0;
                 for (i, s) in spans.iter().enumerate() {
-                    budget.check()?;
-                    if !spans.iter().any(|o| o != s && holds(*s, *o)) {
+                    let mut parent = false;
+                    for (j, o) in spans.iter().enumerate() {
+                        if j % POLL_EVERY == 0 {
+                            budget.check()?;
+                        }
+                        if o != s && holds(*s, *o) {
+                            parent = true;
+                            break;
+                        }
+                    }
+                    if !parent {
                         out.swap(kept, i);
                         kept += 1;
                     }
@@ -331,6 +340,9 @@ fn touches(r: CodeRange, from: i64, to: i64) -> bool {
     from <= to
         && last.is_some_and(|last| last >= r.sl && i64::from(r.sl) <= to && i64::from(last) >= from)
 }
+
+/// How many span comparisons run between two budget polls.
+const POLL_EVERY: usize = 1024;
 
 /// Whether the range `outer` holds `inner` (positions compared as (line, column)).
 fn holds(outer: CodeRange, inner: CodeRange) -> bool {
