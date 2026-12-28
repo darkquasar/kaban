@@ -1017,6 +1017,10 @@ impl SqliteStore {
     pub(crate) fn edge_rule(conn: &Connection, rel: &str, skind: &str, dkind: &str) -> Result<()> {
         let def =
             Self::rel_def(conn, rel)?.ok_or_else(|| StoreError::UnknownRel(rel.to_string()))?;
+        // a per-commit relation exists only in code views (spec 11 T16): never a row edge
+        if def.declaration.per_commit {
+            return Err(crate::catalog::code_class::CodeRefused::PerCommitRel.into());
+        }
         // the declared endpoints, enforced as data for every rel (E1.8, E1.7 R1). Judged here,
         // in the one transactional edge write, so `link`, the inline links of `remember` and
         // every other producer agree (E1.7a RE2-8); both endpoints are already known to be the
