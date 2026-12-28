@@ -91,11 +91,12 @@ otherwise the run is `multi_language_not_in_this_release`.
   `grammar_skipped_row`, `isolation_none`, `partial`, `toolchain_root_refused`,
   `coverage_invalid` (the producer's coverage sidecar was malformed: no `coverage:*`
   row is imported rather than a wrong figure).
-- Importing a commit that is already imported writes nothing and exits `0`; `counts`
-  and `languages` then report the stored layer, not this run.
-- The import reserves its whole memory need up front against
-  `catalog.maintenance_memory_mib` (default 1,024, at most half the physical memory) and
-  fails before it copies anything when the need is larger (`import_failed`, exit 5).
+- Importing a commit that is already imported writes nothing and exits `0` with
+  `class: already_indexed`; `counts`, `languages`, `policy_scan`, `isolation` and
+  `resources` then report the stored layer, not this run.
+- The import reserves memory against `catalog.maintenance_memory_mib` (default 1,024, at
+  most half the physical memory) by row lifetime and imports nothing when a reservation
+  does not fit (`import_failed`, exit 5).
   A repository of about 500,000 Go lines needs more than the default; raise the value
   (`catalog: {maintenance_memory_mib: N}` in `config.yaml`).
 
@@ -152,7 +153,7 @@ to start them when its own process inherited an open file descriptor without
 close it in the caller`. Close the descriptor for the child only:
 
 ```bash
-scripts/dev/cargo-slot.sh bash -c 'kaban-index index --repo "$PWD" 9>&-'
+scripts/dev/cargo-slot.sh bash -c 'kaban-index index --db kaban.db --repo "$PWD" 9>&-'
 ```
 
 ## Files on disk
