@@ -1400,6 +1400,21 @@ fn policy_scan_off_by_default_publishes_a_meta_hit_untouched() {
     );
     assert_eq!(meta["policy_version"], "off");
     assert_eq!(meta["counts:policy_redacted_meta"], "0", "nothing counted");
+    // a replay of the live commit writes nothing and reports the stored layer, not its run
+    let two_files = fakes_dir.join("two-files.scip");
+    fs::write(
+        &two_files,
+        scip_bytes(&format!("file://{}", repo.display()), "scip-go", Some("y")),
+    )
+    .unwrap();
+    let replay = copying_indexer_named(&fakes_dir, "scip-go-two", &two_files);
+    let out = index(
+        &home,
+        &repo,
+        &["--indexer", &indexer_arg(&replay), "--isolation", "off"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["counts"]["files"], 1, "{}", json(&out));
 }
 
 // ---------------------------------------------------------------------------------------------

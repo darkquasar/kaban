@@ -220,7 +220,7 @@ impl SqliteStore {
                         StoreError::from(crate::catalog::code_class::CodeRefused::NoContainer)
                     })?;
                     let tenant = self.tenant(ws);
-                    crate::catalog::code_class::CodeClass::import(
+                    report.code_replay_meta = crate::catalog::code_class::CodeClass::import(
                         &self.catalog,
                         db,
                         txn,

@@ -409,8 +409,8 @@ impl CodeClass {
     /// (keyed by kind and stable key), then publish `code@<commit>` over the parent's live view,
     /// leaving the parent's chain as it was, with the input's meta stored for the view. A
     /// commit whose view is live is a no-op (no row is written: a replay never moves a row
-    /// back); one marked `needs_reimport` is published afresh. A live view or parent of an
-    /// older fact format is refused ([`current_facts`]).
+    /// back) that returns the view's stored meta; one marked `needs_reimport` is published
+    /// afresh. A live view or parent of an older fact format is refused ([`current_facts`]).
     ///
     /// # Errors
     /// [`CodeRefused`] by name; the upsert's, the budget's, the container's and SQLite's errors.
@@ -422,7 +422,7 @@ impl CodeClass {
         input: &CodeLayerInput,
         upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode, &QueryBudget) -> Result<i64>,
         hold: Option<Arc<MaintenanceHold>>,
-    ) -> Result<()> {
+    ) -> Result<Option<BTreeMap<String, String>>> {
         if catalog.container.is_none() {
             return Err(CodeRefused::NoContainer.into());
         }
@@ -442,7 +442,8 @@ impl CodeClass {
         bind_repository(txn.conn(), &input.repo)?;
         let view = ViewName::Code(input.commit.clone());
         if view_state(txn.conn(), &view)?.as_deref() == Some("live") {
-            return current_facts(txn.conn(), &view);
+            current_facts(txn.conn(), &view)?;
+            return stored_meta(txn.conn(), &view, &budget).map(Some);
         }
         // a parent that is not imported (or not live) makes the commit a base
         let parent = match &input.parent {
@@ -592,8 +593,32 @@ impl CodeClass {
         budget.check()?;
         txn.publish(extent, std::slice::from_ref(&view))?;
         drop(lease);
-        Ok(())
+        Ok(None)
     }
+}
+
+/// The meta stored for the live code view `view` ([`meta_key`]; empty when none), its bytes
+/// reserved on `budget` before the parse copies them.
+fn stored_meta(
+    conn: &Connection,
+    view: &ViewName,
+    budget: &QueryBudget,
+) -> Result<BTreeMap<String, String>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM cat_meta WHERE key = ?1",
+            [meta_key(view)],
+            |r| r.get(0),
+        )
+        .optional()
+        .sql()?;
+    let Some(stored) = stored else {
+        return Ok(BTreeMap::new());
+    };
+    let _parsed = budget.reserve(stored.len() as u64)?;
+    serde_json::from_str(&stored).map_err(|e| StoreError::Backend {
+        source: BackendSource::new(e),
+    })
 }
 
 /// How many raw copies of an input text an import can hold (see [`text_bytes`]).

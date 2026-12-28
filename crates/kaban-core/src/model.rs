@@ -1324,6 +1324,10 @@ pub struct BatchReport {
     pub outbox_first_seq: Option<u64>,
     /// Last outbox `seq` written by the batch's transaction, if any.
     pub outbox_last_seq: Option<u64>,
+    /// The meta stored with the code view when the batch's code layer replayed a live commit
+    /// (nothing written): what the view holds, not what the replaying producer sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_replay_meta: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` signature

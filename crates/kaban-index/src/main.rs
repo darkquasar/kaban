@@ -1268,7 +1268,7 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
         meta_rows.rows,
     ));
     // written as the configured actor under the configured catalog settings
-    SqliteStore::open_as(
+    let applied = SqliteStore::open_as(
         &args.db,
         &home.join("keys"),
         &args.actor_id,
@@ -1324,6 +1324,24 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             .insert(output.lang.name(), by_path);
     }
     report.counts = Some(counts);
+    // a replay of a live commit wrote nothing: report the stored layer, not this run
+    if let Some(stored) = &applied.code_replay_meta {
+        report.counts = Some(
+            stored
+                .iter()
+                .filter_map(|(k, v)| Some((k.strip_prefix("counts:")?.to_owned(), v.parse().ok()?)))
+                .collect(),
+        );
+        report.languages = stored
+            .get("languages")
+            .map(|l| {
+                l.split(',')
+                    .filter_map(|n| Lang::ALL.into_iter().find(|lang| lang.name() == n))
+                    .map(Lang::name)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
     Ok(report)
 }
 
