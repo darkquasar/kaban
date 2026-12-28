@@ -159,7 +159,7 @@ impl SqliteStore {
                 &request.chunks,
             )?;
             let redactions = request.redactions;
-            let report = self.apply_batch_body(tx, request.batch)?;
+            let report = self.apply_batch_body(tx, ctx.workspace_id.as_str(), request.batch)?;
             if report.stale_source != 0 {
                 // Drop the uncommitted transaction, including any body bookkeeping.
                 return Err(StoreError::InvalidName("job".into(), "stale"));
@@ -200,7 +200,7 @@ impl SqliteStore {
             Some(_) => self.catalog.maintenance_hold()?.map(std::sync::Arc::new),
             None => None,
         };
-        let ws = batch.workspace_id.clone();
+        let ws = ctx.workspace_id.as_str();
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
             // the outbox head before the batch, read only when code rows follow its body
@@ -213,21 +213,21 @@ impl SqliteStore {
                     .sql()?,
                 None => 0,
             };
-            let mut report = self.apply_batch_body(txn.conn(), batch)?;
+            let mut report = self.apply_batch_body(txn.conn(), ws, batch)?;
             if report.stale_source == 0 {
                 if let Some(code) = &code {
                     let db = self.path.as_deref().ok_or_else(|| {
                         StoreError::from(crate::catalog::code_class::CodeRefused::NoContainer)
                     })?;
-                    let tenant = self.tenant(ws.as_str());
+                    let tenant = self.tenant(ws);
                     crate::catalog::code_class::CodeClass::import(
                         &self.catalog,
                         db,
                         txn,
-                        ws.as_str(),
+                        ws,
                         code,
-                        &mut |conn, id, node| {
-                            Self::upsert_node(conn, &tenant, id, node, &mut report)
+                        &mut |conn, id, node, budget| {
+                            Self::upsert_node(conn, &tenant, id, node, Some(budget), &mut report)
                         },
                         hold,
                     )?;
@@ -249,10 +249,12 @@ impl SqliteStore {
         })
     }
 
-    /// Shared transaction body: callers retain lock/transaction ownership.
+    /// Shared transaction body: callers retain lock/transaction ownership. `ws` is the batch's
+    /// workspace, borrowed from the caller's checked context (a workspace id is never copied).
     pub(crate) fn apply_batch_body(
         &self,
         tx: &Connection,
+        ws: &str,
         mut batch: WriteBatch,
     ) -> Result<BatchReport> {
         let batch_producer = batch.edge_diff.producer();
@@ -269,8 +271,6 @@ impl SqliteStore {
             })
             .sql()?;
         let mut report = BatchReport::default();
-        let workspace_id = batch.workspace_id.clone();
-        let ws = workspace_id.as_str();
         let tenant = self.tenant(ws);
         let scoring = edge_write::scoring_columns(tx)?;
         // node ops first, in order; the rids of upserted nodes drive the edge diff (MD-23)
@@ -278,7 +278,7 @@ impl SqliteStore {
         for op in &batch.ops {
             match op {
                 Op::UpsertNode { id, node } => {
-                    upserted.push(Self::upsert_node(tx, &tenant, id, node, &mut report)?);
+                    upserted.push(Self::upsert_node(tx, &tenant, id, node, None, &mut report)?);
                 }
                 // the `ForgetMode::Tombstone` path: lifecycle only, no event, edges kept;
                 // already tombstoned or purged is a no-op (WD-3), unknown is `NotFound`; a

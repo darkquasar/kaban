@@ -390,7 +390,7 @@ impl CodeClass {
         txn: &mut Txn<'_>,
         ws: &str,
         input: &CodeLayerInput,
-        upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
+        upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode, &QueryBudget) -> Result<i64>,
         hold: Option<Arc<MaintenanceHold>>,
     ) -> Result<()> {
         if catalog.container.is_none() {
@@ -450,17 +450,30 @@ impl CodeClass {
                 };
                 let records = diff(&graph, child, &mut lease, &budget)?;
                 // a removed node's kind and key from its row (both fixed per row), a symbol's
-                // name and label from the parent view (a row holds only its latest ones)
-                let mut stmt = tx
+                // name and label from the parent view (a row holds only its latest ones); the
+                // row's byte lengths (read without its values) are reserved before SQLite
+                // reads the values
+                let mut sized = tx
                     .prepare(
-                        "SELECT kind, dup_key FROM node
+                        "SELECT octet_length(kind) + octet_length(dup_key) FROM node
                          WHERE rid = ?1 AND workspace_id = ?2 AND dup_key IS NOT NULL
                            AND lifecycle <> 'purged'",
                     )
                     .sql()?;
+                let mut stmt = tx
+                    .prepare("SELECT kind, dup_key FROM node WHERE rid = ?1")
+                    .sql()?;
                 let symbol = CodeKind::Symbol.stored();
                 let removed = |node: LocalId| {
-                    let mut rows = stmt.query(rusqlite::params![node.0, ws]).sql()?;
+                    let Some(stored) = sized
+                        .query_row(rusqlite::params![node.0, ws], |r| r.get::<_, i64>(0))
+                        .optional()
+                        .sql()?
+                    else {
+                        return Ok(None);
+                    };
+                    let _read = budget.reserve(u64::try_from(stored).unwrap_or(u64::MAX))?;
+                    let mut rows = stmt.query([node.0]).sql()?;
                     let Some(r) = rows.next().sql()? else {
                         return Ok(None);
                     };
@@ -568,6 +581,9 @@ const SNIPPET_COPIES: u64 = 4;
 /// section twice and the extent), and the extent encoder's working set for a node and seven
 /// facts (the graph's measured 300 B a record).
 const NODE_BYTES: u64 = 3072;
+/// How many copies of a kept row's stored props reading its first-seen commit holds: SQLite's
+/// read of the text and its parse.
+const PROPS_READ_COPIES: u64 = 2;
 /// Bytes per edge of an import, and per tombstone of a removed node's edge: its lookup
 /// tables, records, the seal's tombstone vectors and encoder working set.
 const EDGE_BYTES: u64 = 512;
@@ -587,7 +603,9 @@ const IMPORT_BYTES: u64 = 64 << 10;
 ///
 /// The parent's side grows with the parent and is charged before it is copied: a removed
 /// node [`NODE_BYTES`], [`EDGE_BYTES`] per incident edge and [`text_bytes`] of its kind, key,
-/// name and label; the chain's ids.
+/// name and label (its stored bytes reserved before they are read); the chain's ids; a kept
+/// row's stored props [`PROPS_READ_COPIES`] times while its first-seen commit is read. The
+/// seal reserves the chain's unions of touched nodes itself.
 ///
 /// # Errors
 /// The budget's refusal (polled per text and every 64 KiB of its JSON).
@@ -632,18 +650,22 @@ fn import_bytes(input: &CodeLayerInput, ws: &str, budget: &QueryBudget) -> Resul
 ///   record copies of it.
 ///
 /// # Errors
-/// The budget's refusal (polled before the text and every 64 KiB of its JSON).
+/// The budget's refusal (polled before the text and every 64 KiB of the text and its JSON).
 fn text_bytes(text: &str, budget: &QueryBudget) -> Result<u64> {
     budget.check()?;
-    let once = written(Some(budget), None, |out| serde_json::to_writer(out, text))?.len as u64;
+    let once = written(Some(budget), None, |out| serde_json::to_writer(out, text))?.len;
     // the JSON has no control character left: escaped again, each quote and backslash doubles
-    let doubled = text.bytes().fold(2_u64, |sum, b| {
-        sum.saturating_add(match b {
-            b'"' | b'\\' => 2,
-            0..0x20 => 1,
-            _ => 0,
-        })
-    });
+    let mut doubled = 2_u64;
+    for chunk in text.as_bytes().chunks(POLL_BYTES) {
+        budget.check()?;
+        for &b in chunk {
+            doubled = doubled.saturating_add(match b {
+                b'"' | b'\\' => 2,
+                0..0x20 => 1,
+                _ => 0,
+            });
+        }
+    }
     Ok(RAW_COPIES
         .saturating_mul(text.len() as u64)
         .saturating_add(ESCAPED_COPIES.saturating_mul(once))
@@ -837,7 +859,7 @@ const POLL_BYTES: usize = 1 << 16;
 /// [`POLL_BYTES`]; the first refusal is kept for the caller.
 pub(crate) struct Polled<'b> {
     out: Option<Vec<u8>>,
-    len: usize,
+    len: u64,
     budget: Option<&'b QueryBudget>,
     refused: Option<StoreError>,
 }
@@ -845,12 +867,16 @@ pub(crate) struct Polled<'b> {
 impl std::io::Write for Polled<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // up to the next poll (`write_all` writes the rest)
-        let n = buf.len().min(POLL_BYTES - self.len % POLL_BYTES);
+        let into = usize::try_from(self.len % POLL_BYTES as u64).unwrap_or_default();
+        let n = buf.len().min(POLL_BYTES - into);
         if let Some(out) = &mut self.out {
             out.extend_from_slice(&buf[..n]);
         }
-        self.len = self.len.saturating_add(n);
-        if self.len.is_multiple_of(POLL_BYTES)
+        self.len = self
+            .len
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("the output length overflows"))?;
+        if self.len.is_multiple_of(POLL_BYTES as u64)
             && let Some(Err(e)) = self.budget.map(QueryBudget::check)
         {
             self.refused = Some(e.into());
@@ -877,6 +903,13 @@ pub(crate) fn json(
     write: impl Fn(&mut Polled<'_>) -> serde_json::Result<()>,
 ) -> Result<String> {
     let len = written(budget, None, &write)?.len;
+    // a length past this platform's address space is refused before any allocation
+    let len = usize::try_from(len).map_err(|_| {
+        StoreError::BudgetExceeded(kaban_core::query_budget::BudgetExceeded {
+            limit: kaban_core::query_budget::Limit::Memory,
+            value: len,
+        })
+    })?;
     let out = written(budget, Some(Vec::with_capacity(len)), &write)?
         .out
         .unwrap_or_default();
@@ -918,7 +951,9 @@ fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
 
 /// Record the project's repository on its first code import; refuse another one.
 /// The value is stored as `repo:<repo>`, text whatever the repository id looks like (the
-/// column's affinity would read a numeric id back as an integer).
+/// column's affinity would read a numeric id back as an integer). The stored value is never
+/// copied out: SQLite compares it only when its byte length (read without the value) equals
+/// the input's, which the import's reservation holds.
 fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
     let repo = format!("repo:{repo}");
     conn.execute(
@@ -926,14 +961,15 @@ fn bind_repository(conn: &Connection, repo: &str) -> Result<()> {
         [&repo],
     )
     .sql()?;
-    let bound: String = conn
+    let bound: bool = conn
         .query_row(
-            "SELECT value FROM cat_meta WHERE key = 'code_repo'",
-            [],
+            "SELECT CASE WHEN octet_length(value) = ?2 THEN value = ?1 ELSE 0 END
+             FROM cat_meta WHERE key = 'code_repo'",
+            rusqlite::params![repo, i64::try_from(repo.len()).unwrap_or(i64::MAX)],
             |r| r.get(0),
         )
         .sql()?;
-    if bound != repo {
+    if !bound {
         return Err(CodeRefused::ForeignRepository.into());
     }
     Ok(())
@@ -947,25 +983,29 @@ fn upsert_rows<'a>(
     conn: &Connection,
     ws: &str,
     input: &'a CodeLayerInput,
-    upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode) -> Result<i64>,
+    upsert: &mut dyn FnMut(&Connection, &NodeId, &NewNode, &QueryBudget) -> Result<i64>,
     in_parent: impl Fn(LocalId) -> bool,
     budget: &QueryBudget,
 ) -> Result<HashMap<&'a str, LocalId>> {
-    // the active rows (the partial dup_key index), then the archived or tombstoned ones
+    // the active rows (the partial dup_key index), then the archived or tombstoned ones, with
+    // their props' byte length (read without the props)
     let mut known = conn
         .prepare(
-            "SELECT rid, id, json_extract(props, '$.first_seen') FROM node
+            "SELECT rid, id, octet_length(props) FROM node
              WHERE workspace_id = ?1 AND dup_key = ?2 AND kind = ?3 AND lifecycle = 'active'
              UNION ALL
-             SELECT rid, id, json_extract(props, '$.first_seen') FROM node
+             SELECT rid, id, octet_length(props) FROM node
              WHERE kind = ?3 AND lifecycle IN ('archived', 'tombstoned') AND workspace_id = ?1
                AND dup_key = ?2",
         )
         .sql()?;
+    let mut first_of = conn
+        .prepare("SELECT json_extract(props, '$.first_seen') FROM node WHERE rid = ?1")
+        .sql()?;
     let mut rids = HashMap::with_capacity(input.nodes.len());
     for node in &input.nodes {
         budget.check()?;
-        let mut found: Option<((bool, i64), NodeId, Option<String>)> = None;
+        let mut found: Option<((bool, i64), NodeId, u64)> = None;
         let mut rows = known
             .query(rusqlite::params![ws, node.key, node.kind.stored()])
             .sql()?;
@@ -981,11 +1021,13 @@ fn upsert_rows<'a>(
                         source: BackendSource::new(e),
                     })
                 };
-                let (id, first) = (text(1)?.unwrap_or_default(), text(2)?);
-                let id = NodeId::parse(id).map_err(|e| StoreError::Backend {
-                    source: BackendSource::new(e),
+                let id = NodeId::parse(text(1)?.unwrap_or_default()).map_err(|e| {
+                    StoreError::Backend {
+                        source: BackendSource::new(e),
+                    }
                 })?;
-                found = Some((rank, id, first.map(str::to_owned)));
+                let props = r.get::<_, Option<i64>>(2).sql()?.unwrap_or_default();
+                found = Some((rank, id, u64::try_from(props).unwrap_or(u64::MAX)));
             }
             // a view holds one row of a key: none ranks above the parent's
             if parents {
@@ -993,12 +1035,23 @@ fn upsert_rows<'a>(
             }
         }
         drop(rows);
-        let (id, first_seen) = if let Some((_, id, first)) = found {
-            (id, first.unwrap_or_else(|| input.commit.to_string()))
+        // a kept row's props are reserved before SQLite reads them, and the first-seen commit
+        // read from them is charged as a text while it is written back
+        let (id, first_seen, _read) = if let Some(((_, rid), id, props)) = found {
+            let mut read = budget.reserve(PROPS_READ_COPIES.saturating_mul(props))?;
+            let first: Option<String> = first_of.query_row([rid], |r| r.get(0)).sql()?;
+            if let Some(first) = &first {
+                charge(&mut read, text_bytes(first, budget)?)?;
+            }
+            (
+                id,
+                first.unwrap_or_else(|| input.commit.to_string()),
+                Some(read),
+            )
         } else {
-            (NodeId::new(), input.commit.to_string())
+            (NodeId::new(), input.commit.to_string(), None)
         };
-        let rid = upsert(conn, &id, &row(node, &first_seen))?;
+        let rid = upsert(conn, &id, &row(node, &first_seen), budget)?;
         if rids.insert(node.key.as_str(), local(rid)?).is_some() {
             return Err(CodeRefused::DuplicateKey.into());
         }
@@ -1741,6 +1794,29 @@ mod tests {
         let f = f.reopen(mem(16));
         let before = stored(&f.store);
         let result = import(&f.store, symbols(2, Some(1), Vec::new()));
+        assert!(memory_refused(&result), "{result:?}");
+        assert_eq!(stored(&f.store), before, "nothing written");
+    }
+
+    /// A child keeping a key whose stored row passes the maintenance memory refuses before it
+    /// reads the row back (its first-seen commit is in the row's 8 MiB props) and writes
+    /// nothing, while the child's own input is tiny.
+    #[test]
+    fn a_child_over_a_stored_row_past_the_memory_refuses_and_writes_nothing() {
+        let f = budgeted("stored", 256);
+        let doc = CodeNode {
+            doc: Some("d".repeat(8 << 20)),
+            snippet: None,
+            ..described("s", "f", "A", 1)
+        };
+        import(&f.store, symbols(1, None, vec![doc])).unwrap();
+        let f = f.reopen(mem(16));
+        let before = stored(&f.store);
+        let plain = CodeNode {
+            snippet: None,
+            ..described("s", "f", "A", 1)
+        };
+        let result = import(&f.store, symbols(2, Some(1), vec![plain]));
         assert!(memory_refused(&result), "{result:?}");
         assert_eq!(stored(&f.store), before, "nothing written");
     }

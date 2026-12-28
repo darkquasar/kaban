@@ -56,21 +56,18 @@ impl Base {
 /// deadline while writing.
 pub fn build_base(r: &Records, n: u32, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
     budget.check()?;
+    let t = Ticker::new(budget);
     let mut net = Net::default();
-    net.apply(r);
-    net.nodes.retain(|_, k| *k == OpKind::Add);
-    net.out.retain(|_, (k, _)| *k == OpKind::Add);
-    net.inc.retain(|_, (k, _)| *k == OpKind::Add);
-    net.facts.retain(|_, (k, _)| *k == OpKind::Add);
+    net.apply(r, &t)?;
+    // a refused step keeps the rest, and the refusal is reported below
+    let add = |k: &OpKind| !t.step(Phase::Copy) || *k == OpKind::Add;
+    net.nodes.retain(|_, k| add(k));
+    net.out.retain(|_, (k, _)| add(k));
+    net.inc.retain(|_, (k, _)| add(k));
+    net.facts.retain(|_, (k, _)| add(k));
+    t.stopped()?;
     let domain = u64::from(n).max(net.domain());
-    Extent::write(
-        KIND_BASE,
-        0,
-        domain,
-        &net.sections(),
-        None,
-        &Ticker::new(budget),
-    )
+    Extent::write(KIND_BASE, 0, domain, &net.sections(), None, &t)
 }
 
 /// Flatten `view` into base bytes, dropping the `omit` nodes, their edges (both directions)

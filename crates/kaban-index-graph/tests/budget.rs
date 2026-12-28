@@ -252,6 +252,30 @@ fn hub() -> (Base, Vec<Layer>) {
     )
 }
 
+/// A seal reserves the chain's unions of touched nodes before it builds them: an empty batch
+/// over a layer that touched every hub neighbour refuses a memory below those unions and
+/// releases what it held; an unlimited budget seals it.
+#[test]
+fn a_seal_reserves_the_chain_unions_before_building_them() {
+    let (base, layers) = hub();
+    let v = view::<Records>(Some(&base), &layers, &[]);
+    let small = QueryBudget::new(4 * 1024, None);
+    let got = seal(&v, &Records::default(), &small);
+    assert!(
+        got.as_ref().is_err_and(is_memory),
+        "{:?}",
+        got.map(|b| b.len())
+    );
+    assert_eq!(
+        small.live_bytes(),
+        0,
+        "nothing stays charged after a refusal"
+    );
+    let free = QueryBudget::new(u64::MAX, None);
+    seal(&v, &Records::default(), &free).unwrap();
+    assert_eq!(free.live_bytes(), 0);
+}
+
 fn drain<T>(it: impl Iterator<Item = Result<T, GraphError>>) -> (usize, Option<GraphError>) {
     let mut rows = 0;
     for item in it {

@@ -31,10 +31,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use kaban_core::query_budget::QueryBudget;
+use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use tantivy::directory::OwnedBytes;
 
-use crate::charge::{Phase, Ticker, sort_checked};
+use crate::charge::{Grow, Phase, Ticker, sort_checked};
 use crate::error::GraphError;
 use crate::facts::{FactEntry, Facts};
 use crate::id::LocalId;
@@ -61,6 +61,10 @@ const SECTION_TAGS: [u32; 6] = [
     TAG_UNION_OUT,
     TAG_UNION_IN,
 ];
+/// Bytes reserved per id a seal lists for a chain union beside its `u32` in the id vector: the
+/// encoded union (at most about 4.3 bytes an id: four in a list, and a bitvector only past one
+/// id in 30 of the domain) three times, the section's capacity twice and the extent.
+const UNION_BYTES: u64 = 13;
 /// Largest id domain: every `u32` id.
 const MAX_DOMAIN: u64 = 1 << 32;
 
@@ -110,21 +114,25 @@ pub(crate) struct Net<'p> {
 }
 
 impl<'p> Net<'p> {
-    /// Apply `r` in order on top of this net change.
-    pub(crate) fn apply(&mut self, r: &'p Records) {
-        for e in &r.edges {
+    /// Apply `r` in order on top of this net change; each record inserted is one unit of `t`.
+    pub(crate) fn apply(&mut self, r: &'p Records, t: &Ticker<'_>) -> Result<(), GraphError> {
+        for e in t.each(Phase::Copy, &r.edges) {
+            let e = e?;
             self.out
                 .insert((e.src.0, e.dst.0, e.rel.0), (e.kind, e.attr));
             self.inc
                 .insert((e.dst.0, e.src.0, e.rel.0), (e.kind, e.attr));
         }
-        for n in &r.nodes {
+        for n in t.each(Phase::Copy, &r.nodes) {
+            let n = n?;
             self.nodes.insert(n.node.0, n.kind);
         }
-        for f in &r.facts {
+        for f in t.each(Phase::Copy, &r.facts) {
+            let f = f?;
             self.facts
                 .insert((f.node.0, f.key), (f.kind, f.payload.as_slice()));
         }
+        Ok(())
     }
 
     /// The smallest domain covering every id named here.
@@ -297,6 +305,11 @@ impl Edges {
     /// A metered cursor over the touched nodes, ascending.
     pub(crate) fn touched_cursor(&self) -> IdIter<'_> {
         self.index.cursor()
+    }
+
+    /// How many nodes have a list here.
+    pub(crate) fn touched_len(&self) -> usize {
+        self.index.len()
     }
 
     /// Touched nodes ascending (writer paths: unmetered).
@@ -586,16 +599,18 @@ impl Layer {
 /// deadline while writing.
 pub fn seal(parent: &View<'_>, r: &Records, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
     budget.check()?;
-    let removed: BTreeSet<u32> = r
-        .nodes
-        .iter()
-        .filter(|op| op.kind == OpKind::Remove)
-        .map(|op| op.node.0)
-        .collect();
+    let t = Ticker::new(budget);
+    let mut removed = BTreeSet::new();
+    for op in t.each(Phase::Copy, &r.nodes) {
+        let op = op?;
+        if op.kind == OpKind::Remove {
+            removed.insert(op.node.0);
+        }
+    }
     let removed: Vec<u32> = removed.into_iter().collect();
     let mut net = Net::default();
-    net.apply(r);
-    seal_over(parent, &removed, net.sections(), &Ticker::new(budget))
+    net.apply(r, &t)?;
+    seal_over(parent, &removed, net.sections(), budget)
 }
 
 /// Overlay `over` on `under` (both sorted and key-unique by `key`) by one linear merge: at an
@@ -628,13 +643,16 @@ fn overlay<T, K: Ord>(
 /// `removed` node (ascending) is a barrier over the chain: its chain edges (both directions,
 /// presence not applied) and facts get tombstones, over which `own`'s rows apply. Only the
 /// tombstones are sorted (they come from scattered lists); `own` is merged as it is. Every
-/// tombstone, row and union entry written is one unit of `t`.
+/// tombstone, row and union entry written is one unit of `budget`'s ticker. The unions are
+/// rebuilt from every layer's touched nodes: [`UNION_BYTES`] an id listed (in the chain or in
+/// `own`) are reserved on `budget` before they are built and held until the bytes are written.
 pub(crate) fn seal_over(
     parent: &View<'_>,
     removed: &[u32],
     own: Sections<'_>,
-    t: &Ticker<'_>,
+    budget: &QueryBudget,
 ) -> Result<Vec<u8>, GraphError> {
+    let t = &Ticker::new(budget);
     let parent = parent.chain();
     let gone = |key| (key, OpKind::Remove, Attr::default());
     let (mut out, mut inc, mut facts) = (Vec::new(), Vec::new(), Vec::new());
@@ -657,7 +675,9 @@ pub(crate) fn seal_over(
     }
     for tombs in [&mut out, &mut inc] {
         sort_checked(tombs, |&(k, _, _)| k, t)?;
-        tombs.dedup_by_key(|&mut (k, _, _)| k);
+        // a refused step keeps the rest, and the refusal is reported below
+        tombs.dedup_by(|a, b| t.step(Phase::Dedup) && a.0 == b.0);
+        t.stopped()?;
     }
     let rows = Sections {
         nodes: own.nodes,
@@ -667,20 +687,30 @@ pub(crate) fn seal_over(
     };
     let domain = parent.domain().max(rows.domain());
     let depth = u32::try_from(parent.layers().len() + 1).unwrap_or(u32::MAX);
-    let union = |side: &[EdgeRow], out: bool| -> Result<Vec<u32>, GraphError> {
-        let mut set = BTreeSet::new();
-        let layers = parent.layers().iter();
-        for n in t.each(
-            Phase::Copy,
-            layers.flat_map(|l| l.extent.edges(out).touched()),
-        ) {
-            set.insert(n?);
+    let union = |side: &[EdgeRow], out: bool| -> Result<(Vec<u32>, [BudgetLease; 2]), GraphError> {
+        let layers = parent.layers();
+        let listed = layers.iter().fold(side.len(), |sum, l| {
+            sum.saturating_add(l.extent.edges(out).touched_len())
+        });
+        let encoded = UNION_BYTES.saturating_mul(listed as u64);
+        let lease = budget.reserve(encoded)?;
+        let mut ids = Grow::with_capacity(budget, listed)?;
+        for l in layers {
+            let mut touched = l.extent.edges(out).touched_cursor();
+            while let Some(n) = touched.next(t, Phase::Copy) {
+                ids.push(n)?;
+            }
+            t.stopped()?;
         }
         for row in t.each(Phase::Copy, side) {
-            set.insert(row?.0.0);
+            ids.push(row?.0.0)?;
         }
-        Ok(set.into_iter().collect())
+        sort_checked(&mut ids, |&n| n, t)?;
+        ids.dedup(t)?;
+        let (ids, held) = ids.into_parts();
+        Ok((ids, [lease, held]))
     };
-    let (out, inc) = (union(&rows.out, true)?, union(&rows.inc, false)?);
+    let (out, _out) = union(&rows.out, true)?;
+    let (inc, _inc) = union(&rows.inc, false)?;
     Extent::write(KIND_LAYER, depth, domain, &rows, Some((&out, &inc)), t)
 }

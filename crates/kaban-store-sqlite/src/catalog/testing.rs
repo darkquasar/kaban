@@ -1293,8 +1293,9 @@ pub fn publish_code_batch(
             )
             .sql()?;
         let hold = catalog.maintenance_hold()?.map(Arc::new);
+        let ws = batch.workspace_id.clone();
         catalog.commit(&mut store.lock(), Durability::Normal, |txn| {
-            store.apply_batch_body(txn.conn(), batch)?;
+            store.apply_batch_body(txn.conn(), ws.as_str(), batch)?;
             let local = |id: &kaban_core::NodeId| -> Result<LocalId> {
                 txn.conn()
                     .query_row(

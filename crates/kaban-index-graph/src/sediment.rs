@@ -515,7 +515,7 @@ impl Run {
 
     /// This run written as a layer over the chain of `parent`: its rows as they are, its
     /// removals as barriers over the chain.
-    fn seal(&self, parent: &View<'_>, t: &Ticker<'_>) -> Result<Vec<u8>, GraphError> {
+    fn seal(&self, parent: &View<'_>, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
         let rows = |side: &[SedEdge]| side.iter().map(|e| (e.key, e.kind, e.attr)).collect();
         let own = Sections {
             nodes: self.nodes.iter().map(|n| (n.id, n.kind)).collect(),
@@ -527,7 +527,7 @@ impl Run {
                 .map(|f| (f.key, f.kind, self.payload(f)))
                 .collect(),
         };
-        seal_over(parent, &self.removed, own, t)
+        seal_over(parent, &self.removed, own, budget)
     }
 
     /// The merge weight the weight-tier rule compares.
@@ -760,11 +760,10 @@ impl PreparedSediment {
         let count = self.runs.iter().take_while(|r| r.span.end <= upto).count();
         let next = self.runs.get(count).map_or(self.batches, |r| r.span.start);
         let through = upto.min(next);
-        let t = Ticker::new(budget);
         let layer = match &self.runs[..count] {
-            [] => seal_over(parent, &[], Sections::default(), &t)?,
-            [one] => one.seal(parent, &t)?,
-            many => Run::merge(many, budget)?.seal(parent, &t)?,
+            [] => seal_over(parent, &[], Sections::default(), budget)?,
+            [one] => one.seal(parent, budget)?,
+            many => Run::merge(many, budget)?.seal(parent, budget)?,
         };
         let mut charge = Charge::new(budget)?;
         let mut rest: Vec<Arc<Run>> = charge.vec(self.runs.len() - count)?;

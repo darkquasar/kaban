@@ -9,6 +9,7 @@ use crate::changelog;
 use crate::rows::{NODE_COLS, row_node};
 use crate::sql_error::SqlResultExt;
 use kaban_core::Result;
+use kaban_core::query_budget::QueryBudget;
 use kaban_core::{
     BatchReport, Lifecycle, LinkReq, Method, NewNode, Node, NodeId, OutcomeKind, RedactedStrings,
     RememberOutcome, StoreError, WorkspaceId, WriteCtx, new_id, now_iso,
@@ -205,12 +206,14 @@ impl SqliteStore {
         Ok(())
     }
     /// `Op::UpsertNode`: insert a node under its explicit id, or update the stored row's
-    /// content in place (lifecycle untouched, WD-1). Returns the row id.
+    /// content in place (lifecycle untouched, WD-1). Returns the row id. A code import passes
+    /// its `budget`, polled while the props are written as JSON.
     pub(super) fn upsert_node(
         conn: &Connection,
         tenant: &Tenant<'_>,
         id: &NodeId,
         n: &NewNode,
+        budget: Option<&QueryBudget>,
         report: &mut BatchReport,
     ) -> Result<i64> {
         let ws = tenant.ws;
@@ -223,7 +226,7 @@ impl SqliteStore {
         let empty = json!({});
         let props = n.props.as_ref().unwrap_or(&empty);
         let props =
-            crate::catalog::code_class::json(None, |out| serde_json::to_writer(out, props))?;
+            crate::catalog::code_class::json(budget, |out| serde_json::to_writer(out, props))?;
         let path_scope = serde_json::to_string(&n.path_scope)?;
         let hash = batch_content_hash(ws, id.as_str(), n, &props);
         let stored: Option<StoredNode> = conn
