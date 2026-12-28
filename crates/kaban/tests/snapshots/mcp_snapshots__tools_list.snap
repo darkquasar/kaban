@@ -3973,6 +3973,27 @@ expression: tools
           ],
           "type": "object"
         },
+        "FoldPolicy": {
+          "description": "When the catalog folds a view's layers into one base: [`IndexStatus::fold`].",
+          "properties": {
+            "delta_ratio": {
+              "description": "A view folds once its layers' bytes pass this ratio of its base's.",
+              "format": "double",
+              "type": "number"
+            },
+            "depth": {
+              "description": "A view folds once its chain holds this many layers.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "depth",
+            "delta_ratio"
+          ],
+          "type": "object"
+        },
         "GazetteerTelemetry": {
           "description": "Content-free counters for the run-local gazetteer.",
           "properties": {
@@ -4059,6 +4080,17 @@ expression: tools
             "$ref": "#/$defs/FailedDocument"
           },
           "type": "array"
+        },
+        "fold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FoldPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The catalog's fold thresholds (Q9), absent where the service does not know them."
         },
         "gazetteer": {
           "anyOf": [

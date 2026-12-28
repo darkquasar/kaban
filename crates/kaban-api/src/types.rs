@@ -43,8 +43,8 @@ pub use receipt::{ReceiptIdentities, WriteOutcome, WriteReceipt};
 pub use rescan::{RescanOutcome, RescanStatus};
 
 pub use ingest::{
-    DocumentSummary, DocumentsResource, FailedDocument, GazetteerTelemetry, IndexDocsRequest,
-    IndexDocsResponse, IndexStatus,
+    DocumentSummary, DocumentsResource, FailedDocument, FoldPolicy, GazetteerTelemetry,
+    IndexDocsRequest, IndexDocsResponse, IndexStatus,
 };
 
 pub use ingest_jobs::{IngestFinishReport, IngestFinishRequest};

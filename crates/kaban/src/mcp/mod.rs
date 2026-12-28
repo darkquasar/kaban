@@ -679,8 +679,14 @@ impl KabanServer {
     )]
     async fn index_status(&self, Parameters(_p): Parameters<Empty>) -> CallToolResult {
         self.tool_call("index_status", move |api| {
-            kaban_ingest::index_status(api.store().as_ref(), api.workspace())
-                .map_err(kaban_api::ApiError::from)
+            let mut status = kaban_ingest::index_status(api.store().as_ref(), api.workspace())
+                .map_err(kaban_api::ApiError::from)?;
+            let c = &api.engine().catalog;
+            status.fold = Some(kaban_api::FoldPolicy {
+                depth: c.fold_depth,
+                delta_ratio: c.fold_delta_ratio,
+            });
+            Ok(status)
         })
         .await
     }
