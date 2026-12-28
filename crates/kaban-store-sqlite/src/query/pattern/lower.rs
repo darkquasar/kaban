@@ -32,6 +32,9 @@ pub(super) fn lower(
     budget: &QueryBudget,
 ) -> Result<String> {
     let parsed = open_cypher::parse(cypher).map_err(|e| {
+        if let Some(construct) = excluded(cypher) {
+            return refused(construct, "outside the pattern language");
+        }
         let reason = e
             .diagnostics()
             .first()
@@ -82,6 +85,43 @@ pub(super) fn lower(
     }
     sql.push(')');
     Ok(sql)
+}
+
+/// The first excluded clause keyword in `cypher`, read token by token as the clause scanner
+/// reads it (never inside a string, name or comment): it names a refusal the parser rejects
+/// before the lowering can.
+fn excluded(cypher: &str) -> Option<&'static str> {
+    const WORDS: [(&str, &str); 10] = [
+        ("call", "CALL"),
+        ("create", "CREATE"),
+        ("delete", "DELETE"),
+        ("detach", "DELETE"),
+        ("drop", "DROP"),
+        ("foreach", "FOREACH"),
+        ("load", "LOAD CSV"),
+        ("merge", "MERGE"),
+        ("remove", "REMOVE"),
+        ("set", "SET"),
+    ];
+    let b = cypher.as_bytes();
+    let mut at = 0;
+    while at < b.len() {
+        let blank = super::space(b, at);
+        if blank > 0 {
+            at += blank;
+            continue;
+        }
+        let next = super::cypher_token(b, at).ok()?;
+        let token = &b[at..next];
+        if let Some((_, construct)) = WORDS
+            .iter()
+            .find(|(word, _)| token.eq_ignore_ascii_case(word.as_bytes()))
+        {
+            return Some(construct);
+        }
+        at = next;
+    }
+    None
 }
 
 /// One query of a UNION in a fresh scope: its clauses, then its `RETURN` as one subquery, the

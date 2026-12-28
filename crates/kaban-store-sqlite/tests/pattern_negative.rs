@@ -322,6 +322,178 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
              COLUMNS (degree(a, 'RELATES_TO', 'out') AS x))",
             Rows(&["1"]),
         ),
+        // Refusal inventory (research section 8): writes, procedures, schema commands, path
+        // modes and bindings, list forms and the six excluded algorithms.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) DELETE a COLUMNS (a.id AS x))",
+            Refused("DELETE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) DETACH DELETE a COLUMNS (a.id AS x))",
+            Refused("DELETE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) SET a.summary = 'x' COLUMNS (a.id AS x))",
+            Refused("SET"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) REMOVE a:Fact COLUMNS (a.id AS x))",
+            Refused("REMOVE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban CREATE (a) COLUMNS (a.id AS x))",
+            Refused("CREATE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MERGE (a) COLUMNS (a.id AS x))",
+            Refused("MERGE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) FOREACH (v IN [1] | SET a.p = v) COLUMNS (a.id AS x))",
+            Refused("FOREACH"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban CALL db.labels() YIELD label COLUMNS (label AS x))",
+            Refused("CALL"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) CALL { MATCH (b) RETURN b } COLUMNS (a.id AS x))",
+            Refused("CALL"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban LOAD CSV FROM 'file:///x' AS row COLUMNS (row AS x))",
+            Refused("LOAD CSV"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban CREATE INDEX FOR (a:Fact) ON (a.summary) COLUMNS (1 AS x))",
+            Refused("CREATE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[*]-(b) COLUMNS (b.id AS x))",
+            Refused("unbounded [*]"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH TRAIL (a)-[*1..2]->(b) COLUMNS (b.id AS x))",
+            Refused("TRAIL"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH ACYCLIC (a)-[*1..2]->(b) COLUMNS (b.id AS x))",
+            Refused("ACYCLIC"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH SIMPLE (a)-[*1..2]->(b) COLUMNS (b.id AS x))",
+            Refused("SIMPLE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (date('2026-01-01') AS x))",
+            Refused("date"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (point({x: 1, y: 2}) AS x))",
+            Refused("point"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS ([v IN [1, 2] | v] AS x))",
+            Refused("list comprehension"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (reduce(t = 0, v IN [1, 2] | t + v) AS x))",
+            Refused("reduce"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH p = (a)-->(b) COLUMNS (length(p) AS x))",
+            Refused("path binding"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH p = (a)-->(b) COLUMNS (nodes(p) AS x))",
+            Refused("path binding"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (relationships(a) AS x))",
+            Refused("relationships"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE NOT (a)-->() COLUMNS (a.id AS x))",
+            Refused("negated pattern predicate"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE NOT exists((a)-->()) COLUMNS (a.id AS x))",
+            Refused("negated pattern predicate"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a), (b) COLUMNS (a.id AS x))",
+            Refused("multi-pattern MATCH"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (betweenness(a, 'RELATES_TO', 10) AS x))",
+            Refused("betweenness"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (louvain(a, 'RELATES_TO', 10) AS x))",
+            Refused("louvain"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (k_core(a, 'RELATES_TO', 10) AS x))",
+            Refused("k_core"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (articulation_points(a, 'RELATES_TO', 10) AS x))",
+            Refused("articulation_points"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (label_propagation(a, 'RELATES_TO', 10) AS x))",
+            Refused("label_propagation"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE a.id IN all_paths(a, 'RELATES_TO') COLUMNS (a.id AS x))",
+            Refused("all_paths"),
+        ),
+        // Named refusals where openCypher would answer (listed in the query guide).
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) RETURN a.id AS x, a.label AS y UNION MATCH (a) COLUMNS (a.label AS y, a.id AS x))",
+            Refused("UNION"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[r]->(b) WHERE EXISTS { MATCH (a)-[r]->(b) } COLUMNS (a.id AS x))",
+            Refused("r"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WITH a AS x, a AS X COLUMNS (x.id AS x))",
+            Refused("WITH"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE EXISTS { MATCH (a)-->() RETURN true } COLUMNS (a.id AS x))",
+            Refused("RETURN"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (CASE WHEN exists((a)-->()) THEN 1 ELSE 0 END AS x))",
+            Refused("pattern syntax"),
+        ),
+        // An excluded suffix after a valid query is refused, never dropped.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) RETURN a.id AS x DELETE a COLUMNS (x AS y))",
+            Refused("DELETE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (a.id AS x) DELETE a)",
+            Refused("COLUMNS"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) DROP INDEX i COLUMNS (a.id AS x))",
+            Refused("DROP"),
+        ),
+        // Controls: the same words in strings and comments, beside supported EXISTS and NOT.
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) \
+             WHERE a.summary <> 'DELETE a CALL louvain()' // SET a.x = 1\n\
+             AND NOT a.summary = 'x' AND EXISTS { MATCH (a)<--() } COLUMNS (a.summary AS x))",
+            Rows(&["log"]),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) \
+             WHERE NOT EXISTS { MATCH (a)<--() } OR true COLUMNS ('reduce(p)' AS x))",
+            Refused("negated pattern predicate"),
+        ),
         // Clause shape.
         case(
             "SELECT * FROM GRAPH_TABLE(other MATCH (a) COLUMNS (a.id AS x))",
