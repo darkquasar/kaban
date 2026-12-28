@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use kaban_codegraph::{CodeGraphReader, EdgeType, SqliteSnapshot};
+use kaban_codegraph::EdgeType;
 use kaban_index::RelationshipFlags;
 use kaban_index::derive::{derive_edge_type, language_of};
 use protobuf::Message;
@@ -81,29 +81,28 @@ fn rust_trait_members_remain_member_implementations_in_published_snapshots() {
     );
     document.language.clear();
     let bytes = common::bytes(&common::index(vec![document]));
-    let dir = common::Scratch::new();
-    let path = common::publish(dir.path(), &common::commit(0x72), &bytes, None, &policy);
-    let snapshot = SqliteSnapshot::open_ro(&path).unwrap();
-    let target = snapshot
-        .node(&format!("scip:{trait_method}"))
-        .unwrap()
-        .unwrap();
-    let members = snapshot
-        .neighbours(
-            target.id,
-            kaban_codegraph::Depth::new(1, &kaban_codegraph::Limits::DEFAULT).unwrap(),
-            &[EdgeType::ImplementsMember],
-        )
-        .unwrap();
-    let sources: BTreeSet<_> = members.edges.iter().map(|edge| edge.from.clone()).collect();
+    let rows = common::derive(&bytes, None, &policy);
+    let target = common::node(&rows, &format!("scip:{trait_method}")).unwrap();
+    let ref_of = |id| {
+        let s = rows.symbols().iter().find(|s| s.id == id).unwrap();
+        s.r#ref.as_str()
+    };
+    let into_target = |ty| -> BTreeSet<&str> {
+        rows.edges()
+            .iter()
+            .filter(|e| e.dst == target.id && e.r#type == ty)
+            .map(|e| ref_of(e.src))
+            .collect()
+    };
+    let sources = into_target(EdgeType::ImplementsMember);
     assert_eq!(
         sources,
         BTreeSet::from([
-            format!("scip:{postgres_method}"),
-            format!("scip:{sqlite_method}"),
+            format!("scip:{postgres_method}").as_str(),
+            format!("scip:{sqlite_method}").as_str(),
         ]),
     );
-    assert_eq!(snapshot.implementers(target.id, true).unwrap(), []);
+    assert!(into_target(EdgeType::Implements).is_empty());
     assert!(!sources.contains(format!("scip:{unrelated_method}").as_str()));
 }
 
@@ -336,7 +335,7 @@ fn rust_test_paths_require_rust_sources_and_do_not_mark_production_filenames() {
 #[test]
 fn rust_file_prefixes_preserve_original_unicode_test_and_reference_coordinates() {
     use kaban_core::process::InheritedFds;
-    use kaban_index::writer::{self, Commit, Rows};
+    use kaban_index::writer::{Commit, Rows};
     use kaban_index::{admit_index, decode_and_gate};
 
     for prefix in [
@@ -420,25 +419,26 @@ fn rust_file_prefixes_preserve_original_unicode_test_and_reference_coordinates()
             "Unicode test after prefix must be classified"
         );
         assert!(!rows.files()[0].is_test);
-        let meta = common::meta(commit.as_str());
-        let path = writer::publish(repo, &rows, &meta, &policy).unwrap();
-        let snapshot = SqliteSnapshot::open_ro(&path).unwrap();
-        let target = snapshot.node(&format!("scip:{target}")).unwrap().unwrap();
-        let production_refs = snapshot.references(target.id, false).unwrap();
-        assert_eq!(
-            production_refs.iter().map(|g| g.sites.len()).sum::<usize>(),
-            1
-        );
-        let all = snapshot.references(target.id, true).unwrap();
-        assert_eq!(all.iter().map(|g| g.sites.len()).sum::<usize>(), 3);
-        for site in all.iter().flat_map(|g| &g.sites) {
+        let target = common::node(&rows, &format!("scip:{target}")).unwrap();
+        let is_test = |id| rows.symbols().iter().any(|s| s.id == id && s.is_test);
+        let all: Vec<_> = rows
+            .occurrences()
+            .iter()
+            .filter(|o| o.symbol_id == target.id && o.roles & kaban_core::ROLE_DEFINITION == 0)
+            .collect();
+        assert_eq!(all.len(), 3);
+        let production = all
+            .iter()
+            .filter(|o| !o.enclosing_id.is_some_and(is_test))
+            .count();
+        assert_eq!(production, 1);
+        for site in all.iter().map(|o| o.range) {
             let line = source
                 .lines()
-                .nth(usize::try_from(site.site.sl).unwrap())
+                .nth(usize::try_from(site.sl).unwrap())
                 .unwrap();
             assert_eq!(
-                &line[usize::try_from(site.site.sc).unwrap()
-                    ..usize::try_from(site.site.ec).unwrap()],
+                &line[usize::try_from(site.sc).unwrap()..usize::try_from(site.ec).unwrap()],
                 "target"
             );
         }

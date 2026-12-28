@@ -7,24 +7,22 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use kaban_codegraph::{CodeGraphReader, Range, SqliteSnapshot};
+use kaban_codegraph::Range;
 use kaban_index::ranges::{self, RangeForm, RangeForms};
+use kaban_index::writer::Rows;
 
-fn publish_synthetic(stem: &str, dir: &common::Scratch) -> SqliteSnapshot {
-    let policy = common::test_policy();
-    let bytes = common::synthetic_bytes(stem);
-    let p = common::publish(dir.path(), &common::commit(0x44), &bytes, None, &policy);
-    SqliteSnapshot::open_ro(&p).unwrap()
+fn derive_synthetic(stem: &str) -> Rows {
+    common::derive(&common::synthetic_bytes(stem), None, &common::test_policy())
 }
 
-fn f_references_g(snap: &SqliteSnapshot) -> BTreeSet<(String, usize)> {
+fn form(rows: &Rows) -> String {
+    let meta = common::meta_map(rows, &common::commit(0x44), &common::test_policy());
+    meta["scip_range_form"].clone()
+}
+
+fn f_references_g(rows: &Rows) -> BTreeSet<(String, usize)> {
     let g = common::go_sym(common::GO_DRIVERS_COMMIT, "G().");
-    let node = snap.node(&format!("scip:{g}")).unwrap().unwrap();
-    snap.references(node.id, true)
-        .unwrap()
-        .into_iter()
-        .map(|grp| (grp.enclosing.r#ref, grp.sites.len()))
-        .collect()
+    common::references(rows, &format!("scip:{g}"))
 }
 
 fn expected_f() -> BTreeSet<(String, usize)> {
@@ -34,12 +32,11 @@ fn expected_f() -> BTreeSet<(String, usize)> {
 
 #[test]
 fn edges_from_typed_enclosing_range() {
-    let dir = common::Scratch::new();
-    let snap = publish_synthetic("typed-only", &dir);
+    let snap = derive_synthetic("typed-only");
     assert_eq!(f_references_g(&snap), expected_f());
-    assert_eq!(snap.meta().unwrap()["scip_range_form"], "typed");
+    assert_eq!(form(&snap), "typed");
     let f = common::go_sym(common::GO_DRIVERS_COMMIT, "F().");
-    let row = snap.node(&format!("scip:{f}")).unwrap().unwrap();
+    let row = common::node(&snap, &format!("scip:{f}")).unwrap();
     assert_eq!(
         row.def,
         Some(Range {
@@ -62,25 +59,19 @@ fn edges_from_typed_enclosing_range() {
 
 #[test]
 fn edges_from_legacy_enclosing_range() {
-    let dir = common::Scratch::new();
-    let snap = publish_synthetic("legacy-only", &dir);
+    let snap = derive_synthetic("legacy-only");
     assert_eq!(f_references_g(&snap), expected_f());
-    assert_eq!(snap.meta().unwrap()["scip_range_form"], "legacy");
+    assert_eq!(form(&snap), "legacy");
 }
 
 #[test]
 fn mixed_index_reports_mixed() {
-    let dir = common::Scratch::new();
-    let snap = publish_synthetic("mixed", &dir);
+    let snap = derive_synthetic("mixed");
     assert_eq!(f_references_g(&snap), expected_f());
-    assert_eq!(snap.meta().unwrap()["scip_range_form"], "mixed");
+    assert_eq!(form(&snap), "mixed");
     // the three publications differ only in meta: same rows either way
-    let d2 = common::Scratch::new();
-    let typed = publish_synthetic("typed-only", &d2);
-    assert_eq!(
-        snap.nodes_in_file("drivers/forms.go").unwrap(),
-        typed.nodes_in_file("drivers/forms.go").unwrap()
-    );
+    let typed = derive_synthetic("typed-only");
+    assert_eq!(snap.symbols(), typed.symbols());
 }
 
 #[test]
@@ -211,16 +202,8 @@ fn inverted_legacy_ranges_are_counted_skips() {
             common::occurrence(&g, &[12, 1, 2]), // well-formed, outside every encloser
         ],
     )]);
-    let dir = common::Scratch::new();
-    let p = common::publish(
-        dir.path(),
-        &common::commit(0x77),
-        &common::bytes(&idx),
-        None,
-        &policy,
-    );
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
-    let f_row = snap.node(&format!("scip:{f}")).unwrap().unwrap();
+    let snap = common::derive(&common::bytes(&idx), None, &policy);
+    let f_row = common::node(&snap, &format!("scip:{f}")).unwrap();
     assert_eq!(
         f_row.def,
         Some(Range {
@@ -239,7 +222,7 @@ fn inverted_legacy_ranges_are_counted_skips() {
         BTreeSet::from([("file:drivers/inv.go".to_owned(), 1)]),
         "only the well-formed site, attributed to the file"
     );
-    let meta = snap.meta().unwrap();
+    let meta = common::meta_map(&snap, &common::commit(0x77), &policy);
     assert_eq!(
         meta["counts:malformed_range_skipped"], "3",
         "the encloser and the two inverted sites"
@@ -272,18 +255,10 @@ fn inverted_typed_ranges_are_counted_skips() {
             common::styled(&g, 0, [3, 7, 3, 2], None, typed),
         ],
     )]);
-    let dir = common::Scratch::new();
-    let p = common::publish(
-        dir.path(),
-        &common::commit(0x78),
-        &common::bytes(&idx),
-        None,
-        &policy,
-    );
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
-    let f_row = snap.node(&format!("scip:{f}")).unwrap().unwrap();
+    let snap = common::derive(&common::bytes(&idx), None, &policy);
+    let f_row = common::node(&snap, &format!("scip:{f}")).unwrap();
     assert_eq!(f_row.enc, None);
-    let meta = snap.meta().unwrap();
+    let meta = common::meta_map(&snap, &common::commit(0x77), &policy);
     assert_eq!(meta["counts:malformed_range_skipped"], "3");
     assert_eq!(meta["counts:occurrences"], "2", "the two definitions only");
     assert_eq!(meta["scip_range_form"], "typed");

@@ -585,7 +585,7 @@ fn remove_tree_inner(
 /// Remove the `run-<pid>` directories of killed runs (§7) whose pid is observed dead. Never
 /// recover another run's permissions: its producer group may still be alive. Inaccessible
 /// entries remain for later cleanup. Returns the number removed.
-fn sweep_leftovers(dir: &AdmittedDir) -> usize {
+pub fn sweep_leftovers(dir: &AdmittedDir) -> usize {
     // Linux's admitted handle is O_PATH. Explicitly obtain a readable stream relative
     // to that retained inode; Dir::read_from would retain O_PATH and fail iteration.
     let Ok(readable) = rustix::fs::openat(
