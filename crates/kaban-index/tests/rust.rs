@@ -427,9 +427,15 @@ fn rust_file_prefixes_preserve_original_unicode_test_and_reference_coordinates()
             .filter(|o| o.symbol_id == target.id && o.roles & kaban_core::ROLE_DEFINITION == 0)
             .collect();
         assert_eq!(all.len(), 3);
+        // a test site: in a test file, inside a test scope or with the SCIP Test role
+        let file_is_test = |id| rows.files().iter().any(|f| f.id == id && f.is_test);
         let production = all
             .iter()
-            .filter(|o| !o.enclosing_id.is_some_and(is_test))
+            .filter(|o| {
+                !file_is_test(o.file_id)
+                    && !o.enclosing_id.is_some_and(is_test)
+                    && o.roles & kaban_core::ROLE_TEST == 0
+            })
             .count();
         assert_eq!(production, 1);
         for site in all.iter().map(|o| o.range) {

@@ -21,13 +21,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
-use kaban_index::identity_cli;
+use kaban_core::{MemoryStore as _, QueryLimits, SqlValue, Statement, ViewName};
 use kaban_index::isolate::namespaces::SELFCHECK_FAILED_TEXT;
-use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
-use kaban_policy::Policy;
+use kaban_store_sqlite::SqliteStore;
 use protobuf::Message;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 mod common;
@@ -145,7 +142,7 @@ fn kaban_index_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     cmd.arg("-c")
         .arg(&script)
         .arg(env!("CARGO_BIN_EXE_kaban-index"))
-        .args(args)
+        .args(with_db(home, args))
         .env("KABAN_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -185,7 +182,7 @@ fn kaban_index_bounded(
         .arg("-c")
         .arg(&script)
         .arg(env!("CARGO_BIN_EXE_kaban-index"))
-        .args(args)
+        .args(with_db(home, args))
         .env("KABAN_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -241,8 +238,75 @@ fn repo_dir(home: &Path, repo_id: &str) -> PathBuf {
     home.join("codegraph").join(repo_id)
 }
 
-fn snapshot_path(home: &Path, repo_id: &str, commit: &str) -> PathBuf {
-    repo_dir(home, repo_id).join(format!("{commit}.cg.db"))
+/// The project database every `index` call of these tests imports into (`--db`).
+fn db(home: &Path) -> PathBuf {
+    home.parent().expect("home has a parent").join("kaban.db")
+}
+
+/// `args` with `--db <db(home)>` after the `index` verb, unless the call names its own.
+fn with_db(home: &Path, args: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    if let Some(at) = args.iter().position(|a| *a == "index")
+        && !args.contains(&"--db")
+    {
+        all.insert(at + 1, "--db".to_owned());
+        all.insert(at + 2, db(home).to_str().unwrap().to_owned());
+    }
+    all
+}
+
+/// The rows of `sql` at the `code@<commit>` view of the project database, `None` when the
+/// database is absent or holds no layer of the commit.
+fn code_query(home: &Path, commit: &str, sql: &str) -> Option<Vec<Vec<SqlValue>>> {
+    if !db(home).is_file() {
+        return None;
+    }
+    let store = SqliteStore::open(&db(home), &home.join("keys")).unwrap();
+    let statement = Statement {
+        view: ViewName::Code(commit.parse().unwrap()),
+        sql: sql.into(),
+        params: Vec::new(),
+    };
+    store
+        .query(&statement, &QueryLimits::default())
+        .ok()
+        .map(|r| r.rows)
+}
+
+/// Remove the project database (and its WAL), so a commit imported before is absent again.
+fn drop_db(home: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{suffix}", db(home).display()));
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// Whether the commit was imported into the project database.
+fn imported(home: &Path, commit: &str) -> bool {
+    code_query(home, commit, "SELECT meta FROM code_meta()").is_some_and(|rows| rows.len() == 1)
+}
+
+/// The imported commit's meta (`code_meta()`), every value as text.
+fn meta_of(home: &Path, commit: &str) -> BTreeMap<String, String> {
+    let rows = code_query(home, commit, "SELECT meta FROM code_meta()")
+        .unwrap_or_else(|| panic!("{commit} imported"));
+    let [row] = rows.as_slice() else {
+        panic!("one meta row at {commit}: {rows:?}")
+    };
+    let SqlValue::Text(text) = &row[0] else {
+        panic!("meta text at {commit}: {row:?}")
+    };
+    let Value::Object(meta) = serde_json::from_str(text).unwrap() else {
+        panic!("a meta object at {commit}: {text}")
+    };
+    meta.into_iter()
+        .map(|(k, v)| match v {
+            Value::String(v) => (k, v),
+            other => (k, other.to_string()),
+        })
+        .collect()
 }
 
 /// The entry names of the repository's data directory, sorted.
@@ -290,7 +354,6 @@ fn index(home: &Path, repo: &Path, args: &[&str]) -> Output {
 #[test]
 #[ignore = "requires explicit trusted qualified Rust producer and real toolchain"]
 fn rust_actual_cli_publication_query() {
-    use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
     let producer = PathBuf::from(
         std::env::var_os("KABAN_TEST_RUST_PRODUCER").expect("explicit trusted producer"),
     );
@@ -371,13 +434,12 @@ fn rust_actual_cli_publication_query() {
             serde_json::json!(["registry", "toolchain"]),
             "the caller's registry and the pinned toolchain were the admitted resources"
         );
-        let snapshot = SqliteSnapshot::open_ro(&snapshot_path(&home, &id, &head(&repo))).unwrap();
         let source = if fixture == "minimal" {
             "src/lib.rs"
         } else {
             "app/src/lib.rs"
         };
-        assert_ne!(snapshot.nodes_in_file(source).unwrap(), []);
+        assert_rust_nodes(&home, &head(&repo), &[source]);
         assert!(!repo.join("target").exists());
         assert!(!wrapper_marker.exists());
         assert_eq!(
@@ -447,261 +509,17 @@ fn rust_fixture_repo(dir: &Path, fixture: &str) -> PathBuf {
     fs::canonicalize(dir).unwrap()
 }
 
-/// The fixture oracle (`fixtures/codegraph/rust-qualification/README.md`) over a published
-/// snapshot, every expectation derived from the fixture SOURCE (0-based lines, UTF-8 byte
-/// columns, end-exclusive): exact reference endpoints with their enclosing symbol, the three
-/// distinct `execute` symbols and the `IMPLEMENTS_MEMBER` edges between them, the Unicode-named
-/// item's byte range, one document-local and one external reference fact, the trait's two
-/// implementers and the tests of the production function (ri3-5).
-fn assert_rust_oracle(snapshot: &kaban_codegraph::SqliteSnapshot, fixture: &str) {
-    use kaban_codegraph::reader::TestsTarget;
-    use kaban_codegraph::{CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, Range};
-    type Site = (String, String, (u32, u32, u32, u32));
-    let nodes_of = |path: &str| {
-        let nodes = snapshot.nodes_in_file(path).unwrap();
-        assert_ne!(nodes, [], "{fixture}: nodes in {path}");
-        nodes
-    };
-    let one = |nodes: &[NodeRow], name: &str| {
-        let found: Vec<&NodeRow> = nodes.iter().filter(|node| node.name == name).collect();
-        assert_eq!(found.len(), 1, "{fixture}: definition {name}: {found:?}");
-        found[0].clone()
-    };
-    // the definition named `name` whose definition range starts on `line`
-    let at_line = |nodes: &[NodeRow], name: &str, line: u32| {
-        nodes
-            .iter()
-            .find(|node| node.name == name && node.def.is_some_and(|def| def.sl == line))
-            .unwrap_or_else(|| panic!("{fixture}: definition {name} on line {line}"))
-            .clone()
-    };
-    let span = |sl: u32, sc: u32, ec: u32| Range { sl, sc, el: sl, ec };
-    // every reference site of `node` as (enclosing ref, path, range)
-    let sites = |node: &NodeRow, include_tests: bool| -> std::collections::BTreeSet<Site> {
-        snapshot
-            .references(node.id, include_tests)
-            .unwrap()
-            .iter()
-            .flat_map(|group| {
-                group.sites.iter().map(|site| {
-                    let Range { sl, sc, el, ec } = site.site;
-                    (
-                        group.enclosing.r#ref.clone(),
-                        site.path.clone(),
-                        (sl, sc, el, ec),
-                    )
-                })
-            })
-            .collect()
-    };
-    let site = |enclosing: &NodeRow, path: &str, range: Range| -> Site {
-        let Range { sl, sc, el, ec } = range;
-        (enclosing.r#ref.clone(), path.to_owned(), (sl, sc, el, ec))
-    };
-    let references_edges = |node: &NodeRow| {
-        snapshot
-            .neighbours(
-                node.id,
-                Depth::new(1, &Limits::default()).unwrap(),
-                &[EdgeType::References],
-            )
-            .unwrap()
-    };
-    if fixture == "minimal" {
-        let lib = "src/lib.rs";
-        let nodes = nodes_of(lib);
-        for expected in [
-            "DatabaseDriver",
-            "Postgres",
-            "Sqlite",
-            "NotADriver",
-            "new",
-            "production",
-            "middle",
-            "leaf",
-            "function_value",
-            "café",
-        ] {
-            one(&nodes, expected);
-        }
-
-        // the trait method and each implementation method are three distinct symbols; the
-        // implementation methods carry IMPLEMENTS_MEMBER to the trait method and nothing else
-        let trait_execute = at_line(&nodes, "execute", 4);
-        let postgres_execute = at_line(&nodes, "execute", 12);
-        let sqlite_execute = at_line(&nodes, "execute", 18);
-        let executes: std::collections::BTreeSet<&str> = nodes
-            .iter()
-            .filter(|node| node.name == "execute")
-            .map(|node| node.r#ref.as_str())
-            .collect();
-        assert_eq!(
-            executes,
-            [&trait_execute, &postgres_execute, &sqlite_execute]
-                .map(|node| node.r#ref.as_str())
-                .into(),
-            "{fixture}: execute symbols"
-        );
-        let implements_member = snapshot
-            .neighbours(
-                trait_execute.id,
-                Depth::new(1, &Limits::default()).unwrap(),
-                &[EdgeType::ImplementsMember],
-            )
-            .unwrap();
-        let edges: std::collections::BTreeSet<(String, String)> = implements_member
-            .edges
-            .iter()
-            .map(|edge| (edge.from.clone(), edge.to.clone()))
-            .collect();
-        assert_eq!(
-            edges,
-            [&postgres_execute, &sqlite_execute]
-                .map(|node| (node.r#ref.clone(), trait_execute.r#ref.clone()))
-                .into(),
-            "{fixture}: IMPLEMENTS_MEMBER of the trait method"
-        );
-        let trait_node = one(&nodes, "DatabaseDriver");
-        let trait_members = snapshot.members(trait_node.id, &[]).unwrap();
-        assert_eq!(
-            trait_members
-                .iter()
-                .map(|node| &node.r#ref)
-                .collect::<Vec<_>>(),
-            [&trait_execute.r#ref],
-            "{fixture}: trait members"
-        );
-        let implementers: std::collections::BTreeSet<String> = snapshot
-            .implementers(trait_node.id, false)
-            .unwrap()
-            .iter()
-            .map(|node| node.name.clone())
-            .collect();
-        assert_eq!(
-            implementers,
-            ["Postgres", "Sqlite"].map(str::to_owned).into(),
-            "{fixture}: implementers"
-        );
-        // `Postgres::new` is a production definition (asserted above); the producer does not
-        // make inherent-impl methods CONTAINS children of the struct, so `members(Postgres)` is
-        // not an oracle fact here (RI-3 hand-back: unconfirmed, not weakened).
-
-        // exact reference endpoints: `production` -> `middle` -> `leaf`, `function_value` ->
-        // `leaf` as a value, `Postgres::execute` -> `production`; the two test sites of
-        // `production` (inline `tests::production_works`, `tests/integration.rs`) only with
-        // `include_tests`
-        let production = one(&nodes, "production");
-        let middle = one(&nodes, "middle");
-        let function_value = one(&nodes, "function_value");
-        assert_eq!(
-            sites(&middle, false),
-            [site(&production, lib, span(30, 4, 10))].into(),
-            "{fixture}: references of middle"
-        );
-        assert_eq!(
-            sites(&one(&nodes, "leaf"), false),
-            [
-                site(&middle, lib, span(34, 4, 8)),
-                site(&function_value, lib, span(42, 4, 8)),
-            ]
-            .into(),
-            "{fixture}: references of leaf"
-        );
-        let production_site = site(&postgres_execute, lib, span(13, 8, 18));
-        assert_eq!(
-            sites(&production, false),
-            [production_site.clone()].into(),
-            "{fixture}: production references without tests"
-        );
-        let production_works = one(&nodes, "production_works");
-        let integration_works = one(&nodes_of("tests/integration.rs"), "integration_works");
-        assert_eq!(
-            sites(&production, true),
-            [
-                production_site,
-                site(&production_works, lib, span(54, 26, 36)),
-                site(&integration_works, "tests/integration.rs", span(2, 43, 53)),
-            ]
-            .into(),
-            "{fixture}: production references with tests"
-        );
-        let tests: std::collections::BTreeSet<String> = snapshot
-            .tests_for(TestsTarget::Symbol(production.id))
-            .unwrap()
-            .iter()
-            .map(|link| link.test.r#ref.clone())
-            .collect();
-        assert_eq!(
-            tests,
-            [
-                production_works.r#ref.clone(),
-                integration_works.r#ref.clone()
-            ]
-            .into(),
-            "{fixture}: tests_for production"
-        );
-        assert!(production_works.is_test && integration_works.is_test);
-        assert!(!production.is_test && !postgres_execute.is_test);
-
-        // the Unicode-named item's byte range, its document-local `local` and the external
-        // `std::mem::size_of` it references
-        let cafe = one(&nodes, "café");
-        assert_eq!(cafe.def, Some(span(45, 7, 12)), "{fixture}: café range");
-        let from_cafe = references_edges(&cafe);
-        let referenced: std::collections::BTreeSet<&str> = from_cafe
-            .edges
-            .iter()
-            .filter(|edge| edge.from == cafe.r#ref)
-            .map(|edge| edge.to.as_str())
-            .collect();
-        let local = from_cafe
-            .nodes
-            .iter()
-            .find(|node| node.kind == NodeKind::Local)
-            .unwrap_or_else(|| panic!("{fixture}: local of café: {from_cafe:?}"));
-        let size_of = from_cafe
-            .nodes
-            .iter()
-            .find(|node| node.name == "size_of")
-            .unwrap_or_else(|| panic!("{fixture}: size_of from café: {from_cafe:?}"));
-        assert!(
-            size_of.external,
-            "{fixture}: size_of is external: {size_of:?}"
-        );
-        assert!(
-            referenced.contains(local.r#ref.as_str())
-                && referenced.contains(size_of.r#ref.as_str()),
-            "{fixture}: REFERENCES from café: {referenced:?}"
-        );
-        assert_eq!(local.def, Some(span(46, 8, 13)), "{fixture}: local range");
-        assert_eq!(
-            sites(local, false),
-            [site(&cafe, lib, span(47, 4, 9))].into(),
-            "{fixture}: references of local"
-        );
-        assert_eq!(
-            sites(size_of, false),
-            [site(&cafe, lib, span(47, 28, 35))].into(),
-            "{fixture}: references of size_of"
-        );
-    } else {
-        // `answer` references `qualification_support::base_value` and the macro-generated
-        // `generated_value`, each exactly once, on its one body line
-        let app_lib = "app/src/lib.rs";
-        let app = nodes_of(app_lib);
-        let answer = one(&app, "answer");
-        let generated_value = one(&app, "generated_value");
-        assert_eq!(
-            sites(&generated_value, false),
-            [site(&answer, app_lib, span(5, 42, 57))].into(),
-            "{fixture}: references of generated_value"
-        );
-        let support = nodes_of("support/src/lib.rs");
-        assert_eq!(
-            sites(&one(&support, "base_value"), false),
-            [site(&answer, app_lib, span(5, 27, 37))].into(),
-            "{fixture}: references of base_value"
-        );
+/// The imported commit defines nodes in each of `files` (the full fixture oracle over the
+/// derived rows is `runner.rs`'s `rust_actual_producer_runner_publication_query`).
+fn assert_rust_nodes(home: &Path, commit: &str, files: &[&str]) {
+    for file in files {
+        let nodes = code_query(
+            home,
+            commit,
+            &format!("SELECT id FROM code_nodes_in_file('{file}')"),
+        )
+        .unwrap_or_else(|| panic!("{commit} imported"));
+        assert_ne!(nodes, Vec::<Vec<SqlValue>>::new(), "nodes in {file}");
     }
 }
 
@@ -719,7 +537,7 @@ fn rust_real_acceptance(producer: &Path, sysroot: &Path, fixture: &str, isolatio
     }
     let repo = rust_fixture_repo(&s.path().join("repo"), fixture);
     let repo_s = repo.to_str().unwrap();
-    let id = trust(&home, &repo);
+    trust(&home, &repo);
 
     let started = Instant::now();
     let out = kaban_index_env(
@@ -779,18 +597,19 @@ fn rust_real_acceptance(producer: &Path, sysroot: &Path, fixture: &str, isolatio
         selected.as_str()
     };
     assert_eq!(report["isolation"], tier, "{fixture}: {report}");
-    let path = snapshot_path(&home, &id, &head(&repo));
-    assert!(path.is_file(), "{fixture}: {}", path.display());
-    let bytes = fs::metadata(&path).unwrap().len();
-    assert_eq!(report["snapshot_bytes"], bytes);
+    assert!(imported(&home, &head(&repo)), "{fixture}: imported");
     eprintln!(
-        "rust acceptance {fixture} tier {tier}: doctor {} ms, index {} ms, snapshot {bytes} bytes, peak rss {}",
+        "rust acceptance {fixture} tier {tier}: doctor {} ms, index {} ms, peak rss {}",
         doctor_wall.as_millis(),
         report["wall_ms_per_indexer"]["rust"],
         report["peak_rss_bytes_per_indexer"]["rust"]
     );
-    let snapshot = kaban_codegraph::SqliteSnapshot::open_ro(&path).unwrap();
-    assert_rust_oracle(&snapshot, fixture);
+    let files: &[&str] = if fixture == "minimal" {
+        &["src/lib.rs", "tests/integration.rs"]
+    } else {
+        &["app/src/lib.rs", "support/src/lib.rs"]
+    };
+    assert_rust_nodes(&home, &head(&repo), files);
     assert!(
         !repo.join("target").exists(),
         "build outputs stay in scratch"
@@ -842,7 +661,7 @@ fn rust_cli_refuses_unqualified_producer_not_repository_config() {
     .unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "Cargo root"]);
-    let id = trust(&home, &repo);
+    trust(&home, &repo);
     let producer = fake_indexer(
         &fakes(&s),
         "kaban-rust-scip",
@@ -870,7 +689,7 @@ exit 99
     );
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "rust_capabilities_refused");
-    assert!(!snapshot_path(&home, &id, &head(&repo)).exists());
+    assert!(!imported(&home, &head(&repo)));
     fs::create_dir(repo.join(".cargo")).unwrap();
     fs::write(
         repo.join(".cargo/config.toml"),
@@ -885,7 +704,7 @@ exit 99
         &["--indexer", &override_arg, "--isolation", "off"],
     );
     assert_eq!(json(&out)["class"], "rust_capabilities_refused");
-    assert!(!snapshot_path(&home, &id, &head(&repo)).exists());
+    assert!(!imported(&home, &head(&repo)));
 }
 
 fn fake_rust_chain(root: &Path, body: &str) -> PathBuf {
@@ -1278,7 +1097,7 @@ fn rust_committed_source_policy_hit_skips_the_file_and_counts() {
     .unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "rust source"]);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let source = fakes(&s).join("rust.scip");
     let symbol = "kaban-rust-scip cargo fixture 0.1.0 lib/check().";
     let mut document = common::document(
@@ -1337,9 +1156,11 @@ fn rust_committed_source_policy_hit_skips_the_file_and_counts() {
             .contains(&serde_json::json!("policy_skipped_source")),
         "{report}"
     );
-    let snapshot = snapshot_path(&home, &repo_id, &head(&repo));
-    assert!(snapshot.exists(), "published");
-    assert_eq!(meta_of(&snapshot)["counts:policy_skipped_source"], "1");
+    assert!(imported(&home, &head(&repo)), "imported");
+    assert_eq!(
+        meta_of(&home, &head(&repo))["counts:policy_skipped_source"],
+        "1"
+    );
     assert_no_canary(&out, "committed Rust source");
 }
 
@@ -1364,7 +1185,7 @@ fn rust_over_bound_source_keeps_scip_test_roles_and_excludes_test_references() {
     .unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "rust source over the bound"]);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let source = fakes(&s).join("rust.scip");
     let prod = "kaban-rust-scip cargo fixture 0.1.0 lib/prod().";
     let helper = "kaban-rust-scip cargo fixture 0.1.0 lib/tests/helper().";
@@ -1411,31 +1232,49 @@ fn rust_over_bound_source_keeps_scip_test_roles_and_excludes_test_references() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let report = json(&out);
     assert_eq!(report["counts"]["source_classified_by_path"], 1, "{report}");
-    let snap = SqliteSnapshot::open_ro(&snapshot_path(&home, &repo_id, &head(&repo))).unwrap();
-    let node = |sym: &str| snap.node(&format!("scip:{sym}")).unwrap().expect(sym);
-    let (prod, helper, t) = (node(prod), node(helper), node(t));
-    assert!(!prod.is_test, "a production symbol under src/");
-    assert!(
-        helper.is_test,
-        "the SCIP Test role on the definition stands"
-    );
-    assert!(t.is_test, "the SCIP Test role on the definition stands");
-    let sites = |id, include_tests| -> usize {
-        snap.references(id, include_tests)
-            .unwrap()
-            .iter()
-            .map(|g| g.sites.len())
-            .sum()
+    let c = head(&repo);
+    let rows = |sql: &str| code_query(&home, &c, sql).expect("imported");
+    let int = |v: &SqlValue| matches!(v, SqlValue::Integer(n) if *n != 0);
+    // (id, is_test) of the node whose raw SCIP symbol is `raw`
+    let node = |raw: &str| {
+        let found = rows(&format!(
+            "SELECT id, is_test FROM code_nodes_in_file('src/lib.rs') WHERE raw = '{raw}'"
+        ));
+        let [row] = found.as_slice() else {
+            panic!("one node {raw}: {found:?}")
+        };
+        let SqlValue::Text(id) = &row[0] else {
+            panic!("an id: {row:?}")
+        };
+        (id.clone(), int(&row[1]))
     };
-    assert_eq!(sites(prod.id, true), 1, "the call inside helper");
+    let is_test = |id: &str| int(&rows(&format!("SELECT is_test FROM code_node('{id}')"))[0][0]);
+    // the reference sites of `node`; without tests, none of a test symbol or inside one
+    let sites = |node: &(String, bool), include_tests: bool| -> usize {
+        rows(&format!(
+            "SELECT roles, enclosing FROM code_occurrences('{}')",
+            node.0
+        ))
+        .iter()
+        .filter(|r| matches!(r[0], SqlValue::Integer(roles) if roles & i64::from(kaban_core::ROLE_DEFINITION) == 0))
+        .filter(|r| {
+            include_tests || (!node.1 && !matches!(&r[1], SqlValue::Text(e) if is_test(e)))
+        })
+        .count()
+    };
+    let (prod, helper, t) = (node(prod), node(helper), node(t));
+    assert!(!prod.1, "a production symbol under src/");
+    assert!(helper.1, "the SCIP Test role on the definition stands");
+    assert!(t.1, "the SCIP Test role on the definition stands");
+    assert_eq!(sites(&prod, true), 1, "the call inside helper");
     assert_eq!(
-        sites(prod.id, false),
+        sites(&prod, false),
         0,
         "a reference inside a test symbol is a test reference"
     );
-    assert_eq!(sites(helper.id, true), 1, "the call inside t");
+    assert_eq!(sites(&helper, true), 1, "the call inside t");
     assert_eq!(
-        sites(helper.id, false),
+        sites(&helper, false),
         0,
         "a reference to a test symbol is a test reference"
     );
@@ -1450,7 +1289,7 @@ fn project_root_hit_is_masked_and_counted_but_the_valid_root_is_not_refused() {
     let home = s.home();
     fs::write(home.join("config.yaml"), "index:\n  policy_scan: true\n").unwrap();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let policy = s.path().join("policy.yaml");
     fs::write(
         &policy,
@@ -1487,10 +1326,7 @@ fn project_root_hit_is_masked_and_counted_but_the_valid_root_is_not_refused() {
         report["policy_redacted_meta_per_indexer"]["go"],
         serde_json::json!(["uri-scheme"])
     );
-    assert!(
-        snapshot_path(&home, &repo_id, &head(&repo)).exists(),
-        "published"
-    );
+    assert!(imported(&home, &head(&repo)), "published");
     // a root naming another repository is still refused, redaction or not
     fs::write(&scip, scip_bytes("file:///somewhere/else", "scip-go", None)).unwrap();
     let other = go_repo(&s.path().join("other"));
@@ -1527,7 +1363,7 @@ fn policy_scan_off_by_default_publishes_a_meta_hit_untouched() {
     let s = Scratch::new("policy-scan-off");
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let policy = canary_policy_file(s.path());
     let fakes_dir = fakes(&s);
     let canary_tool = fakes_dir.join("canary-tool.scip");
@@ -1555,9 +1391,8 @@ fn policy_scan_off_by_default_publishes_a_meta_hit_untouched() {
     let report = json(&out);
     assert_eq!(report["policy_scan"], false);
     assert!(report.get("policy_redacted_meta_per_indexer").is_none());
-    let snapshot = snapshot_path(&home, &repo_id, &head(&repo));
-    assert!(snapshot.exists(), "published");
-    let meta = meta_of(&snapshot);
+    assert!(imported(&home, &head(&repo)), "imported");
+    let meta = meta_of(&home, &head(&repo));
     assert!(
         meta["indexer:go"].starts_with("CANARY_TOOL "),
         "untouched: {}",
@@ -1686,49 +1521,6 @@ fn lingering_indexer(s: &Scratch, repo: &Path) -> PathBuf {
 
 fn indexer_arg(path: &Path) -> String {
     format!("go={}", path.display())
-}
-
-/// Publish a snapshot straight into the admitted directory through the library (the writer
-/// tests' pipeline) with the given provenance: the `gc` and `status` fixtures.
-fn publish_with(
-    home: &Path,
-    repo_id: &str,
-    commit: &str,
-    provenance: Provenance,
-    policy_version: &str,
-) {
-    let policy = Policy::empty();
-    let bytes = common::fixture_bytes("synthetic/typed-only.scip");
-    let gated = common::gated(&bytes, &policy);
-    let admitted = kaban_index::admit_index(&gated);
-    let rows = Rows::derive(&admitted, None, &policy);
-    let meta = Meta {
-        commit: Commit::parse(commit).unwrap(),
-        repo_id: repo_id.to_owned(),
-        policy_version: policy_version.to_owned(),
-        provenance,
-    };
-    let dir = identity_cli::admit_repo_dir(home, repo_id).unwrap();
-    writer::publish_admitted(&dir.handle, &rows, &meta, &policy, writer::dir_fsync).unwrap();
-}
-
-fn provenance(tier: kaban_codegraph::IsolationTier, detail: &str) -> Provenance {
-    Provenance {
-        isolation: tier,
-        isolation_detail: detail.to_owned(),
-        resources: vec!["modcache"],
-        container_image_digest: None,
-    }
-}
-
-/// The `meta` table of a snapshot.
-fn meta_of(path: &Path) -> BTreeMap<String, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut stmt = conn.prepare("SELECT key, value FROM meta").unwrap();
-    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
 }
 
 /// The `doctor` selection line's tier word (`tier selected: <tier> (...)`).
@@ -1901,15 +1693,14 @@ fn cli_index_exit_codes() {
         serde_json::json!(["canary-cred"])
     );
     assert!(!stderr(&out).contains("CANARY_TOOL"));
-    let masked = snapshot_path(&home, &repo_id, &second);
-    let meta = meta_of(&masked);
+    let meta = meta_of(&home, &second);
     assert!(
         meta["indexer:go"].starts_with("[policy:canary-cred] "),
         "{}",
         meta["indexer:go"]
     );
     assert_eq!(meta["counts:policy_redacted_meta"], "2");
-    fs::remove_file(&masked).unwrap();
+    drop_db(&home);
     fs::remove_file(home.join("config.yaml")).unwrap();
 
     // 4: an indexer in untrusted mode (group writable)
@@ -1938,7 +1729,7 @@ fn cli_index_exit_codes() {
         "the gated log is kept: {:?}",
         names(&home, &repo_id)
     );
-    assert!(!snapshot_path(&home, &repo_id, &second).exists());
+    assert!(!imported(&home, &second));
 
     // 6: output cap
     let flood = fake_indexer(&fakes_dir, "flood", "exec cat /dev/zero");
@@ -1987,7 +1778,7 @@ fn cli_index_exit_codes() {
     // 0: the good indexer, the snapshot written
     let out = index(&home, &repo, &["--indexer", &good_arg, off[0], off[1]]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(snapshot_path(&home, &repo_id, &second).exists());
+    assert!(imported(&home, &second));
 }
 
 // exit 5: the data directory cannot take the scratch or the snapshot
@@ -2007,7 +1798,7 @@ fn cli_index_write_error_is_exit_5() {
     fs::set_permissions(repo_dir(&home, &repo_id), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     assert_eq!(json(&out)["exit"], 5);
-    assert!(!snapshot_path(&home, &repo_id, &head(&repo)).exists());
+    assert!(!imported(&home, &head(&repo)));
 }
 
 // exit 8: `required` without an isolating tier. On a host where the namespaces tier is
@@ -2124,125 +1915,6 @@ fn cli_refuses_commit_not_head() {
 // slice 5: gc keeps HEAD + N by commit date, unknown commits first; dry-run; prune-corrupt;
 // stale-policy; leftovers swept
 
-#[test]
-fn cli_gc_keep() {
-    let s = Scratch::new("gc");
-    let home = s.home();
-    let repo = go_repo(&s.path().join("repo"));
-    let c1 = head(&repo);
-    let c2 = commit_more(&repo, 2, "2026-10-26T09:04:36Z");
-    let c3 = commit_more(&repo, 3, "2026-10-26T09:53:10Z");
-    let c4 = commit_more(&repo, 4, "2026-10-26T10:41:44Z");
-    let repo_id = trust(&home, &repo);
-    let unknown = "ff".repeat(20);
-    let prov = || provenance(kaban_codegraph::IsolationTier::None, "none");
-    for c in [&c1, &c2, &c3, &c4, &unknown] {
-        publish_with(&home, &repo_id, c, prov(), "pv-current");
-    }
-    let dir = repo_dir(&home, &repo_id);
-    fs::write(dir.join(format!("{c1}.go.a.log")), "log").unwrap();
-    // a dead run's scratch and temp file (§7 leftovers)
-    fs::create_dir_all(dir.join("run-999999").join("out")).unwrap();
-    fs::write(dir.join(format!("{c2}.cg.db.tmp-999999")), "tmp").unwrap();
-    let repo_s = repo.to_str().unwrap();
-
-    // dry run: the plan, nothing deleted (the leftovers are swept even so)
-    let out = kaban_index(&home, &["gc", "--repo", repo_s, "--keep", "1", "--dry-run"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let gc = &json(&out)["gc"];
-    assert_eq!(gc["dry_run"], true);
-    assert_eq!(gc["keep"], serde_json::json!([c4, c3]));
-    assert_eq!(
-        gc["collect"],
-        serde_json::json!([
-            [unknown, "unknown_commit"],
-            [c2, "beyond_keep"],
-            [c1, "beyond_keep"]
-        ])
-    );
-    assert_eq!(gc["removed"], serde_json::json!([]));
-    assert_eq!(gc["swept_leftovers"], 2);
-    for c in [&c1, &c2, &c3, &c4, &unknown] {
-        assert!(
-            snapshot_path(&home, &repo_id, c).exists(),
-            "dry-run kept {c}"
-        );
-    }
-    assert!(!dir.join("run-999999").exists());
-    assert!(!dir.join(format!("{c2}.cg.db.tmp-999999")).exists());
-    let err = stderr(&out);
-    assert!(err.contains(&format!("gc: keep {c4}")), "{err}");
-    assert!(
-        err.contains(&format!("gc: collect {unknown} (unknown_commit) [dry-run]")),
-        "{err}"
-    );
-
-    // the real collection: the snapshot, its log and nothing else of HEAD and c3
-    let out = kaban_index(&home, &["gc", "--repo", repo_s, "--keep", "1"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(
-        json(&out)["gc"]["removed"],
-        serde_json::json!([unknown, c2, c1])
-    );
-    let mut expected = vec![
-        format!("{c3}.cg.db"),
-        format!("{c4}.cg.db"),
-        "trust".to_owned(),
-    ];
-    expected.sort();
-    assert_eq!(names(&home, &repo_id), expected);
-
-    // --prune-corrupt: garbage under the final name of a known commit (within keep) goes only
-    // with the flag; the good ones stay
-    fs::write(dir.join(format!("{c1}.cg.db")), b"not a database").unwrap();
-    fs::set_permissions(
-        dir.join(format!("{c1}.cg.db")),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    let out = kaban_index(&home, &["gc", "--repo", repo_s, "--keep", "5"]);
-    assert_eq!(code(&out), 0);
-    assert!(
-        dir.join(format!("{c1}.cg.db")).exists(),
-        "without the flag it stays"
-    );
-    let out = kaban_index(
-        &home,
-        &["gc", "--repo", repo_s, "--keep", "5", "--prune-corrupt"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(json(&out)["gc"]["removed"], serde_json::json!([c1]));
-    assert!(stderr(&out).contains(&format!("gc: collect {c1} (corrupt)")));
-    assert!(snapshot_path(&home, &repo_id, &c3).exists());
-
-    // --stale-policy: a policy_version other than the current policy's hash goes
-    let out = kaban_index(
-        &home,
-        &["gc", "--repo", repo_s, "--keep", "5", "--stale-policy"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(
-        json(&out)["gc"]["removed"],
-        serde_json::json!([c4, c3]),
-        "both carry pv-current, not the empty policy's hash"
-    );
-    publish_with(
-        &home,
-        &repo_id,
-        &c4,
-        prov(),
-        Policy::empty().effective_hash(),
-    );
-    publish_with(&home, &repo_id, &c3, prov(), "pv-other");
-    let out = kaban_index(
-        &home,
-        &["gc", "--repo", repo_s, "--keep", "5", "--stale-policy"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(json(&out)["gc"]["removed"], serde_json::json!([c3]));
-    assert!(snapshot_path(&home, &repo_id, &c4).exists());
-}
-
 // ---------------------------------------------------------------------------------------------
 // slice 6: doctor lists every tier (the deferred container row), the selection, the platform
 // notes, the trust state before and after the mark, the trust text
@@ -2309,8 +1981,7 @@ fn cli_doctor_lists_tiers() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// slice 7: status shows the live path, trust, identity and every snapshot's provenance; a
-// `published_unsynced` snapshot is re-verified and its marker cleared
+// slice 7: status shows the live path, trust and identity
 
 #[test]
 fn cli_status_shows_provenance() {
@@ -2318,39 +1989,7 @@ fn cli_status_shows_provenance() {
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
     let repo_s = repo.to_str().unwrap();
-    let c1 = head(&repo);
     let repo_id = trust(&home, &repo);
-    let c2 = "22".repeat(20);
-    publish_with(
-        &home,
-        &repo_id,
-        &c1,
-        provenance(
-            kaban_codegraph::IsolationTier::Namespaces,
-            "unshare=/usr/bin/unshare kernel=7.0.12 overlay=none",
-        ),
-        "pv",
-    );
-    publish_with(
-        &home,
-        &repo_id,
-        &c2,
-        provenance(kaban_codegraph::IsolationTier::None, "none"),
-        "pv",
-    );
-    let dir = repo_dir(&home, &repo_id);
-    // the marker of a publication whose directory fsync failed
-    let marker = dir.join(format!("{c2}.cg.db.unsynced"));
-    fs::write(&marker, b"").unwrap();
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
-    // a corrupt third
-    let c3 = "33".repeat(20);
-    fs::write(dir.join(format!("{c3}.cg.db")), b"garbage").unwrap();
-    fs::set_permissions(
-        dir.join(format!("{c3}.cg.db")),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
 
     let out = kaban_index(&home, &["status", "--repo", repo_s]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -2362,109 +2001,12 @@ fn cli_status_shows_provenance() {
     assert!(err.contains(&format!("repo_id: {repo_id}")), "{err}");
     assert!(err.contains("trust: trusted"), "{err}");
     assert!(err.contains("identity: resolved"), "{err}");
-    assert!(
-        err.contains(&format!(
-            "snapshot {c1}: isolation=namespaces isolation_detail=unshare=/usr/bin/unshare kernel=7.0.12 overlay=none resources=modcache languages=go"
-        )),
-        "{err}"
-    );
-    assert!(err.contains("state=ok"), "{err}");
-    assert!(
-        err.contains(&format!(
-            "snapshot {c2}: isolation=none isolation_detail=none resources=modcache"
-        )),
-        "{err}"
-    );
-    assert!(
-        err.contains("state=re-verified (unsynced marker cleared)"),
-        "{err}"
-    );
-    assert!(
-        !marker.exists(),
-        "the marker is cleared after re-verification"
-    );
-    assert!(
-        err.contains(&format!("snapshot {c3}: isolation=? isolation_detail=? resources=? languages=? bytes=7 state=corrupt")),
-        "{err}"
-    );
-    let report = json(&out);
-    assert_eq!(report["status"]["trust"], "trusted");
-    let snaps = report["status"]["snapshots"].as_array().unwrap();
-    assert_eq!(snaps.len(), 3, "sorted by commit");
-    let by_commit = |snaps: &[Value], c: &str| {
-        snaps
-            .iter()
-            .find(|s| s["commit"] == c)
-            .cloned()
-            .unwrap_or_else(|| panic!("snapshot {c} listed"))
-    };
-    let s1 = by_commit(snaps, &c1);
-    assert_eq!(s1["isolation"], "namespaces");
-    assert_eq!(s1["resources"], "modcache");
-    assert_eq!(s1["state"], "ok");
-    assert_eq!(by_commit(snaps, &c2)["state"], "reverified");
-    assert_eq!(by_commit(snaps, &c3)["state"], "corrupt");
-    // the second status: the re-verified one is ordinary now
-    let out = kaban_index(&home, &["status", "--repo", repo_s]);
-    let snaps = json(&out)["status"]["snapshots"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(by_commit(&snaps, &c2)["state"], "ok");
+    assert_eq!(json(&out)["status"]["trust"], "trusted");
     // a repository without a mark: status still answers (exit 0), trust not trusted
     let other = go_repo(&s.path().join("other"));
     let out = kaban_index(&home, &["status", "--repo", other.to_str().unwrap()]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(stderr(&out).contains("trust: not trusted"));
-    assert!(stderr(&out).contains("snapshots: none"));
-}
-
-// the `index` side of U1 residual 3: an existing snapshot with the marker is re-verified by
-// `index` (already_indexed, marker cleared); a corrupt one is exit 5 and never overwritten
-#[test]
-fn index_reverifies_an_unsynced_snapshot_and_refuses_to_overwrite_a_corrupt_one() {
-    let s = Scratch::new("unsynced-index");
-    let home = s.home();
-    let repo = go_repo(&s.path().join("repo"));
-    let good = good_indexer(&s, &repo);
-    let c1 = head(&repo);
-    let repo_id = trust(&home, &repo);
-    publish_with(
-        &home,
-        &repo_id,
-        &c1,
-        provenance(kaban_codegraph::IsolationTier::None, "none"),
-        "pv",
-    );
-    let dir = repo_dir(&home, &repo_id);
-    let marker = dir.join(format!("{c1}.cg.db.unsynced"));
-    fs::write(&marker, b"").unwrap();
-    let before = fs::read(snapshot_path(&home, &repo_id, &c1)).unwrap();
-    let out = index(
-        &home,
-        &repo,
-        &["--indexer", &indexer_arg(&good), "--isolation", "off"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(json(&out)["class"], "already_indexed");
-    assert!(!marker.exists(), "re-verified, marker cleared");
-    assert_eq!(
-        fs::read(snapshot_path(&home, &repo_id, &c1)).unwrap(),
-        before
-    );
-    // corrupt existing: exit 5, untouched
-    fs::write(snapshot_path(&home, &repo_id, &c1), b"garbage").unwrap();
-    let out = index(
-        &home,
-        &repo,
-        &["--indexer", &indexer_arg(&good), "--isolation", "off"],
-    );
-    assert_eq!(code(&out), 5, "{}", stderr(&out));
-    assert_eq!(json(&out)["class"], "snapshot_corrupt");
-    assert_eq!(
-        fs::read(snapshot_path(&home, &repo_id, &c1)).unwrap(),
-        b"garbage"
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2477,12 +2019,13 @@ fn cli_purge_derived_removes_all() {
     let repo = go_repo(&s.path().join("repo"));
     let c1 = head(&repo);
     let repo_id = trust(&home, &repo);
-    let prov = provenance(kaban_codegraph::IsolationTier::None, "none");
-    publish_with(&home, &repo_id, &c1, prov.clone(), "pv");
-    publish_with(&home, &repo_id, &"44".repeat(20), prov, "pv");
     let dir = repo_dir(&home, &repo_id);
-    fs::write(dir.join(format!("{c1}.go.a.log")), "log").unwrap();
-    fs::write(dir.join(format!("{c1}.cg.db.unsynced")), "").unwrap();
+    for name in ["a", "b"].map(|run| format!("{c1}.go.{run}.log")) {
+        fs::write(dir.join(name), "log").unwrap();
+    }
+    for name in ["a", "b"].map(|run| format!("{}.go.{run}.log", "44".repeat(20))) {
+        fs::write(dir.join(name), "log").unwrap();
+    }
     fs::create_dir_all(dir.join("run-424242").join("cache")).unwrap();
     fs::write(dir.join("run-424242").join("cache").join("x"), "x").unwrap();
     assert!(names(&home, &repo_id).len() > 4);
@@ -2574,7 +2117,7 @@ fn trust_revalidated_before_each_spawn() {
         !repo_dir(&home, &repo_id).join("trust").exists(),
         "the mark is revoked"
     );
-    assert!(!snapshot_path(&home, &repo_id, &c1).exists());
+    assert!(!imported(&home, &c1));
     assert!(
         repo_dir(&home, &repo_id)
             .join(format!("{c1}.go.a.log"))
@@ -2657,7 +2200,7 @@ fn isolation_recorded_in_provenance_and_report() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let report = json(&out);
     assert_eq!(report["isolation"], selected);
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c1));
+    let meta = meta_of(&home, &c1);
     assert_eq!(meta["isolation"], selected);
     assert_eq!(
         meta["isolation_detail"],
@@ -2708,7 +2251,7 @@ fn isolation_recorded_in_provenance_and_report() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let report = json(&out);
     assert_eq!(report["isolation"], "none");
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c2));
+    let meta = meta_of(&home, &c2);
     assert_eq!(meta["isolation"], "none");
     assert!(meta.contains_key("resources"), "{meta:?}");
 }
@@ -2777,7 +2320,6 @@ fn report_has_peak_rss_and_overrides() {
         counts["symbols"].as_u64().unwrap() >= 3,
         "the file node, the struct and the method at least: {counts}"
     );
-    assert!(report["snapshot_bytes"].as_u64().unwrap() > 0);
     assert_eq!(report["exit"], 0);
     assert_eq!(report["ok"], true);
 }
@@ -2930,7 +2472,7 @@ fn partial_writes_only_successful_languages() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "ts marker"]);
     let c = head(&repo);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let fakes_dir = fakes(&s);
     let good = good_indexer(&s, &repo);
     let failing_ts = fake_indexer(&fakes_dir, "scip-typescript", "exit 1");
@@ -2950,10 +2492,7 @@ fn partial_writes_only_successful_languages() {
     );
     assert_eq!(code(&out), 6, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "indexer_failed");
-    assert!(
-        !snapshot_path(&home, &repo_id, &c).exists(),
-        "nothing written"
-    );
+    assert!(!imported(&home, &c), "nothing written");
     let out = index(
         &home,
         &repo,
@@ -2980,7 +2519,7 @@ fn partial_writes_only_successful_languages() {
         "{}",
         report["warnings"]
     );
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c));
+    let meta = meta_of(&home, &c);
     assert_eq!(meta["languages"], "go");
     // --languages narrows the run to one language: no partial needed
     let c2 = commit_more(&repo, 2, "2026-10-26T09:04:36Z");
@@ -2999,7 +2538,7 @@ fn partial_writes_only_successful_languages() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(json(&out)["languages"], serde_json::json!(["go"]));
-    assert!(snapshot_path(&home, &repo_id, &c2).exists());
+    assert!(imported(&home, &c2));
     // both succeeding: the documented limitation, nothing written
     let c3 = commit_more(&repo, 3, "2026-10-26T09:53:10Z");
     let ts_src = fakes_dir.join("ts.scip");
@@ -3028,7 +2567,7 @@ fn partial_writes_only_successful_languages() {
     );
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "multi_language_not_in_this_release");
-    assert!(!snapshot_path(&home, &repo_id, &c3).exists());
+    assert!(!imported(&home, &c3));
     // a requested language without a marker
     let out = index(
         &home,
@@ -3039,8 +2578,7 @@ fn partial_writes_only_successful_languages() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// negative paths: project_root_mismatch (exit 6, indexer_failed, reason in the report); a
-// snapshot already present is not overwritten (already_indexed, exit 0)
+// negative path: project_root_mismatch (exit 6, indexer_failed, reason in the report)
 
 #[test]
 fn project_root_mismatch_refuses_the_snapshot() {
@@ -3051,7 +2589,7 @@ fn project_root_mismatch_refuses_the_snapshot() {
     let src = fakes_dir.join("elsewhere.scip");
     fs::write(&src, scip_bytes("file:///somewhere/else", "scip-go", None)).unwrap();
     let indexer = copying_indexer_named(&fakes_dir, "scip-go", &src);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let out = index(
         &home,
         &repo,
@@ -3065,92 +2603,7 @@ fn project_root_mismatch_refuses_the_snapshot() {
         !stderr(&out).contains("somewhere"),
         "the value is not echoed"
     );
-    assert!(!snapshot_path(&home, &repo_id, &head(&repo)).exists());
-}
-
-#[test]
-fn already_indexed_writes_nothing_and_exits_0() {
-    let s = Scratch::new("already");
-    let home = s.home();
-    let repo = go_repo(&s.path().join("repo"));
-    let good = good_indexer(&s, &repo);
-    let repo_id = trust(&home, &repo);
-    let c = head(&repo);
-    let out = index(
-        &home,
-        &repo,
-        &["--indexer", &indexer_arg(&good), "--isolation", "off"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(json(&out)["class"].is_null());
-    let path = snapshot_path(&home, &repo_id, &c);
-    let before = fs::read(&path).unwrap();
-    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-    let canary = s.path().join("ran-again");
-    let spy = fake_indexer(
-        &fakes(&s),
-        "spy",
-        &format!("touch '{}'\nexit 0", canary.display()),
-    );
-    let out = index(
-        &home,
-        &repo,
-        &["--indexer", &indexer_arg(&spy), "--isolation", "off"],
-    );
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let report = json(&out);
-    assert_eq!(report["class"], "already_indexed");
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["commit"], c);
-    assert!(stderr(&out).contains("already indexed"));
-    assert!(!canary.exists(), "no indexer started");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
-}
-
-// a successful `index` applies `gc --keep 5`: seven indexed commits leave at most HEAD plus 5
-// snapshots, the newest among them; the outcome is in the report's `gc` half
-#[test]
-fn index_applies_gc_keep_5_after_a_successful_write() {
-    let s = Scratch::new("index-gc");
-    let home = s.home();
-    let repo = go_repo(&s.path().join("repo"));
-    let good = good_indexer(&s, &repo);
-    let repo_id = trust(&home, &repo);
-    let mut commits = vec![head(&repo)];
-    let mut last = None;
-    for n in 1..=7u32 {
-        if n > 1 {
-            commits.push(commit_more(&repo, n, &format!("2026-11-{n:02}T00:00:00Z")));
-        }
-        let out = index(
-            &home,
-            &repo,
-            &["--indexer", &indexer_arg(&good), "--isolation", "off"],
-        );
-        assert_eq!(code(&out), 0, "index {n}: {}", stderr(&out));
-        last = Some(json(&out));
-    }
-    let snapshots: Vec<String> = names(&home, &repo_id)
-        .into_iter()
-        .filter(|n| n.ends_with(".cg.db"))
-        .collect();
-    assert!(
-        snapshots.len() <= 6,
-        "HEAD plus 5 at most, got {snapshots:?}"
-    );
-    assert!(snapshot_path(&home, &repo_id, &commits[6]).is_file());
-    assert!(!snapshot_path(&home, &repo_id, &commits[0]).exists());
-    let report = last.unwrap();
-    assert!(
-        report["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|w| w != "gc_failed")
-    );
-    assert_eq!(report["gc"]["removed"], serde_json::json!([commits[0]]));
-    assert_eq!(report["gc"]["keep"][0], commits[6]);
+    assert!(!imported(&home, &head(&repo)));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3251,68 +2704,6 @@ fn go_drivers_repo(dir: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap()
 }
 
-/// The golden table dumps of `tests/goldens.rs` (same SQL, same formatting).
-fn table_dumps(path: &Path) -> Vec<(&'static str, String)> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let dump = |sql: &str| {
-        let mut stmt = conn.prepare(sql).unwrap();
-        let cols = stmt.column_count();
-        let mut out = String::new();
-        let rows = stmt
-            .query_map([], |r| {
-                (0..cols)
-                    .map(|i| {
-                        r.get_ref(i).map(|v| match v {
-                            rusqlite::types::ValueRef::Null => "NULL".to_owned(),
-                            rusqlite::types::ValueRef::Integer(n) => n.to_string(),
-                            rusqlite::types::ValueRef::Real(f) => f.to_string(),
-                            rusqlite::types::ValueRef::Text(t) => {
-                                String::from_utf8_lossy(t).replace(['\t', '\n'], " ")
-                            }
-                            rusqlite::types::ValueRef::Blob(b) => format!("<{} bytes>", b.len()),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap();
-        for r in rows {
-            let _ = writeln!(out, "{}", r.unwrap().join("\t"));
-        }
-        out
-    };
-    vec![
-        (
-            "files",
-            dump("SELECT id, path, language, is_test, lines FROM files ORDER BY id"),
-        ),
-        (
-            "symbols",
-            dump(
-                "SELECT id, kind, ref, key, label, name, file_id, def_sl, def_sc, def_el, def_ec, \
-                 enc_sl, enc_sc, enc_el, enc_ec, external, is_test, ident_terms, \
-                 length(signature), length(doc) FROM symbols ORDER BY id",
-            ),
-        ),
-        (
-            "edges",
-            dump(
-                "SELECT (SELECT ref FROM symbols WHERE id = e.src), e.type, \
-                 (SELECT ref FROM symbols WHERE id = e.dst), e.weight FROM edges e \
-                 ORDER BY e.src, e.type, e.dst",
-            ),
-        ),
-        (
-            "occurrences",
-            dump(
-                "SELECT f.path, o.sl, o.sc, o.el, o.ec, (SELECT ref FROM symbols WHERE id = o.symbol_id), \
-                 o.roles, (SELECT ref FROM symbols WHERE id = o.enclosing_id) \
-                 FROM occurrences o JOIN files f ON f.id = o.file_id \
-                 ORDER BY o.file_id, o.sl, o.sc, o.el, o.ec, o.symbol_id, o.roles",
-            ),
-        ),
-    ]
-}
-
 #[test]
 fn index_go_drivers_real() {
     let Some(scip_go) = find_scip_go() else {
@@ -3358,18 +2749,16 @@ fn index_go_drivers_real() {
     assert_eq!(report["languages"], serde_json::json!(["go"]));
     let counts = &report["counts"];
     eprintln!(
-        "index_go_drivers_real: scip-go {version} under {selected} ({}); counts files={} symbols={} edges={} occurrences={}; snapshot_bytes={}; wall_ms={}; peak_rss={}",
+        "index_go_drivers_real: scip-go {version} under {selected} ({}); counts files={} symbols={} edges={} occurrences={}; wall_ms={}; peak_rss={}",
         report["isolation_detail"],
         counts["files"],
         counts["symbols"],
         counts["edges"],
         counts["occurrences"],
-        report["snapshot_bytes"],
         report["wall_ms_per_indexer"]["go"],
         report["peak_rss_bytes_per_indexer"]["go"]
     );
-    let path = snapshot_path(&home, &repo_id, &c2);
-    let meta = meta_of(&path);
+    let meta = meta_of(&home, &c2);
     assert_eq!(meta["isolation"], selected);
     assert!(!meta["union_reason"].is_empty(), "run B was unioned in");
     let golden_meta: BTreeMap<String, String> =
@@ -3388,16 +2777,6 @@ fn index_go_drivers_real() {
         ] {
             assert_eq!(meta[key], golden_meta[key], "{key} equals the CG3.4 golden");
         }
-        for (name, observed) in table_dumps(&path) {
-            let golden = fs::read_to_string(
-                common::fixtures_dir().join(format!("go-drivers/goldens/{name}.txt")),
-            )
-            .unwrap();
-            assert_eq!(
-                observed, golden,
-                "{name}: the real run's rows equal the CG3.4 golden"
-            );
-        }
         let differing: Vec<&str> = golden_meta
             .iter()
             .filter(|(k, v)| meta.get(*k) != Some(*v))
@@ -3408,20 +2787,15 @@ fn index_go_drivers_real() {
         );
     } else {
         eprintln!(
-            "index_go_drivers_real: scip-go {version} is not the fixture's 0.2.7; sizes and counts compared only: golden files={} symbols={} edges={} occurrences={} bytes={}",
+            "index_go_drivers_real: scip-go {version} is not the fixture's 0.2.7; counts compared only: golden files={} symbols={} edges={} occurrences={}",
             golden_meta["counts:files"],
             golden_meta["counts:symbols"],
             golden_meta["counts:edges"],
             golden_meta["counts:occurrences"],
-            fs::read_to_string(
-                common::fixtures_dir().join("go-drivers/goldens/snapshot_bytes.txt")
-            )
-            .unwrap()
-            .trim()
         );
         assert!(counts["files"].as_u64().unwrap() > 0);
     }
-    // the second run: already indexed
+    // the second run: the same commit imports again
     let out = kaban_index(
         &home,
         &[
@@ -3433,7 +2807,7 @@ fn index_go_drivers_real() {
         ],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(json(&out)["class"], "already_indexed");
+    assert!(json(&out)["class"].is_null());
     // evidence run: cgo as the caller's (unset: Go autodetects); files and occurrences must
     // still equal the golden, the implementation-dependent counts are printed
     let out = kaban_index(&home, &["purge-derived", "--repo", repo.to_str().unwrap()]);
@@ -3443,12 +2817,11 @@ fn index_go_drivers_real() {
     let report = json(&out);
     let counts = &report["counts"];
     eprintln!(
-        "index_go_drivers_real (CGO_ENABLED unset, {selected}): files={} symbols={} edges={} occurrences={} snapshot_bytes={} wall_ms={}",
+        "index_go_drivers_real (CGO_ENABLED unset, {selected}): files={} symbols={} edges={} occurrences={} wall_ms={}",
         counts["files"],
         counts["symbols"],
         counts["edges"],
         counts["occurrences"],
-        report["snapshot_bytes"],
         report["wall_ms_per_indexer"]["go"]
     );
     if version == "0.2.7" {
@@ -3594,14 +2967,25 @@ fn go_external_fixture(s: &Scratch) -> Option<(PathBuf, PathBuf)> {
     Some((modcache, fs::canonicalize(&repo).unwrap()))
 }
 
-/// The `ref` of every external symbol of a snapshot.
-fn external_symbol_refs(path: &Path) -> Vec<String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut stmt = conn
-        .prepare("SELECT ref FROM symbols WHERE external = 1 ORDER BY ref")
-        .unwrap();
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
-    rows.map(Result::unwrap).collect()
+/// The raw SCIP symbol of every node occurring in `app.go` of the imported commit (the
+/// external `example.com/dep` symbols among them).
+fn external_symbol_refs(home: &Path, commit: &str) -> Vec<String> {
+    let rows = |sql: &str| code_query(home, commit, sql).expect("imported");
+    let ids: std::collections::BTreeSet<String> =
+        rows("SELECT id FROM code_occurrences_in_file('app.go')")
+            .into_iter()
+            .filter_map(|r| match &r[0] {
+                SqlValue::Text(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+    ids.iter()
+        .flat_map(|id| rows(&format!("SELECT raw FROM code_node('{id}')")))
+        .filter_map(|r| match &r[0] {
+            SqlValue::Text(raw) => Some(raw.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 // G1 (GO-FIX-1, safety of results): the user's module cache is an input of every Go run on
@@ -3660,7 +3044,7 @@ fn go_module_cache_is_an_input_on_every_tier() {
         "no cache flag and no cache warning: {}",
         report["warnings"]
     );
-    let externals = external_symbol_refs(&snapshot_path(&home, &repo_id, &c1));
+    let externals = external_symbol_refs(&home, &c1);
     assert!(
         externals
             .iter()
@@ -3692,7 +3076,7 @@ fn go_module_cache_is_an_input_on_every_tier() {
         report["counts"], off_counts,
         "the namespaces run publishes the counts of the none run"
     );
-    let externals = external_symbol_refs(&snapshot_path(&home, &repo_id, &c1));
+    let externals = external_symbol_refs(&home, &c1);
     assert!(
         externals
             .iter()
@@ -3996,7 +3380,7 @@ fn share_caches_is_retired_and_resources_are_recorded() {
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
     let good = good_indexer(&s, &repo);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let out = index(
         &home,
         &repo,
@@ -4027,7 +3411,7 @@ fn share_caches_is_retired_and_resources_are_recorded() {
     let report = json(&out);
     assert!(report.get("caches").is_none(), "{report}");
     assert_eq!(report["resources"], serde_json::json!(["modcache"]));
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &head(&repo)));
+    let meta = meta_of(&home, &head(&repo));
     assert!(!meta.contains_key("caches"), "{meta:?}");
     assert_eq!(meta["resources"], "modcache");
 }
@@ -4385,7 +3769,7 @@ fn partial_never_masks_an_isolation_refusal() {
     assert_eq!(report["class"], "isolation_selfcheck_failed");
     assert_eq!(report["exit"], 8);
     assert!(
-        !snapshot_path(&home, &repo_id, &c).exists(),
+        !imported(&home, &c),
         "nothing published under an isolation refusal"
     );
     let present = names(&home, &repo_id);
@@ -4411,7 +3795,7 @@ fn child_output_is_read_through_the_output_handle_and_refuses_nonregular_files()
     let s = Scratch::new("output-handle");
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let fakes_dir = fakes(&s);
     let outside = fakes_dir.join("outside.scip");
     fs::write(
@@ -4496,10 +3880,7 @@ fn child_output_is_read_through_the_output_handle_and_refuses_nonregular_files()
         let report = json(out);
         assert_eq!(report["class"], "indexer_failed", "case {name}: {report}");
         assert_eq!(report["reason"], *reason, "case {name}: {report}");
-        assert!(
-            !snapshot_path(&home, &repo_id, c).exists(),
-            "case {name}: nothing published"
-        );
+        assert!(!imported(&home, c), "case {name}: nothing published");
     }
 }
 
@@ -4524,7 +3905,7 @@ fn git_runs_pinned_and_never_executes_repository_configured_commands() {
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     assert!(
         !canary.exists(),
         "trust ran no repository-configured command"
@@ -4541,7 +3922,7 @@ fn git_runs_pinned_and_never_executes_repository_configured_commands() {
         "index ran git status without executing the fsmonitor hook: {:?}",
         fs::read_to_string(&canary)
     );
-    assert!(snapshot_path(&home, &repo_id, &head(&repo)).exists());
+    assert!(imported(&home, &head(&repo)));
     // a git on the caller's PATH is never the git kaban runs
     let path_git_dir = s.path().join("path-git");
     let path_canary = s.path().join("path-git-ran.txt");
@@ -4667,7 +4048,7 @@ fn toolchain_roots_are_narrow_and_repository_local_tools_are_refused() {
     );
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "toolchain_refused");
-    assert!(!snapshot_path(&home, &repo_id, &c2).exists());
+    assert!(!imported(&home, &c2));
     // a repository-controlled indexer, and one under the kaban data directory, are refused
     copying_indexer_named(&repo, "scip-go", &src);
     git(&repo, &["add", "-A"]);
@@ -4693,7 +4074,7 @@ fn toolchain_roots_are_narrow_and_repository_local_tools_are_refused() {
     );
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "indexer_untrusted_location");
-    assert!(!snapshot_path(&home, &repo_id, &c3).exists());
+    assert!(!imported(&home, &c3));
 }
 
 // RU2-3: the admitted indexer is bound by identity: a candidate replaced between admission
@@ -4737,7 +4118,7 @@ fn indexer_replaced_after_admission_is_refused() {
     );
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "indexer_changed");
-    assert!(!snapshot_path(&home, &repo_id, &c).exists());
+    assert!(!imported(&home, &c));
     assert!(
         repo_dir(&home, &repo_id)
             .join(format!("{c}.go.a.log"))
@@ -4851,7 +4232,7 @@ fn checkout_replaced_between_revalidation_and_spawn_is_refused() {
     eprintln!("report: {}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(code(&out), 4, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "checkout_replaced");
-    assert!(!snapshot_path(&home, &repo_id, &c).exists());
+    assert!(!imported(&home, &c));
     assert!(
         files_containing(&repo_dir(&home, &repo_id), b"marker=").is_empty(),
         "run B never ran in the replacement"
@@ -4909,7 +4290,7 @@ fn unreadable_child_subtree_is_accounted_and_removed() {
         .collect();
     recover_scratch_perms(&home, &repo_id);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(snapshot_path(&home, &repo_id, &c1).exists());
+    assert!(imported(&home, &c1));
     assert!(leftovers.is_empty(), "the scratch is gone: {leftovers:?}");
     // 2 MiB under a mode-000 directory with a 1 MiB file quota: accounted, so the quota kills
     let c2 = commit_more(&repo, 2, "2026-10-26T12:18:53Z");
@@ -4933,7 +4314,7 @@ fn unreadable_child_subtree_is_accounted_and_removed() {
     recover_scratch_perms(&home, &repo_id);
     assert_eq!(code(&out), 6, "{}", stderr(&out));
     assert_eq!(json(&out)["class"], "quota_exceeded");
-    assert!(!snapshot_path(&home, &repo_id, &c2).exists());
+    assert!(!imported(&home, &c2));
     assert!(leftovers.is_empty(), "the scratch is gone: {leftovers:?}");
 }
 
@@ -4966,7 +4347,7 @@ fn canaries_in_config_overrides_metadata_and_cli_values_never_reach_output() {
     let s = Scratch::new("gated-output");
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let fakes_dir = fakes(&s);
     let policy = canary_token_policy_file(s.path());
     let p = policy.to_str().unwrap();
@@ -4997,19 +4378,7 @@ fn canaries_in_config_overrides_metadata_and_cli_values_never_reach_output() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_no_canary(&out, "index report overrides");
-    // (b) old snapshot metadata
-    let c2 = commit_more(&repo, 2, "2026-10-27T07:24:56Z");
-    publish_with(
-        &home,
-        &repo_id,
-        &c2,
-        provenance(kaban_codegraph::IsolationTier::None, "CANARY_META"),
-        "pv",
-    );
-    let out = kaban_index(&home, &["--policy", p, "status", "--repo", repo_s]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_no_canary(&out, "status over canary metadata");
-    // (c) an invalid CLI value
+    // (b) an invalid CLI value
     let out = kaban_index(
         &home,
         &[
@@ -5024,7 +4393,7 @@ fn canaries_in_config_overrides_metadata_and_cli_values_never_reach_output() {
     );
     assert_ne!(code(&out), 0);
     assert_no_canary(&out, "clap diagnostic");
-    // (d) an indexer path shown by doctor
+    // (c) an indexer path shown by doctor
     let canary_dir = fakes_dir.join("CANARY_PATH");
     let in_canary_dir = fake_indexer(&canary_dir, "scip-go", "echo v1\nexit 0");
     let out = kaban_index(
@@ -5041,7 +4410,7 @@ fn canaries_in_config_overrides_metadata_and_cli_values_never_reach_output() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_no_canary(&out, "doctor indexer path");
-    // (e) a token past the version line's truncation point: the whole line is scanned first
+    // (d) a token past the version line's truncation point: the whole line is scanned first
     let long = format!("{}secret-token-123456", "x".repeat(190));
     let ver = fake_indexer(&fakes_dir, "scip-go-ver", &format!("echo '{long}'\nexit 0"));
     let out = kaban_index(
@@ -5058,49 +4427,6 @@ fn canaries_in_config_overrides_metadata_and_cli_values_never_reach_output() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_no_canary(&out, "doctor version line");
-}
-
-// RU2-11 (§7, RS-3): a failed git ordering query aborts `gc` with a fixed class and deletes
-// nothing (`log.date = bogus` makes `git log` fail while `rev-parse` and `rev-list` succeed).
-#[test]
-fn gc_aborts_when_the_git_ordering_query_fails() {
-    let s = Scratch::new("gc-git-failure");
-    let home = s.home();
-    let repo = go_repo(&s.path().join("repo"));
-    let c1 = head(&repo);
-    let c2 = commit_more(&repo, 2, "2026-10-26T09:04:36Z");
-    let c3 = commit_more(&repo, 3, "2026-10-26T09:53:10Z");
-    let repo_id = trust(&home, &repo);
-    for c in [&c1, &c2, &c3] {
-        publish_with(
-            &home,
-            &repo_id,
-            c,
-            provenance(kaban_codegraph::IsolationTier::None, "none"),
-            "pv",
-        );
-    }
-    git(&repo, &["config", "log.date", "bogus"]);
-    let repo_s = repo.to_str().unwrap();
-    let out = kaban_index(&home, &["gc", "--repo", repo_s, "--keep", "1"]);
-    eprintln!(
-        "gc under the injected failure: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert_eq!(code(&out), 4, "{}", stderr(&out));
-    assert_eq!(json(&out)["class"], "git_query_failed");
-    for c in [&c1, &c2, &c3] {
-        assert!(
-            snapshot_path(&home, &repo_id, c).exists(),
-            "nothing deleted under a failed query: {c}"
-        );
-    }
-    git(&repo, &["config", "--unset", "log.date"]);
-    let out = kaban_index(&home, &["gc", "--repo", repo_s, "--keep", "1", "--dry-run"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let report = json(&out);
-    assert_eq!(report["gc"]["keep"], serde_json::json!([c3, c2]));
-    assert_eq!(report["gc"]["collect"][0][0], c1);
 }
 
 // RU2-12 (G1-S5.3, the accepted default): under the namespaces tier an unset `CGO_ENABLED`
@@ -5260,7 +4586,7 @@ fn a_failed_producers_sidecar_is_not_inherited_by_the_next_language() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "ts marker"]);
     let c = head(&repo);
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let fakes_dir = fakes(&s);
     let sidecar = fakes_dir.join("failed.coverage.json");
     fs::write(&sidecar, COVERAGE_JSON).unwrap();
@@ -5299,7 +4625,7 @@ fn a_failed_producers_sidecar_is_not_inherited_by_the_next_language() {
             .contains(&serde_json::json!("coverage_invalid")),
         "{report}"
     );
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c));
+    let meta = meta_of(&home, &c);
     assert_eq!(meta["languages"], "go");
     assert!(
         !meta.keys().any(|k| k.starts_with("coverage:")),
@@ -5351,7 +4677,7 @@ fn sidecar_boundaries_refuse_what_is_not_a_plain_counted_table() {
     let s = Scratch::new("coverage-sidecar-boundaries");
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let valid = fakes(&s).join("valid.coverage.json");
     fs::write(&valid, COVERAGE_JSON).unwrap();
     let mut n = 0;
@@ -5364,7 +4690,7 @@ fn sidecar_boundaries_refuse_what_is_not_a_plain_counted_table() {
             &["--indexer", &indexer_arg(indexer), "--isolation", "off"],
         );
         assert_eq!(code(&out), 0, "{}", stderr(&out));
-        let meta = meta_of(&snapshot_path(&home, &repo_id, &c));
+        let meta = meta_of(&home, &c);
         (json(&out), coverage_rows(&meta), stderr(&out))
     };
     let refused = [
@@ -5423,7 +4749,7 @@ fn sidecar_boundaries_refuse_what_is_not_a_plain_counted_table() {
 /// r1-5: with `index.policy_scan: true` the per-crate table is descriptive text under the meta
 /// rule and the counters are operational. A rule hitting a crate name masks the one
 /// `coverage:per_crate` value (counted, never echoed), every counter stays as written, and
-/// the snapshot is admitted by `discover`. A table longer than the policy's field limit
+/// the commit is imported. A table longer than the policy's field limit
 /// (20,000 characters by default) is masked the same way.
 #[test]
 fn policy_scan_masks_a_crate_name_hit_in_the_table_and_keeps_the_counters() {
@@ -5431,7 +4757,7 @@ fn policy_scan_masks_a_crate_name_hit_in_the_table_and_keeps_the_counters() {
     let home = s.home();
     fs::write(home.join("config.yaml"), "index:\n  policy_scan: true\n").unwrap();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
     let policy = canary_policy_file(s.path());
     let mut n = 0;
     let mut run = |indexer: &Path| -> (Value, BTreeMap<String, String>, String, String) {
@@ -5452,16 +4778,8 @@ fn policy_scan_masks_a_crate_name_hit_in_the_table_and_keeps_the_counters() {
             ],
         );
         assert_eq!(code(&out), 0, "{}", stderr(&out));
-        let path = snapshot_path(&home, &repo_id, &c);
-        let head = kaban_codegraph::HeadInput {
-            commit: c.clone(),
-            ancestors: Vec::new(),
-        };
-        let (found, r#ref) =
-            kaban_codegraph::discover(path.parent().unwrap(), &head).expect("admitted");
-        assert_eq!(found, path);
-        assert!(r#ref.exact);
-        (json(&out), meta_of(&path), stderr(&out), c)
+        assert!(imported(&home, &c), "imported");
+        (json(&out), meta_of(&home, &c), stderr(&out), c)
     };
 
     // a crate name hitting the reject rule
@@ -5547,7 +4865,7 @@ fn coverage_sidecar_lands_as_typed_meta_rows_and_is_absent_without_it() {
     let s = Scratch::new("coverage-sidecar");
     let home = s.home();
     let repo = go_repo(&s.path().join("repo"));
-    let repo_id = trust(&home, &repo);
+    trust(&home, &repo);
 
     // no sidecar: no rows, no warning
     let good = good_indexer(&s, &repo);
@@ -5558,7 +4876,7 @@ fn coverage_sidecar_lands_as_typed_meta_rows_and_is_absent_without_it() {
         &["--indexer", &good_arg, "--isolation", "off"],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &head(&repo)));
+    let meta = meta_of(&home, &head(&repo));
     assert!(
         !meta.keys().any(|k| k.starts_with("coverage:")),
         "no coverage rows without the sidecar: {meta:?}"
@@ -5582,7 +4900,7 @@ fn coverage_sidecar_lands_as_typed_meta_rows_and_is_absent_without_it() {
             .contains(&serde_json::json!("coverage_invalid")),
         "{report}"
     );
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c2));
+    let meta = meta_of(&home, &c2);
     assert_eq!(meta["coverage:declarations"], "61569", "{meta:?}");
     assert_eq!(meta["coverage:block_items_skipped"], "28242");
     assert_eq!(meta["coverage:block_items_unique"], "9000");
@@ -5627,7 +4945,7 @@ fn coverage_sidecar_lands_as_typed_meta_rows_and_is_absent_without_it() {
             .contains(&serde_json::json!("coverage_invalid")),
         "{report}"
     );
-    let meta = meta_of(&snapshot_path(&home, &repo_id, &c3));
+    let meta = meta_of(&home, &c3);
     assert!(
         !meta.keys().any(|k| k.starts_with("coverage:")),
         "an invalid sidecar publishes nothing: {meta:?}"

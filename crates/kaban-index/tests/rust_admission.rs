@@ -385,6 +385,8 @@ fn host_registry_is_an_input_of_the_rust_run(isolation_off: bool) {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",
@@ -527,6 +529,8 @@ fn checkout_cc_is_never_the_linker(isolation_off: bool) {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",
@@ -747,6 +751,8 @@ fn producer_answering_protocol_1_is_refused_through_doctor_and_index() {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",
