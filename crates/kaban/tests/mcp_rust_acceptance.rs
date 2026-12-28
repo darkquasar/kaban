@@ -6,8 +6,8 @@
 //!
 //! ```text
 //!   fixtures/codegraph/rust-qualification/<fixture> --copy--> <scratch>/<fixture> (one commit)
-//!   kaban-index trust / index --lang rust --indexer rust=<producer> --isolation off
-//!     ==> <home>/codegraph/<repo-id>/<commit40>.cg.db        (KABAN_HOME = <scratch>/home)
+//!   kaban-index trust / index --lang rust --indexer rust=<producer> --isolation off --db
+//!     ==> code rows in <scratch>/kaban.db                     (KABAN_HOME = <scratch>/home)
 //!   kaban serve (cwd = <scratch>/<fixture>, same KABAN_HOME) <== stdio
 //!     workspace: code_definition(answer), code_references(generated_value)
 //!     minimal:   code_implementers(DatabaseDriver), code_tests_for(production),
@@ -30,7 +30,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::Scratch;
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
+use kaban_core::{CodeKind, IngestStore};
+use kaban_store_sqlite::SqliteStore;
 use mcp_client::{McpClient, Spawn};
 use serde_json::{Value, json};
 
@@ -163,15 +164,14 @@ fn json(out: &Output, what: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// A published fixture: its one-commit repository (the server's cwd) and its snapshot.
+/// A published fixture: its one-commit repository (the server's cwd); its code rows are in
+/// the project database.
 struct Published {
     repo: PathBuf,
-    snapshot: PathBuf,
 }
 
-/// Copy `fixture` into a fresh repository, trust it and publish its Rust snapshot into
-/// `<home>/codegraph/<repo-id>` exactly as `kaban-index/tests/cli.rs` does (isolation off:
-/// the tier matrix is Task 1's).
+/// Copy `fixture` into a fresh repository, trust it and import its Rust code rows into the
+/// project database (`kaban-index index --db`, isolation off: the tier matrix is Task 1's).
 fn publish(inputs: &Inputs, s: &Scratch, fixture: &str) -> Published {
     publish_language(inputs, s, &fixtures_dir().join(fixture), fixture, "rust")
 }
@@ -192,14 +192,13 @@ fn publish_language(
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "fixture"]);
-    let commit = git(&repo, &["rev-parse", "HEAD"]);
     let repo_s = repo.to_str().unwrap();
-    let trusted = json(
+    json(
         &kaban_index(inputs, &home, &["trust", "--repo", repo_s]),
         "trust",
     );
-    let repo_id = trusted["repo_id"].as_str().unwrap().to_owned();
     let override_arg = format!("{lang}={}", inputs.producer.display());
+    let db = s.db();
     let report = json(
         &kaban_index(
             inputs,
@@ -214,28 +213,31 @@ fn publish_language(
                 &override_arg,
                 "--isolation",
                 "off",
+                "--db",
+                db.to_str().unwrap(),
             ],
         ),
         "index",
     );
     assert_eq!(report["languages"], json!([lang]), "{fixture}: {report}");
-    let snapshot = home
-        .join("codegraph")
-        .join(repo_id)
-        .join(format!("{commit}.cg.db"));
-    assert!(snapshot.is_file(), "{fixture}: {}", snapshot.display());
-    Published { repo, snapshot }
+    Published { repo }
 }
 
-/// The SCIP label the snapshot gives the one node named `name` in `path`: the `{label, name}`
-/// selector of the public tools.
-fn label_of(snapshot: &Path, path: &str, name: &str) -> String {
-    let snapshot = SqliteSnapshot::open_ro(snapshot).unwrap();
-    let nodes = snapshot.nodes_in_file(path).unwrap();
+/// The SCIP label the imported code rows give the one node named `name` in `path`: the
+/// `{label, name}` selector of the public tools.
+fn label_of(s: &Scratch, path: &str, name: &str) -> String {
+    let store = SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
+    let nodes = store
+        .list_nodes(CodeKind::Symbol.stored(), "default", 0, usize::MAX)
+        .unwrap();
+    let text =
+        |n: &kaban_core::Node, k: &str| n.props.get(k).and_then(Value::as_str).map(str::to_owned);
     let mut labels: Vec<String> = nodes
         .iter()
-        .filter(|node| node.name == name)
-        .map(|node| node.label.clone())
+        .filter(|n| {
+            text(n, "path").as_deref() == Some(path) && text(n, "name").as_deref() == Some(name)
+        })
+        .filter_map(|n| text(n, "label"))
         .collect();
     labels.dedup();
     assert_eq!(labels.len(), 1, "{path} {name}: {labels:?}");
@@ -310,8 +312,8 @@ fn go_and_typescript_snapshots_support_public_queries() {
         };
         let source = fixtures_dir().parent().unwrap().join(fixture).join("repo");
         let published = publish_language(&inputs, &s, &source, fixture, lang);
-        let label = label_of(&published.snapshot, definition_path, "PostgresDriver");
-        let trait_label = label_of(&published.snapshot, trait_path, "DatabaseDriver");
+        let label = label_of(&s, definition_path, "PostgresDriver");
+        let trait_label = label_of(&s, trait_path, "DatabaseDriver");
         let mut c = start(&s, &published.repo);
         let mut latencies = Vec::new();
         let definition = call(
@@ -389,8 +391,8 @@ fn rust_snapshot_public_queries_through_the_mcp_server() {
     // workspace: the definition card of `answer`, the references of the macro-generated
     // `generated_value` (enclosed by `answer`)
     let workspace = publish(&inputs, &s, "workspace");
-    let answer = label_of(&workspace.snapshot, "app/src/lib.rs", "answer");
-    let generated = label_of(&workspace.snapshot, "app/src/lib.rs", "generated_value");
+    let answer = label_of(&s, "app/src/lib.rs", "answer");
+    let generated = label_of(&s, "app/src/lib.rs", "generated_value");
     let mut c = start(&s, &workspace.repo);
     let definition = call(
         &mut c,
@@ -424,8 +426,8 @@ fn rust_snapshot_public_queries_through_the_mcp_server() {
     // minimal: the two implementers of the trait, the tests of `production`, and the
     // `include_tests` filter on its references
     let minimal = publish(&inputs, &s, "minimal");
-    let trait_label = label_of(&minimal.snapshot, "src/lib.rs", "DatabaseDriver");
-    let production = label_of(&minimal.snapshot, "src/lib.rs", "production");
+    let trait_label = label_of(&s, "src/lib.rs", "DatabaseDriver");
+    let production = label_of(&s, "src/lib.rs", "production");
     let mut c = start(&s, &minimal.repo);
     let implementers = call(
         &mut c,

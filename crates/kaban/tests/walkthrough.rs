@@ -19,7 +19,7 @@ use kaban_core::{
 };
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
-use mcp_client::{McpClient, Spawn, snapshot_dir, write_codegraph_key};
+use mcp_client::{McpClient, Spawn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -293,7 +293,7 @@ fn step5(mcp: &mut McpClient, decision: &str, arch: &str, adr: &str) -> Value {
     json!({"evidence":evidence,"recall":recall,"code_context":context})
 }
 
-fn step6(s: &Scratch, root: &Path, mcp: &mut McpClient, dir: &Path, decision: &str) -> Value {
+fn step6(s: &Scratch, root: &Path, mcp: &mut McpClient, decision: &str) -> Value {
     let path = root.join("src/checkout/cart.rs");
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, text.replace("apply_discount", "apply_promotion")).unwrap();
@@ -304,14 +304,15 @@ fn step6(s: &Scratch, root: &Path, mcp: &mut McpClient, dir: &Path, decision: &s
         &["commit", "-q", "-m", "C2: rename promotion"],
     );
     let commit = git(root, RENAME_DATE, &["rev-parse", "HEAD"]);
+    let parent = git(root, RENAME_DATE, &["rev-parse", "HEAD~1"]);
     let (files, rows) = shop_rows::rows(true);
     cg_fixture::build_rows(
-        dir,
-        dir.file_name().unwrap().to_str().unwrap(),
+        &store(s),
+        "shop",
         &commit,
+        Some(&parent),
         Policy::empty().effective_hash(),
         "rust",
-        kaban_codegraph::SCHEMA_VERSION,
         &files,
         &rows,
     );
@@ -367,7 +368,7 @@ fn step6(s: &Scratch, root: &Path, mcp: &mut McpClient, dir: &Path, decision: &s
         "revision_submit":submitted,"revision_finish":finished})
 }
 
-fn step1(s: &Scratch, root: &Path) -> (McpClient, String, PathBuf) {
+fn step1(s: &Scratch, root: &Path) -> (McpClient, String) {
     // The checked-in copy is provenance only: startup refuses reloading builtin namespaces.
     // The runtime supplies these exact bytes; never install a duplicate adr.yaml in its repo.
     assert_eq!(
@@ -389,16 +390,14 @@ fn step1(s: &Scratch, root: &Path) -> (McpClient, String, PathBuf) {
     git(root, INITIAL_DATE, &["add", "-A"]);
     git(root, INITIAL_DATE, &["commit", "-q", "-m", "C1: checkout"]);
     let commit = git(root, INITIAL_DATE, &["rev-parse", "HEAD"]);
-    let key = write_codegraph_key(&s.home());
-    let dir = snapshot_dir(&s.home(), &key, root);
     let (files, rows) = shop_rows::rows(false);
     cg_fixture::build_rows(
-        &dir,
-        dir.file_name().unwrap().to_str().unwrap(),
+        &store(s),
+        "shop",
         &commit,
+        None,
         Policy::empty().effective_hash(),
         "rust",
-        kaban_codegraph::SCHEMA_VERSION,
         &files,
         &rows,
     );
@@ -443,7 +442,7 @@ fn step1(s: &Scratch, root: &Path) -> (McpClient, String, PathBuf) {
         definition.to_string().contains("\"policy\":\"current\""),
         "{definition}"
     );
-    (mcp, commit, dir)
+    (mcp, commit)
 }
 
 fn step2(s: &Scratch, root: &Path, mcp: &mut McpClient) -> (String, String, Value) {
@@ -571,13 +570,13 @@ impl Run {
 
     fn six_steps(&self) -> Value {
         let (s, root) = (&self.s, self.root.as_path());
-        let (mut mcp, commit, dir) = step1(s, root);
+        let (mut mcp, commit) = step1(s, root);
         let (arch, adr, step2_output) = step2(s, root, &mut mcp);
         let step3_output = step3(s, root, &mut mcp, &arch, &adr);
         let decision = step3_output["decision"].as_str().unwrap();
         let step4_output = step4(s, &mut mcp, &arch);
         let step5_output = step5(&mut mcp, decision, &arch, &adr);
-        let step6_output = step6(s, root, &mut mcp, &dir, decision);
+        let step6_output = step6(s, root, &mut mcp, decision);
         assert!(mcp.finish().status.success());
         json!({"step1":{"commit":commit},"step2":step2_output,"step3":step3_output,
             "step4":step4_output,"step5":step5_output,"step6":step6_output})

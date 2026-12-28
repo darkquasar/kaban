@@ -21,8 +21,8 @@ use kaban_api::{
     KabanApi, LastChange, SymbolSelector,
 };
 use kaban_codegraph::IsolationTier;
-use kaban_codegraph::testing::FixedSnapshot;
-use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
+use kaban_core::{Actor, WorkspaceId, WriteBatch, WriteCtx};
+use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate};
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
@@ -236,19 +236,10 @@ fn builtin_policy() -> Policy {
     Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap()
 }
 
-fn codegraph_dir(s: &Scratch) -> PathBuf {
-    let cg = s.0.join("codegraph");
-    let d = cg.join(REPO_ID);
-    std::fs::create_dir_all(&d).unwrap();
-    for p in [&cg, &d] {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    d
-}
-
-/// Decode, gate, admit, derive and publish `<dir>/<commit>.cg.db` from the go-drivers index
-/// bytes (`code_tools.rs` `publish`), with `policy_version` in `meta`.
-fn publish_go(dir: &Path, policy_version: &str) -> PathBuf {
+/// Decode, gate, admit and derive the go-drivers index bytes and import them as the code layer
+/// of the service's project database (`code_tools.rs` `publish`; spec 11 T16), with
+/// `policy_version` in `meta`.
+fn publish_go(api: &KabanApi, policy_version: &str) {
     let policy = canary_policy();
     let a = decode_and_gate(&fixture_bytes("go-drivers/index.scip"), &policy).expect("gate A");
     let b =
@@ -267,7 +258,12 @@ fn publish_go(dir: &Path, policy_version: &str) -> PathBuf {
             container_image_digest: None,
         },
     };
-    writer::publish(dir, &rows, &meta, &policy).expect("publish")
+    let meta_rows = rows.meta_rows(&meta, &policy).rows;
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(rows.code_layer("fixture", &meta.commit, None, 0, meta_rows));
+    api.store()
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .expect("import");
 }
 
 /// A git runner with a test-sized deadline (`code_tools.rs` `patient_git`).
@@ -279,8 +275,8 @@ fn patient_git() -> GitRunner {
 }
 
 /// A service bound to `root` as repository `fixture` under `policy`, running git through
-/// `git`, over the go-drivers snapshot published under the live policy version (`policy:
-/// current`) behind a `FixedSnapshot`.
+/// `git`, over the go-drivers code layer imported under the live policy version (`policy:
+/// current`).
 fn service(s: &Scratch, root: &Path, policy: Policy, git: GitRunner) -> KabanApi {
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
     let api = KabanApi::with_config(
@@ -294,9 +290,8 @@ fn service(s: &Scratch, root: &Path, policy: Policy, git: GitRunner) -> KabanApi
         },
     )
     .with_git(git);
-    let dir = codegraph_dir(s);
-    let path = publish_go(&dir, &api.policy_version());
-    api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)))
+    publish_go(&api, &api.policy_version());
+    api
 }
 
 // ---------------------------------------------------------------------------------------------

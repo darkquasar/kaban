@@ -1,6 +1,6 @@
 //! The typed `code_*` tools through `KabanApi` (stage1-spec G1-F12, G1-S2, G1-S8, §8.2;
 //! stage1-plan CG7.1): the selector rule, the goldens over the go-drivers and ts-drivers
-//! fixture snapshots (published here through `kaban-index` exactly as its own goldens are),
+//! fixture code layers (imported here from `kaban-index` rows exactly as its own goldens are),
 //! the list limits and the order-before-cut rule over synthetic snapshots, head resolution
 //! against a scratch repository, and the content-gate and error-text boundaries (the `[red]`
 //! slices). Self-contained: no shared harness.
@@ -8,8 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,12 +25,13 @@ use kaban_api::{
     CodeTestsForRequest, CodeTestsForResponse, FollowUp, GitRunner, KabanApi, SymbolSelector,
     TargetNote, TestTier,
 };
-use kaban_codegraph::testing::FixedSnapshot;
 use kaban_codegraph::{
-    EdgeType, FileId, HeadInput, IsolationTier, NoSnapshot, NodeId, NodeKind, Range, Resolved,
-    SCHEMA_VERSION, SnapshotProvider, write,
+    EdgeType, HeadInput, IsolationTier, NoSnapshot, NodeKind, Range, Resolved, SnapshotProvider,
 };
-use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
+use kaban_core::{
+    Actor, CodeEdge, CodeLayerInput, CodeNode, CodeOccurrence, WorkspaceId, WriteBatch, WriteCtx,
+};
+use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate};
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
@@ -49,6 +49,9 @@ const REPO_ID: &str = "0123456789abcdef0123456789abcdef";
 
 /// The go-drivers fixture's indexed commit (`fixtures/codegraph/go-drivers`).
 const GO_COMMIT: &str = "730da842221a844e8c2c82891dda9094f6428858";
+
+/// The `schema_version` meta row `kaban-index` writes (the answers report it).
+const SCHEMA_VERSION: u32 = 1;
 
 /// The ts-drivers fixture's commit (`kaban-index/tests/goldens.rs` publishes it under `0xab`).
 const TS_COMMIT: &str = "abababababababababababababababababababab";
@@ -140,15 +143,34 @@ fn canary_policy() -> Policy {
     Policy::load(&path).expect("the canary policy loads")
 }
 
-/// Decode, gate, admit, derive and publish `<dir>/<commit>.cg.db` from the index bytes, as
-/// `kaban-index/tests/goldens.rs:24-45` does, with `policy_version` in `meta`.
+/// Import `layer` into the service's project database (spec 11 T16: `kaban-index index --db`
+/// ends in the same `apply_batch`).
+fn import(api: &KabanApi, layer: CodeLayerInput) {
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(layer);
+    api.store()
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .expect("import");
+}
+
+/// Import `rows` as the code layer of `meta.commit` of repository `fixture`.
+fn import_rows(api: &KabanApi, rows: &Rows, meta: &Meta, policy: &Policy) {
+    let meta_rows = rows.meta_rows(meta, policy).rows;
+    import(
+        api,
+        rows.code_layer("fixture", &meta.commit, None, 0, meta_rows),
+    );
+}
+
+/// Decode, gate, admit and derive the index bytes, as `kaban-index/tests/goldens.rs` does, and
+/// import them as the code layer of `commit` with `policy_version` in `meta`.
 fn publish(
-    dir: &Path,
+    api: &KabanApi,
     commit: &str,
     a_bytes: &[u8],
     b_bytes: Option<&[u8]>,
     policy_version: &str,
-) -> PathBuf {
+) {
     let policy = canary_policy();
     let a = decode_and_gate(a_bytes, &policy).expect("decode and gate A");
     let b = b_bytes.map(|b| decode_and_gate(b, &policy).expect("decode and gate B"));
@@ -166,18 +188,18 @@ fn publish(
             container_image_digest: None,
         },
     };
-    writer::publish(dir, &rows, &meta, &policy).expect("publish")
+    import_rows(api, &rows, &meta, &policy);
 }
 
-fn publish_go(dir: &Path, policy_version: &str) -> PathBuf {
+fn publish_go(api: &KabanApi, policy_version: &str) {
     let a = fixture_bytes("go-drivers/index.scip");
     let b = fixture_bytes("go-drivers/index-notest.scip");
-    publish(dir, GO_COMMIT, &a, Some(&b), policy_version)
+    publish(api, GO_COMMIT, &a, Some(&b), policy_version);
 }
 
-fn publish_ts(dir: &Path, policy_version: &str) -> PathBuf {
+fn publish_ts(api: &KabanApi, policy_version: &str) {
     let a = fixture_bytes("ts-drivers/index.scip");
-    publish(dir, TS_COMMIT, &a, None, policy_version)
+    publish(api, TS_COMMIT, &a, None, policy_version);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -208,8 +230,8 @@ struct Occ {
     enclosing: String,
 }
 
-/// A synthetic snapshot: rows by ref, ids assigned at publish (`write::*` refuses anything
-/// else), edges by ref pair, occurrences by ref, snippets by ref, extra `meta` rows beside the
+/// A synthetic snapshot: rows by ref, keyed at publish (a symbol by its key, a file by its
+/// path, a local by its file and definition position), edges by ref pair, occurrences by ref, snippets by ref, extra `meta` rows beside the
 /// fixed six.
 #[derive(Default)]
 struct Synth {
@@ -371,131 +393,88 @@ impl Synth {
         self
     }
 
-    /// Write `<dir>/<commit>.cg.db` (0600) with `schema_version` and `policy_version` in meta.
-    fn publish(
-        &self,
-        dir: &Path,
-        commit: &str,
-        schema_version: u32,
-        policy_version: &str,
-    ) -> PathBuf {
-        let path = dir.join(format!("{commit}.cg.db"));
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .unwrap(),
-        );
-        let mut files = self.files.clone();
-        files.sort();
-        let file_rows: Vec<write::FileRow> = files
-            .iter()
-            .enumerate()
-            .map(|(i, p)| write::FileRow {
-                id: FileId(i64::try_from(i + 1).unwrap()),
-                path: p.clone(),
-                language: "go".to_owned(),
-                is_test: false,
-                lines: 100,
-            })
-            .collect();
-        let file_id = |p: &str| file_rows.iter().find(|f| f.path == p).unwrap().id;
-        let mut order: Vec<&Sym> = self.symbols.iter().collect();
-        order.sort_by(|a, b| a.r#ref.cmp(&b.r#ref));
-        let id_of = |r: &str| {
-            NodeId(i64::try_from(order.iter().position(|s| s.r#ref == r).unwrap() + 1).unwrap())
+    /// Import the rows as the code layer of `commit` of repository `fixture` (spec 11 T16)
+    /// with `policy_version` and the extra rows in its meta.
+    fn publish(&self, api: &KabanApi, commit: &str, policy_version: &str) {
+        let key = |s: &Sym| match s.kind {
+            NodeKind::Symbol => s.key.clone(),
+            NodeKind::File => s.path.clone(),
+            NodeKind::Local => format!("{}:{}:{}", s.path, s.def.sl, s.def.sc),
         };
-        let symbol_rows: Vec<write::SymbolRow> = order
+        let key_of = |r: &str| key(self.symbols.iter().find(|s| s.r#ref == r).unwrap());
+        let nodes = self
+            .symbols
             .iter()
-            .map(|s| write::SymbolRow {
-                id: id_of(&s.r#ref),
-                kind: s.kind,
-                r#ref: s.r#ref.clone(),
-                scip: (s.kind != NodeKind::File).then(|| s.scip.clone()),
-                key: (s.kind == NodeKind::Symbol).then(|| s.key.clone()),
-                label: s.label.to_owned(),
-                name: s.name.clone(),
-                file_id: (!s.external).then(|| file_id(&s.path)),
-                def: (s.kind != NodeKind::File && !s.external).then_some(s.def),
-                enc: None,
-                signature: None,
-                doc: None,
-                external: s.external,
-                is_test: s.is_test,
-                ident_terms: String::new(),
+            .map(|s| {
+                let occurrences = self
+                    .occurrences
+                    .iter()
+                    .filter(|o| o.symbol == s.r#ref)
+                    .map(|o| CodeOccurrence {
+                        file: o.path.clone(),
+                        range: o.range,
+                        roles: o.roles,
+                        enclosing: Some(key_of(&o.enclosing)),
+                    })
+                    .collect();
+                let path = (!s.external).then(|| s.path.clone());
+                CodeNode {
+                    key: key(s),
+                    kind: s.kind,
+                    name: s.name.clone(),
+                    label: s.label.to_owned(),
+                    path: path.clone(),
+                    signature: None,
+                    doc: None,
+                    external: s.external,
+                    file: if s.kind == NodeKind::File { None } else { path },
+                    def: (s.kind != NodeKind::File && !s.external).then_some(s.def),
+                    enclosing: None,
+                    roles: 0,
+                    occurrences,
+                    snippet: self
+                        .snippets
+                        .iter()
+                        .find(|(r, _)| *r == s.r#ref)
+                        .map(|(_, text)| text.clone()),
+                    raw: (s.kind != NodeKind::File).then(|| s.scip.clone()),
+                    language: (s.kind == NodeKind::File).then(|| "go".to_owned()),
+                    is_test: s.is_test,
+                }
             })
             .collect();
-        let mut edge_rows: Vec<write::EdgeRow> = self
+        let edges = self
             .edges
             .iter()
-            .map(|(src, t, dst)| write::EdgeRow {
-                src: id_of(src),
-                dst: id_of(dst),
-                r#type: *t,
+            .map(|(src, rel, dst)| CodeEdge {
+                src: key_of(src),
+                rel: *rel,
+                dst: key_of(dst),
                 weight: 1,
             })
             .collect();
-        edge_rows.sort_by_key(|e| (e.src, e.r#type, e.dst));
-        let mut occ_rows: Vec<write::OccurrenceRow> = self
-            .occurrences
-            .iter()
-            .map(|o| write::OccurrenceRow {
-                symbol_id: id_of(&o.symbol),
-                file_id: file_id(&o.path),
-                range: o.range,
-                roles: o.roles,
-                enclosing_id: Some(id_of(&o.enclosing)),
-            })
-            .collect();
-        occ_rows.sort_by_key(|o| {
-            (
-                o.file_id,
-                o.range.sl,
-                o.range.sc,
-                o.range.el,
-                o.range.ec,
-                o.symbol_id,
-                o.roles,
-            )
-        });
-
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        write::begin(&conn).unwrap();
-        write::insert_files(&conn, &file_rows).unwrap();
-        write::insert_symbols(&conn, &symbol_rows).unwrap();
-        write::insert_edges(&conn, &edge_rows).unwrap();
-        write::insert_occurrences(&conn, &occ_rows).unwrap();
-        let mut snippet_rows: Vec<write::SnippetRow> = self
-            .snippets
-            .iter()
-            .map(|(symbol, text)| write::SnippetRow {
-                symbol_id: id_of(symbol),
-                text: text.clone(),
-            })
-            .collect();
-        snippet_rows.sort_by_key(|r| r.symbol_id);
-        write::insert_snippets(&conn, &snippet_rows).unwrap();
-        write::insert_edge_types(&conn, &[]).unwrap();
-        let schema = schema_version.to_string();
-        // the fixed six plus the extras, by key (`insert_meta` refuses an unsorted list)
-        let mut meta: BTreeMap<&str, &str> = BTreeMap::from([
+        let mut meta: BTreeMap<String, String> = [
             ("commit", commit),
             ("isolation", "none"),
             ("policy_version", policy_version),
             ("repo_id", REPO_ID),
-            ("schema_version", schema.as_str()),
-            ("symbols_fts_version", "1"),
-        ]);
-        for (k, v) in &self.meta {
-            meta.insert(k.as_str(), v.as_str());
-        }
-        let meta_rows: Vec<(&str, &str)> = meta.into_iter().collect();
-        write::insert_meta(&conn, &meta_rows).unwrap();
-        write::rebuild_fts(&conn).unwrap();
-        write::finish(&conn).unwrap();
-        path
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        meta.extend(self.meta.iter().cloned());
+        import(
+            api,
+            CodeLayerInput {
+                repo: "fixture".into(),
+                commit: Commit::parse(commit).unwrap(),
+                parent: None,
+                committed_at_ms: 0,
+                nodes,
+                edges,
+                meta: meta.into_iter().collect(),
+            },
+        );
     }
 }
 
@@ -559,9 +538,8 @@ fn api_under_policy(s: &Scratch, root: &Path, policy: Policy) -> KabanApi {
 fn go_api(s: &Scratch) -> KabanApi {
     let root = s.repo();
     let api = api_without_provider(s, &root);
-    let dir = s.codegraph_dir();
-    let path = publish_go(&dir, &api.policy_version());
-    api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)))
+    publish_go(&api, &api.policy_version());
+    api
 }
 
 /// A service over the ts-drivers snapshot (published under another policy version, so
@@ -569,18 +547,16 @@ fn go_api(s: &Scratch) -> KabanApi {
 fn ts_api(s: &Scratch) -> KabanApi {
     let root = s.repo();
     let api = api_without_provider(s, &root);
-    let dir = s.codegraph_dir();
-    let path = publish_ts(&dir, "pv-other");
-    api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)))
+    publish_ts(&api, "pv-other");
+    api
 }
 
 /// A service over a synthetic snapshot.
 fn synth_api(s: &Scratch, synth: &Synth) -> KabanApi {
     let root = s.repo();
     let api = api_without_provider(s, &root);
-    let dir = s.codegraph_dir();
-    let path = synth.publish(&dir, &"5".repeat(40), SCHEMA_VERSION, "pv-synth");
-    api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)))
+    synth.publish(&api, &"5".repeat(40), "pv-synth");
+    api
 }
 
 fn by_symbol(key: &str) -> SymbolSelector {
@@ -1414,9 +1390,7 @@ fn resolve_current_caches_ancestors_by_head_sha() {
         program: wrapper,
         timeout: Duration::from_secs(10),
     });
-    let dir = s.codegraph_dir();
-    let path = publish_go(&dir, "pv");
-    let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+    publish_go(&api, "pv");
     let target = definition(by_label_name("Interface", "DatabaseDriver"));
 
     api.code_definition(target.clone()).unwrap();
@@ -1448,17 +1422,16 @@ fn resolve_current_caches_ancestors_by_head_sha() {
     );
 }
 
-/// A provider that records every head it was asked to resolve, then answers as the fixed
-/// snapshot would.
+/// A provider that records every head it was asked to resolve; nothing resolves through it
+/// (spec 11 T16: no snapshot files; T17 reads the imported code layer).
 struct Recording {
-    inner: FixedSnapshot,
     seen: Mutex<Vec<HeadInput>>,
 }
 
 impl SnapshotProvider for Recording {
-    fn resolve(&self, repo: &str, head: &HeadInput) -> Result<Resolved, NoSnapshot> {
+    fn resolve(&self, _repo: &str, head: &HeadInput) -> Result<Resolved, NoSnapshot> {
         self.seen.lock().unwrap().push(head.clone());
-        self.inner.resolve(repo, head)
+        Err(NoSnapshot::NoFile)
     }
 }
 
@@ -1483,13 +1456,12 @@ fn resolve_current_sees_same_branch_commit() {
     let s = Scratch::new("head-same-branch");
     let root = s.repo();
     let dir = s.codegraph_dir();
-    let path = publish_go(&dir, "pv");
     let provider = Arc::new(Recording {
-        inner: FixedSnapshot::new(path),
         seen: Mutex::new(Vec::new()),
     });
     let api = api_without_provider(&s, &root)
         .with_snapshot_provider(dir, provider.clone() as Arc<dyn SnapshotProvider>);
+    publish_go(&api, "pv");
     let target = definition(by_label_name("Interface", "DatabaseDriver"));
 
     let first = head_sha(&root);
@@ -1899,18 +1871,6 @@ fn no_snapshot_hint() {
     );
     assert!(text.contains("kaban-index index"), "{text}");
     assert!(!text.contains(&*s.0.to_string_lossy()), "no path: {text}");
-    // a provider over an empty directory: the same class, the same text
-    let dir = s.codegraph_dir();
-    let api = api.with_snapshot_provider(
-        dir.clone(),
-        Arc::new(kaban_codegraph::DiscoverProvider::new(dir)),
-    );
-    let again = class_text(
-        api.code_members(members(by_path("drivers/postgres.go"), &[]))
-            .unwrap_err(),
-        "no_snapshot",
-    );
-    assert_eq!(again, text);
     // without a repository root the class is the same
     let s2 = Scratch::new("no-repo");
     let store = Arc::new(SqliteStore::open(&s2.0.join("k.db"), &s2.0.join("keys")).unwrap());
@@ -1930,8 +1890,7 @@ fn snapshot_too_new_fixed_text() {
     let root = s.repo();
     let api = api_without_provider(&s, &root);
     let dir = s.codegraph_dir();
-    let path = Synth::default().publish(&dir, &"7".repeat(40), SCHEMA_VERSION + 1, "pv");
-    let api = api.with_snapshot_provider(dir.clone(), Arc::new(FixedSnapshot::new(path)));
+    Synth::default().publish(&api, &"7".repeat(40), "pv");
     let text = class_text(
         api.code_definition(definition(by_path("x.go")))
             .unwrap_err(),
@@ -2359,10 +2318,8 @@ fn error_classes_fixed() {
     let api_none = api_without_provider(&s_none, &root_none);
     let s_new = Scratch::new("classes-new");
     let root_new = s_new.repo();
-    let dir_new = s_new.codegraph_dir();
-    let too_new = Synth::default().publish(&dir_new, &"7".repeat(40), SCHEMA_VERSION + 1, "pv");
-    let api_new = api_without_provider(&s_new, &root_new)
-        .with_snapshot_provider(dir_new, Arc::new(FixedSnapshot::new(too_new)));
+    let api_new = api_without_provider(&s_new, &root_new);
+    Synth::default().publish(&api_new, &"7".repeat(40), "pv");
     let s_trip = Scratch::new("classes-trip");
     let root_trip = s_trip.repo();
     let trip = Arc::new(Tripwire::default());
@@ -2826,7 +2783,6 @@ pub mod production_module { #[cfg(test)] use crate::target as nested; }\n";
             .is_test
     );
     let api = api_without_provider(&scratch, &repo);
-    let dir = scratch.codegraph_dir();
     let meta = Meta {
         commit,
         repo_id: REPO_ID.into(),
@@ -2838,8 +2794,7 @@ pub mod production_module { #[cfg(test)] use crate::target as nested; }\n";
             container_image_digest: None,
         },
     };
-    let path = writer::publish(&dir, &rows, &meta, &policy).unwrap();
-    let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+    import_rows(&api, &rows, &meta, &policy);
     let target_ref = format!("scip:{target}");
     let refs = api
         .code_references(references(by_ref(&target_ref)))
@@ -2975,7 +2930,6 @@ fn actual_rust_scip_publishes_original_oracle_through_public_tools() {
                 assert_eq!(prior_keys.as_ref().unwrap(), &keys);
             }
             let api = api_without_provider(&scratch, &repo);
-            let dir = scratch.codegraph_dir();
             let meta = Meta {
                 commit,
                 repo_id: REPO_ID.into(),
@@ -2987,8 +2941,7 @@ fn actual_rust_scip_publishes_original_oracle_through_public_tools() {
                     container_image_digest: None,
                 },
             };
-            let path = writer::publish(&dir, &rows, &meta, &policy).unwrap();
-            let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+            import_rows(&api, &rows, &meta, &policy);
             if variant == "minimal" {
                 assert_actual_rust_minimal(&api);
                 let local = local.unwrap();
@@ -3530,15 +3483,12 @@ fn neighbours_depth_out_of_range() {
 }
 
 /// The registry's closed sets are the crate's: `EDGE_TYPE_VALUES` is `EdgeType::ALL` by name and
-/// order (each name parses back), `ROLE_VALUES` the seven SCIP roles in bit order,
+/// order, `ROLE_VALUES` the seven SCIP roles in bit order,
 /// `MATCHED_BY_VALUES` the two derivation forms.
 #[test]
 fn edge_type_values_match_schema() {
     let all: Vec<&str> = EdgeType::ALL.iter().map(|t| t.as_str()).collect();
     assert_eq!(EDGE_TYPE_VALUES, all.as_slice());
-    for (name, t) in EDGE_TYPE_VALUES.iter().zip(EdgeType::ALL) {
-        assert_eq!(name.parse::<EdgeType>().ok(), Some(t));
-    }
     assert_eq!(ROLE_VALUES.len(), 7);
     assert_eq!(ROLE_VALUES[0], "Definition");
     assert_eq!(ROLE_VALUES[6], "ForwardDefinition");
@@ -4156,7 +4106,6 @@ fn code_index_api(s: &Scratch) -> (KabanApi, String) {
         },
     )
     .with_git(patient_git());
-    let dir = s.codegraph_dir();
     let commit = "c0deface".repeat(5);
     let argv = format!("scip-go --aws-key {} -o index.scip", canary());
     let mut synth = implementers_snapshot(2);
@@ -4172,11 +4121,8 @@ fn code_index_api(s: &Scratch) -> (KabanApi, String) {
         .meta("counts:symbols", "3")
         .meta("counts:edges", "2")
         .meta("counts:not_a_number", "many");
-    let path = synth.publish(&dir, &commit, SCHEMA_VERSION, &api.policy_version());
-    (
-        api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path))),
-        commit,
-    )
+    synth.publish(&api, &commit, &api.policy_version());
+    (api, commit)
 }
 
 /// [red] G1-F18, G1-S1: the resource body is the resolved `meta` projected over the known keys
@@ -4250,9 +4196,7 @@ fn pinned_head_resolves_without_git() {
     std::fs::create_dir_all(&root).unwrap();
     let store = Arc::new(SqliteStore::open(&s.0.join("kaban.db"), &s.0.join("keys")).unwrap());
     let policy = Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap();
-    let dir = s.codegraph_dir();
     let commit = "ab12cd34".repeat(5);
-    let path = implementers_snapshot(3).publish(&dir, &commit, SCHEMA_VERSION, "pv-bench");
     let api = KabanApi::with_config(
         store.clone(),
         policy,
@@ -4267,8 +4211,8 @@ fn pinned_head_resolves_without_git() {
         program: PathBuf::from("/nonexistent/kaban-no-such-git"),
         timeout: Duration::from_secs(1),
     })
-    .with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)))
     .with_pinned_head(&commit);
+    implementers_snapshot(3).publish(&api, &commit, "pv-bench");
 
     let resolved = api.resolve_current().unwrap();
     assert_eq!(resolved.r#ref.commit, commit);
@@ -4670,9 +4614,7 @@ fn snapshot_policy_label_is_off_when_the_scan_was_disabled() {
         let s = Scratch::new(&format!("policy-{want}"));
         let root = s.repo();
         let api = api_without_provider(&s, &root);
-        let dir = s.codegraph_dir();
-        let path = synth.publish(&dir, &"6".repeat(40), SCHEMA_VERSION, version);
-        let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+        synth.publish(&api, &"6".repeat(40), version);
         let r = api.code_definition(definition(by_ref(&f))).unwrap();
         assert_eq!(r.snapshot.policy, want, "policy_version {version}");
     }
@@ -4695,9 +4637,7 @@ fn policy_label_off_passes_the_response_gate() {
         let policy =
             Policy::from_file(Policy::parse(yaml.as_bytes()).unwrap(), "test".into()).unwrap();
         let api = api_under_policy(&s, &root, policy);
-        let dir = s.codegraph_dir();
-        let path = synth.publish(&dir, &"7".repeat(40), SCHEMA_VERSION, "off");
-        let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+        synth.publish(&api, &"7".repeat(40), "off");
         let r = api.code_definition(definition(by_ref(&f))).unwrap();
         assert_eq!(r.snapshot.policy, "off");
         let value = serde_json::to_value(&r).unwrap();
@@ -4755,9 +4695,7 @@ fn candidate_hints_pass_the_live_response_gate_field_by_field() {
         let policy =
             Policy::from_file(Policy::parse(yaml.as_bytes()).unwrap(), "test".into()).unwrap();
         let api = api_under_policy(&s, &root, policy);
-        let dir = s.codegraph_dir();
-        let path = synth.publish(&dir, &"8".repeat(40), SCHEMA_VERSION, policy_version);
-        let api = api.with_snapshot_provider(dir, Arc::new(FixedSnapshot::new(path)));
+        synth.publish(&api, &"8".repeat(40), policy_version);
 
         // what the live gate does with the same path on an ordinary answer
         let card = api.code_definition(definition(by_ref(&rows_w))).unwrap();

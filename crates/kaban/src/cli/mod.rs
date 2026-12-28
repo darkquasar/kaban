@@ -194,7 +194,6 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                     cg.as_ref(),
                 );
             }
-            // the code-graph bench (stage1-plan §18, CG7.3) lives behind the `bench` feature
             // the spec 11 benches (T6 registers all eight; each owning task fills its own)
             match &cg {
                 Some(crate::BenchCg::Catalog(args)) => return crate::bench::catalog::run(args),
@@ -206,24 +205,6 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                 Some(crate::BenchCg::Code) => return crate::bench::code::run(),
                 Some(crate::BenchCg::Git) => return crate::bench::git::run(),
                 _ => {}
-            }
-            if let Some(cg) = cg {
-                #[cfg(feature = "bench")]
-                {
-                    return crate::bench::cg::dispatch(
-                        &cli.db,
-                        &keys,
-                        &cli.actor_id,
-                        policy,
-                        cg,
-                        format,
-                    );
-                }
-                #[cfg(not(feature = "bench"))]
-                {
-                    let _ = cg;
-                    return stubs::not_available("bench cg", "feature bench");
-                }
             }
             finish(
                 crate::bench::run(

@@ -1,6 +1,6 @@
-//! Synthetic typed snapshot rows, never decoded from `index.scip` (OD-P-4).
-use kaban_codegraph::write::{FileRow, SymbolRow};
+//! Synthetic typed code rows, never decoded from `index.scip` (OD-P-4).
 use kaban_codegraph::{FileId, NodeId, NodeKind, Range};
+use kaban_index::writer::{FileRow, SymbolRow};
 
 pub(crate) const DISCOUNT: &str =
     "rust-analyzer cargo shop . checkout/cart/CartService#apply_discount().";

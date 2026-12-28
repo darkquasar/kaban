@@ -2,6 +2,8 @@
 //! go-drivers commit into the project database, no `*.cg.db` file appears anywhere, and the
 //! `kaban-codegraph` sources hold no table writes.
 
+#![allow(clippy::unwrap_used)] // test code: failures are the assertion
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

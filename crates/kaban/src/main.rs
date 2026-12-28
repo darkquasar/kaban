@@ -87,8 +87,7 @@ enum Cmd {
         /// serves; any other value is refused, there is no migration)
         #[arg(long, default_value_t = kaban_store_sqlite::LATEST_SCHEMA_VERSION)]
         schema_version: u32,
-        /// The code-graph bench (`bench cg gen|run`, stage1-plan §18); needs a build with the
-        /// `bench` feature, exit 4 otherwise
+        /// One of the named benches (spec 11, `bench recall`, `bench edges`)
         #[command(subcommand)]
         cg: Option<BenchCg>,
     },
@@ -150,9 +149,8 @@ enum Cmd {
     Ingest(cli::ingest::Flags),
 }
 
-/// `kaban bench cg ...` (stage1-plan §18, CG7.3; feature `bench`), `kaban bench recall`,
-/// `kaban bench edges` and the spec 11 benches (`catalog crash text graph rollup query code
-/// git`), registered by T6 and filled by their owning tasks.
+/// `kaban bench recall`, `kaban bench edges` and the spec 11 benches (`catalog crash text graph
+/// rollup query code git`), registered by T6 and filled by their owning tasks.
 #[derive(Subcommand)]
 enum BenchCg {
     /// Catalog lock holds and WAL high-water mark under writers and a merge thread
@@ -175,47 +173,6 @@ enum BenchCg {
     Recall(bench::recall_runtime::RecallArgs),
     /// Judge actual gazetteer MENTIONS edges using a retained stable source map
     Edges(bench::recall_runtime::EdgesArgs),
-    /// The code-graph bench: a synthetic snapshot and the API-level ops over it
-    Cg {
-        #[command(subcommand)]
-        cmd: BenchCgCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum BenchCgCmd {
-    /// Generate the synthetic snapshot `<out>/<commit40>.cg.db` (0600; the commit derives from
-    /// the seed) and print its stats as one JSON object
-    Gen {
-        /// Symbols (rounded down to whole 20-symbol files)
-        #[arg(long, default_value_t = 100_000)]
-        symbols: usize,
-        /// The deterministic seed, hexadecimal (`0x` optional)
-        #[arg(long, default_value = "0x9e3779b97f4a7c15")]
-        seed: String,
-        /// Output directory (created 0700 when missing)
-        out: PathBuf,
-    },
-    /// Time the ops over one snapshot (3 warm-up + 20 measured calls per op by default) and
-    /// print the `bench_schema: 3` result document
-    Run {
-        /// The snapshot file `<commit40>.cg.db`
-        snapshot: PathBuf,
-        /// The ops to run, comma-separated (default: every op): `open_ro`, `tool_implementers`,
-        /// `tool_members`, `tool_references`, `tool_definition`, `tool_tests_for`,
-        /// `tool_neighbours_d2`, `rss_open`, `code_context_split`, `denylist_fp_rate`
-        #[arg(long, value_delimiter = ',')]
-        ops: Vec<String>,
-        /// Untimed calls per op before the measured ones
-        #[arg(long, default_value_t = 3)]
-        warmup: usize,
-        /// Measured calls per op
-        #[arg(long, default_value_t = 20)]
-        runs: usize,
-        /// Also write the result document to this file
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
 }
 
 impl Cmd {

@@ -1,19 +1,18 @@
 //! The north-star acceptance tests over the public tools (stage1-spec §8.3 steps 2, 6 and 7;
 //! stage1-plan CG10.2; walkthrough-example Step 6): black box over `kaban serve` started in
-//! a scratch copy of the fixture repository, the snapshot published into the data home the
-//! server reads (`<KABAN_HOME>/codegraph/<repo-id>`, the id derived with the server's own
-//! rule), and every step a `tools/call`.
+//! a scratch copy of the fixture repository, the code layer imported into the project database
+//! the server reads (spec 11 T16), and every step a `tools/call`.
 //!
 //! No indexer runs on this box (CG10.2 default 1): both halves are **fixture-derived**, the
-//! snapshot is published from the committed `index.scip` bytes through the `kaban-index`
-//! writer, exactly as `kaban-api/tests/code_tools.rs` publishes it; the "real `kaban-index`"
+//! code layer is derived from the committed `index.scip` bytes through the `kaban-index`
+//! writer, exactly as `kaban-api/tests/code_tools.rs` imports it; the "real `kaban-index`"
 //! path of the plan is the visible `NOT RUN` marker each test prints.
 //!
 //! ```text
 //!   fixtures/codegraph/go-drivers/repo  --copy-->  <scratch>/repo   (git replay: C1, C2 [, C3])
 //!   index.scip + index-notest.scip  ==> decode_and_gate / admit_index / Rows::derive
-//!                                   ==> snippets::collect (git show at C2)  ==> writer::publish
-//!                                   ==> <home>/codegraph/<repo_id(key, common dir)>/<C2>.cg.db
+//!                                   ==> snippets::collect (git show at C2)  ==> code_layer
+//!                                   ==> apply_batch into <scratch>/kaban.db
 //!   kaban serve (cwd = <scratch>/repo, --policy <redact variant>)  <== stdio (mcp_client.rs)
 //!     remember D1, code_context, code_tests_for
 //!   canary sweep: .cg.db, every response, kaban.db, -wal, -shm, stdout, stderr
@@ -27,18 +26,19 @@ mod common;
 #[path = "common/mcp_client.rs"]
 mod mcp_client;
 
-use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::Scratch;
-use kaban_codegraph::{IsolationTier, NodeId, write};
+use kaban_codegraph::IsolationTier;
 use kaban_core::process::InheritedFds;
-use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
+use kaban_core::{Actor, CodeLayerInput, IngestStore, WorkspaceId, WriteBatch, WriteCtx};
+use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate, snippets};
 use kaban_policy::Policy;
+use kaban_store_sqlite::SqliteStore;
 use mcp_client::{Finished, McpClient, Spawn, snapshot_dir, write_codegraph_key};
 use serde_json::{Value, json};
 
@@ -252,10 +252,39 @@ fn go_rows(policy: &Policy) -> Rows {
     )
 }
 
-/// Publish `<dir>/<commit>.cg.db` from `rows` with the snippets collected from `repo` at
-/// `commit` (`kaban-index`'s own order: derive, collect, publish). Returns the file.
+/// Import `layer` into the project database `db` (keys under `keys`; spec 11 T16:
+/// `kaban-index index --db` ends in the same `apply_batch`). Returns the database file, the
+/// byte channel the code rows live in.
+fn import(db: &Path, keys: &Path, layer: CodeLayerInput) -> PathBuf {
+    let store = SqliteStore::open(db, keys).unwrap();
+    let ws = WorkspaceId::new(WORKSPACE);
+    let mut batch = WriteBatch::new(ws.clone(), Vec::new());
+    batch.code_layer = Some(layer);
+    store
+        .apply_batch(batch, &WriteCtx::new(ws, Actor::Agent))
+        .expect("import");
+    db.to_path_buf()
+}
+
+/// The code layer of `rows` at `meta.commit` over `parent` for the repository `repo` (its
+/// directory name, the server's repository identity).
+fn layer(
+    rows: &Rows,
+    repo: &Path,
+    meta: &Meta,
+    parent: Option<&Commit>,
+    policy: &Policy,
+) -> CodeLayerInput {
+    let name = repo.file_name().unwrap().to_str().unwrap();
+    let meta_rows = rows.meta_rows(meta, policy).rows;
+    rows.code_layer(name, &meta.commit, parent, 0, meta_rows)
+}
+
+/// Import the `commit` code layer of `rows` into the project database of `s` with the
+/// snippets collected from `repo` at `commit` (`kaban-index`'s own order: derive, collect,
+/// import). Returns the database file.
 fn publish_with_snippets(
-    dir: &Path,
+    s: &Scratch,
     repo: &Path,
     commit: &str,
     repo_id: &str,
@@ -268,120 +297,70 @@ fn publish_with_snippets(
         "snippets were collected from the scratch repository at {commit}"
     );
     rows.set_snippets(collected);
-    writer::publish(dir, &rows, &meta(commit, repo_id, policy), policy).expect("publish")
+    let meta = meta(commit, repo_id, policy);
+    import(
+        &s.db(),
+        &s.home().join("keys"),
+        layer(&rows, repo, &meta, None, policy),
+    )
 }
 
-/// Publish `<dir>/<commit>.cg.db` from `rows` with every symbol whose `ref` contains
-/// `marker` removed (its edges and occurrences with it), through the public write helpers
-/// (`code_tools.rs` `Synth::publish` pattern): CG10.2 stop 2's default for the C3 snapshot,
-/// which no indexer on this box can produce.
+/// Import the code layer of `rows` at `meta.commit` over `parent` into the project database
+/// of `s` with every node whose SCIP symbol contains `marker` removed (its edges and enclosing
+/// references with it): CG10.2 stop 2's default for the C3 snapshot, which no indexer on this
+/// box can produce. Returns the database file.
 fn publish_without(
-    dir: &Path,
-    commit: &str,
-    repo_id: &str,
+    s: &Scratch,
+    repo: &Path,
+    meta: &Meta,
+    parent: &str,
     policy: &Policy,
     rows: &Rows,
     marker: &str,
 ) -> PathBuf {
-    let mut map: BTreeMap<i64, i64> = BTreeMap::new();
-    let mut symbol_rows: Vec<write::SymbolRow> = Vec::new();
-    for s in rows.symbols() {
-        if s.r#ref.contains(marker) {
-            continue;
+    let parent = Commit::parse(parent).expect("40-hex commit");
+    let mut layer = layer(rows, repo, meta, Some(&parent), policy);
+    let removed: BTreeSet<String> = layer
+        .nodes
+        .iter()
+        .filter(|n| n.raw.as_deref().is_some_and(|r| r.contains(marker)))
+        .map(|n| n.key.clone())
+        .collect();
+    assert!(!removed.is_empty(), "the marker names rows to remove");
+    layer.nodes.retain(|n| !removed.contains(&n.key));
+    layer
+        .edges
+        .retain(|e| !removed.contains(&e.src) && !removed.contains(&e.dst));
+    for node in &mut layer.nodes {
+        for o in &mut node.occurrences {
+            if o.enclosing.as_ref().is_some_and(|k| removed.contains(k)) {
+                o.enclosing = None;
+            }
         }
-        let new = NodeId(i64::try_from(symbol_rows.len() + 1).unwrap());
-        map.insert(s.id.0, new.0);
-        let mut row = s.clone();
-        row.id = new;
-        symbol_rows.push(row);
     }
-    assert!(
-        symbol_rows.len() < rows.symbols().len(),
-        "the marker names rows to remove"
-    );
-    let remap = |id: NodeId| map.get(&id.0).map(|n| NodeId(*n));
-    let edge_rows: Vec<write::EdgeRow> = rows
-        .edges()
-        .iter()
-        .filter_map(|e| {
-            Some(write::EdgeRow {
-                src: remap(e.src)?,
-                dst: remap(e.dst)?,
-                r#type: e.r#type,
-                weight: e.weight,
-            })
-        })
-        .collect();
-    let occ_rows: Vec<write::OccurrenceRow> = rows
-        .occurrences()
-        .iter()
-        .filter_map(|o| {
-            Some(write::OccurrenceRow {
-                symbol_id: remap(o.symbol_id)?,
-                file_id: o.file_id,
-                range: o.range,
-                roles: o.roles,
-                enclosing_id: o.enclosing_id.and_then(remap),
-            })
-        })
-        .collect();
-    let mut meta_rows: BTreeMap<String, String> = rows
-        .meta_rows(&meta(commit, repo_id, policy), policy)
-        .rows
-        .into_iter()
-        .collect();
-    meta_rows.insert("counts:symbols".into(), symbol_rows.len().to_string());
-    meta_rows.insert("counts:edges".into(), edge_rows.len().to_string());
-    meta_rows.insert("counts:occurrences".into(), occ_rows.len().to_string());
-    let meta_refs: Vec<(&str, &str)> = meta_rows
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    let path = dir.join(format!("{commit}.cg.db"));
-    drop(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap(),
-    );
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    write::begin(&conn).unwrap();
-    write::insert_files(&conn, rows.files()).unwrap();
-    write::insert_symbols(&conn, &symbol_rows).unwrap();
-    write::insert_edges(&conn, &edge_rows).unwrap();
-    write::insert_occurrences(&conn, &occ_rows).unwrap();
-    write::insert_snippets(&conn, &[]).unwrap();
-    write::insert_edge_types(&conn, &Rows::edge_types()).unwrap();
-    write::insert_meta(&conn, &meta_refs).unwrap();
-    write::rebuild_fts(&conn).unwrap();
-    write::finish(&conn).unwrap();
-    path
+    import(&s.db(), &s.home().join("keys"), layer)
 }
 
-/// The `canary-sym` variant (`fixtures/codegraph/synthetic/canary-sym.scip`, README) published
-/// under the committed reject policy into `dir`, as `goldens.rs` publishes it.
-fn publish_canary_sym(dir: &Path, repo_id: &str) -> PathBuf {
+/// The `canary-sym` variant (`fixtures/codegraph/synthetic/canary-sym.scip`, README) imported
+/// under the committed reject policy into a project database under `dir`, as `goldens.rs`
+/// derives it. Returns the database file and the layer's meta rows.
+fn publish_canary_sym(
+    dir: &Path,
+    repo: &Path,
+    repo_id: &str,
+) -> (PathBuf, BTreeMap<String, String>) {
     let policy = reject_policy();
     let rows = derive_rows(&fixture_bytes("synthetic/canary-sym.scip"), None, &policy);
-    writer::publish(
-        dir,
+    let layer = layer(
         &rows,
+        repo,
         &meta(CANARY_SYM_COMMIT, repo_id, &policy),
+        None,
         &policy,
-    )
-    .expect("publish canary-sym")
-}
-
-/// One `meta` value of a published snapshot.
-fn meta_value(snapshot: &Path, key: &str) -> String {
-    let conn =
-        rusqlite::Connection::open_with_flags(snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-        .unwrap()
+    );
+    let meta_rows = layer.meta.iter().cloned().collect();
+    let db = import(&dir.join("kaban.db"), &dir.join("keys"), layer);
+    (db, meta_rows)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -477,7 +456,7 @@ fn run_go() -> Run {
     let key = write_codegraph_key(&s.home());
     let dir = snapshot_dir(&s.home(), &key, &repo);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
-    let snapshot = publish_with_snippets(&dir, &repo, &c2, &repo_id, &policy, go_rows(&policy));
+    let snapshot = publish_with_snippets(&s, &repo, &c2, &repo_id, &policy, go_rows(&policy));
     let half = Half {
         name: "go",
         key: format!("{GO_KEY}PostgresDriver#Open()."),
@@ -502,7 +481,7 @@ fn run_ts() -> Run {
     let dir = snapshot_dir(&s.home(), &key, &repo);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
     let rows = derive_rows(&fixture_bytes("ts-drivers/index.scip"), None, &policy);
-    let snapshot = publish_with_snippets(&dir, &repo, &head, &repo_id, &policy, rows);
+    let snapshot = publish_with_snippets(&s, &repo, &head, &repo_id, &policy, rows);
     let half = Half {
         name: "ts",
         key: format!("{TS_KEY}`postgres.ts`/PostgresDriver#open()."),
@@ -687,10 +666,10 @@ fn acceptance_canary_absent_every_channel() {
     let canary_dir = go.s.0.join("canary");
     std::fs::create_dir_all(&canary_dir).unwrap();
     std::fs::set_permissions(&canary_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let canary_sym = publish_canary_sym(&canary_dir, "0123456789abcdef0123456789abcdef");
+    let (canary_sym, canary_meta) =
+        publish_canary_sym(&canary_dir, &go.repo, "0123456789abcdef0123456789abcdef");
     assert_eq!(
-        meta_value(&canary_sym, "counts:policy_skipped_row"),
-        "4",
+        canary_meta["counts:policy_skipped_row"], "4",
         "the owning rows were skipped (policy_skipped_row)"
     );
     let rename = run_rename();
@@ -784,8 +763,15 @@ fn run_rename() -> RenameRun {
     let dir = snapshot_dir(&scratch.home(), &key, &repo);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();
     let rows = go_rows(&policy);
-    let snap_c2 = writer::publish(&dir, &rows, &meta(&c2, &repo_id, &policy), &policy).unwrap();
-    let snap_c3 = publish_without(&dir, &c3, &repo_id, &policy, &rows, "MemDriver#");
+    let keys = scratch.home().join("keys");
+    let c2_meta = meta(&c2, &repo_id, &policy);
+    let snap_c2 = import(
+        &scratch.db(),
+        &keys,
+        layer(&rows, &repo, &c2_meta, None, &policy),
+    );
+    let c3_meta = meta(&c3, &repo_id, &policy);
+    let snap_c3 = publish_without(&scratch, &repo, &c3_meta, &c2, &policy, &rows, "MemDriver#");
     let mem_key = format!("{GO_KEY}MemDriver#Open().");
     let repo_name = repo.file_name().unwrap().to_str().unwrap().to_owned();
     let anchor = |scoped: bool| {
