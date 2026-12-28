@@ -6,10 +6,15 @@
 //! ```text
 //!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles
 //!   code_nodes_in_file(path) => every present node defined in the file `path`, in id order
+//!   code_occurrences(id)     => each occurrence of the node: file, range, roles, enclosing node
+//!   code_snippet(id)         => one row: the node's snippet, none without one
 //!   code_meta()              => one row: the view's meta as a JSON object (Q4), none if absent
 //! ```
+//!
+//! A path names the file row of the workspace that imported the view (`view_info`), and every
+//! row is charged on the statement's budget before it is kept.
 
-use kaban_core::query_budget::QueryBudget;
+use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{CodeKind, CodeRange, Result, ViewName};
 use kaban_index_graph::{LocalId, View};
 use kaban_vtab::{Arg, ColumnDef, ColumnKind, Value};
@@ -17,7 +22,9 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::functions::Out;
 use super::refused;
-use crate::catalog::code_class::{DEFINITION, Definition, meta_key};
+use crate::catalog::code_class::{
+    DEFINITION, Definition, OCCURRENCES, Occurrence, SNIPPET, decode_snippet, view_info,
+};
 use crate::catalog::graph_class::graph_error;
 use crate::sql_error::SqlResultExt;
 
@@ -65,91 +72,139 @@ pub(super) const CODE_NODE: &[ColumnDef] =
 pub(super) const CODE_NODES_IN_FILE: &[ColumnDef] =
     fact_columns!(column("id", Text, false), column("path", Text, true));
 
+/// `code_occurrences(id)`: file, range, roles, enclosing node, then the argument.
+pub(super) const CODE_OCCURRENCES: &[ColumnDef] = &[
+    column("file", Text, false),
+    column("start_line", Integer, false),
+    column("start_col", Integer, false),
+    column("end_line", Integer, false),
+    column("end_col", Integer, false),
+    column("roles", Integer, false),
+    column("enclosing", Text, false),
+    column("n", Text, true),
+];
+/// The cells of one occurrence row.
+pub(super) const OCCURRENCE_WIDTH: usize = 7;
+
+/// `code_snippet(id)`.
+pub(super) const CODE_SNIPPET: &[ColumnDef] =
+    &[column("snippet", Text, false), column("n", Text, true)];
+
 /// `code_meta()`.
 pub(super) const CODE_META: &[ColumnDef] = &[column("meta", Text, false)];
 
 /// Whether `name` is a code function.
 pub(super) fn is_code(name: &str) -> bool {
-    matches!(name, "code_node" | "code_nodes_in_file" | "code_meta")
+    matches!(
+        name,
+        "code_node" | "code_nodes_in_file" | "code_occurrences" | "code_snippet" | "code_meta"
+    )
 }
 
-/// The meta of `view` (`code_meta()`), read in the pin's transaction `rows`.
-///
-/// # Errors
-/// SQLite errors.
-pub(super) fn meta(rows: &Connection, view: &ViewName) -> Result<Option<String>> {
-    rows.query_row(
-        "SELECT value FROM main.cat_meta WHERE key = ?1",
-        [meta_key(view)],
-        |r| r.get(0),
-    )
-    .optional()
-    .sql()
+/// What a code function over the graph returns.
+pub(super) enum Rows<'v> {
+    /// Fact rows, each charged on the lease.
+    Facts(Vec<[Out; WIDTH]>, BudgetLease),
+    /// Occurrence rows, each charged on the lease.
+    Occurrences(Vec<[Out; OCCURRENCE_WIDTH]>, BudgetLease),
+    /// The snippet's text in the view, not yet copied or charged (the caller checks it
+    /// against `value_bytes` first).
+    Snippet(Option<&'v str>),
 }
 
 /// The rows of the code function `name` over `graph` (the statement's code view), with `file`
-/// for a path's file rows ([`file_rids`] under the guard) and `node` for a `NodeId` argument.
+/// for a path's file row ([`file_rid`] under the guard) and `node` for a `NodeId` argument.
 ///
 /// # Errors
-/// Wrong arguments refuse by name; the graph's, the fact format's and SQLite's errors.
-pub(super) fn rows(
+/// Wrong arguments refuse by name; the graph's, the budget's, the fact format's and SQLite's
+/// errors.
+pub(super) fn rows<'v>(
     name: &str,
     args: &[Value],
-    file: impl Fn(&str) -> Result<Vec<LocalId>>,
-    graph: &View<'_>,
+    file: impl Fn(&str) -> Result<Option<LocalId>>,
+    graph: &'v View<'_>,
     node: impl Fn(&str) -> Result<Option<LocalId>>,
     budget: &QueryBudget,
-) -> Result<Vec<[Out; WIDTH]>> {
+) -> Result<Rows<'v>> {
+    let mut lease = budget.reserve(0)?;
+    let present =
+        |id: &str| Ok::<_, kaban_core::StoreError>(node(id)?.filter(|n| graph.contains(*n)));
     match (name, args) {
         ("code_node", [Value::Text(id)]) => {
-            let n = node(id)?.filter(|n| graph.contains(*n));
-            let Some(n) = n else {
+            super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
+            let Some(n) = present(id)? else {
                 let mut row = [Out::Null; WIDTH];
                 row[0] = Out::Integer(0);
-                return Ok(vec![row]);
+                return Ok(Rows::Facts(vec![row], lease));
             };
-            Ok(vec![row(Out::Integer(1), definition(graph, n)?)])
+            Ok(Rows::Facts(
+                vec![row(Out::Integer(1), definition(graph, n)?)],
+                lease,
+            ))
         }
         ("code_nodes_in_file", [Value::Text(path)]) => {
-            // the path's file in this view: rows of other tenants or commits are not in it
-            let Some(file) = file(path)?.into_iter().find(|f| graph.contains(*f)) else {
-                return Ok(Vec::new());
-            };
             let mut out = Vec::new();
+            let Some(file) = file(path)?.filter(|f| graph.contains(*f)) else {
+                return Ok(Rows::Facts(out, lease));
+            };
             for n in graph.nodes(budget) {
                 let n = n.map_err(graph_error)?;
                 let d = definition(graph, n)?;
                 if d.file == Some(file) && n != file {
+                    super::charge(&mut lease, size_of::<[Out; WIDTH]>() as u64)?;
                     out.push(row(Out::Node(n), d));
                 }
             }
-            Ok(out)
+            Ok(Rows::Facts(out, lease))
+        }
+        ("code_occurrences", [Value::Text(id)]) => {
+            let mut out = Vec::new();
+            let Some(fact) = present(id)?.and_then(|n| graph.fact(n, OCCURRENCES)) else {
+                return Ok(Rows::Occurrences(out, lease));
+            };
+            for o in Occurrence::decode_all(fact)? {
+                super::charge(&mut lease, size_of::<[Out; OCCURRENCE_WIDTH]>() as u64)?;
+                let [sl, sc, el, ec] = [o.range.sl, o.range.sc, o.range.el, o.range.ec]
+                    .map(|v| Out::Integer(v.into()));
+                out.push([
+                    Out::Node(o.file),
+                    sl,
+                    sc,
+                    el,
+                    ec,
+                    Out::Integer(o.roles.into()),
+                    o.enclosing.map_or(Out::Null, Out::Node),
+                ]);
+            }
+            Ok(Rows::Occurrences(out, lease))
+        }
+        ("code_snippet", [Value::Text(id)]) => {
+            let fact = present(id)?.and_then(|n| graph.fact(n, SNIPPET));
+            Ok(Rows::Snippet(fact.map(decode_snippet).transpose()?))
         }
         _ => Err(refused("arguments", "invalid table function arguments")),
     }
 }
 
-/// The local ids of the file rows of `path` in the pin's transaction `rows`, one per
-/// workspace that imported it; the caller keeps the one its view holds.
+/// The local id of the file row of `path` that the workspace importing `view` holds, in the
+/// pin's transaction `rows` (one row at most: the kind and stable key are unique there).
 ///
 /// # Errors
 /// SQLite errors.
-pub(super) fn file_rids(rows: &Connection, path: &str) -> Result<Vec<LocalId>> {
-    let mut stmt = rows
+pub(super) fn file_rid(rows: &Connection, view: &ViewName, path: &str) -> Result<Option<LocalId>> {
+    let Some((_, ws)) = view_info(rows, view)? else {
+        return Ok(None);
+    };
+    let rid: Option<i64> = rows
         .prepare_cached(
-            "SELECT rid FROM main.node WHERE kind = ?1 AND dup_key = ?2 AND lifecycle <> 'purged'",
+            "SELECT rid FROM main.node WHERE workspace_id = ?1 AND kind = ?2 AND dup_key = ?3
+               AND lifecycle <> 'purged' LIMIT 1",
         )
+        .sql()?
+        .query_row([ws.as_str(), CodeKind::File.stored(), path], |r| r.get(0))
+        .optional()
         .sql()?;
-    let rids = stmt
-        .query_map([CodeKind::File.stored(), path], |r| r.get::<_, i64>(0))
-        .sql()?;
-    let mut out = Vec::new();
-    for rid in rids {
-        if let Ok(rid) = u32::try_from(rid.sql()?) {
-            out.push(LocalId(rid));
-        }
-    }
-    Ok(out)
+    Ok(rid.and_then(|r| u32::try_from(r).ok()).map(LocalId))
 }
 
 fn definition(graph: &View<'_>, n: LocalId) -> Result<Definition> {

@@ -19,8 +19,9 @@
 //! [`DEFINITION`] (file, definition and enclosing range, roles), [`OCCURRENCES`] and
 //! [`SNIPPET`], each in the one versioned encoding of this module ([`FACT_VERSION`], Wave 2
 //! 7.7: a change bumps it, no reader for an old one). An edge carries `Attr::weight` = the site
-//! count times 1e6 and `Attr::ts` = 0: a layered and a standalone view of one commit agree, and
-//! a layer rewrites no unchanged edge.
+//! count times 1e6 and `Attr::ts` = 0 in storage: a layered and a standalone view of one commit
+//! agree, and a layer rewrites no unchanged edge. A query reads a code edge's time as its view's
+//! commit time ([`view_info`], Q4).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -149,23 +150,90 @@ impl Definition {
         if rest.len() != Self::BYTES - 2 {
             return Err(CodeRefused::FactFormat.into());
         }
-        let word = |at: usize| {
-            rest.get(at..at + 4)
-                .and_then(|w| <[u8; 4]>::try_from(w).ok())
-                .map_or(0, u32::from_le_bytes)
-        };
-        let range = |at: usize| CodeRange {
-            sl: word(at),
-            sc: word(at + 4),
-            el: word(at + 8),
-            ec: word(at + 12),
-        };
         Ok(Self {
-            file: (flags & 1 != 0).then(|| LocalId(word(0))),
-            def: (flags & 2 != 0).then(|| range(4)),
-            enclosing: (flags & 4 != 0).then(|| range(20)),
-            roles: word(36),
+            file: (flags & 1 != 0).then(|| LocalId(word(rest, 0))),
+            def: (flags & 2 != 0).then(|| range_at(rest, 4)),
+            enclosing: (flags & 4 != 0).then(|| range_at(rest, 20)),
+            roles: word(rest, 36),
         })
+    }
+}
+
+/// One entry of an [`OCCURRENCES`] fact: the file, the range, the roles and the enclosing
+/// node (none for an occurrence outside every symbol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Occurrence {
+    /// The file's node.
+    pub(crate) file: LocalId,
+    /// The occurrence's range.
+    pub(crate) range: CodeRange,
+    /// The occurrence's roles.
+    pub(crate) roles: u32,
+    /// The enclosing node.
+    pub(crate) enclosing: Option<LocalId>,
+}
+
+impl Occurrence {
+    /// File, range, roles, enclosing (0: none; a row id is never 0).
+    const BYTES: usize = 4 + 16 + 4 + 4;
+
+    /// Decode an [`OCCURRENCES`] fact.
+    ///
+    /// # Errors
+    /// [`CodeRefused::FactFormat`] for another version or a length its count does not match.
+    pub(crate) fn decode_all(bytes: &[u8]) -> Result<Vec<Self>> {
+        let [FACT_VERSION, rest @ ..] = bytes else {
+            return Err(CodeRefused::FactFormat.into());
+        };
+        let (count, body) = rest.split_at_checked(4).ok_or(CodeRefused::FactFormat)?;
+        let count = word(count, 0);
+        if usize::try_from(count)
+            .ok()
+            .and_then(|c| c.checked_mul(Self::BYTES))
+            != Some(body.len())
+        {
+            return Err(CodeRefused::FactFormat.into());
+        }
+        Ok(body
+            .as_chunks::<{ Self::BYTES }>()
+            .0
+            .iter()
+            .map(|o| Self {
+                file: LocalId(word(o, 0)),
+                range: range_at(o, 4),
+                roles: word(o, 20),
+                enclosing: Some(word(o, 24)).filter(|&e| e != 0).map(LocalId),
+            })
+            .collect())
+    }
+}
+
+/// Decode a [`SNIPPET`] fact.
+///
+/// # Errors
+/// [`CodeRefused::FactFormat`] for another version or text that is not UTF-8.
+pub(crate) fn decode_snippet(bytes: &[u8]) -> Result<&str> {
+    let [FACT_VERSION, text @ ..] = bytes else {
+        return Err(CodeRefused::FactFormat.into());
+    };
+    std::str::from_utf8(text).map_err(|_| CodeRefused::FactFormat.into())
+}
+
+/// The little-endian word at `at` (0 past the end: callers check the length first).
+fn word(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at + 4)
+        .and_then(|w| <[u8; 4]>::try_from(w).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// The range at `at`: four words.
+fn range_at(bytes: &[u8], at: usize) -> CodeRange {
+    CodeRange {
+        sl: word(bytes, at),
+        sc: word(bytes, at + 4),
+        el: word(bytes, at + 8),
+        ec: word(bytes, at + 12),
     }
 }
 
@@ -286,6 +354,12 @@ impl CodeClass {
             rusqlite::params![meta_key(&view), meta],
         )
         .sql()?;
+        conn.execute(
+            "INSERT INTO cat_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![view_key(&view), format!("{}:{ws}", input.committed_at_ms)],
+        )
+        .sql()?;
         let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;
         txn.publish(extent, std::slice::from_ref(&view))?;
         Ok(())
@@ -296,6 +370,32 @@ impl CodeClass {
 /// a JSON object of text values.
 pub(crate) fn meta_key(view: &ViewName) -> String {
     format!("code_meta:{view}")
+}
+
+/// The `cat_meta` key of a code view's commit time and importing workspace, stored as
+/// `<committed_at_ms>:<workspace>` (text whatever the workspace id looks like).
+pub(crate) fn view_key(view: &ViewName) -> String {
+    format!("code_view:{view}")
+}
+
+/// The commit time (epoch milliseconds) and the importing workspace of `view`, read in the
+/// pin's transaction `rows`; `None` for a view without them.
+///
+/// # Errors
+/// SQLite errors.
+pub(crate) fn view_info(rows: &Connection, view: &ViewName) -> Result<Option<(i64, String)>> {
+    let value: Option<String> = rows
+        .query_row(
+            "SELECT value FROM main.cat_meta WHERE key = ?1",
+            [view_key(view)],
+            |r| r.get(0),
+        )
+        .optional()
+        .sql()?;
+    Ok(value.and_then(|v| {
+        let (at, ws) = v.split_once(':')?;
+        Some((at.parse().ok()?, ws.to_owned()))
+    }))
 }
 
 fn view_state(conn: &Connection, view: &ViewName) -> Result<Option<String>> {
@@ -441,9 +541,9 @@ fn resolve(
         let occurrences = if n.occurrences.is_empty() {
             None
         } else {
-            let mut out = Vec::with_capacity(5 + n.occurrences.len() * 28);
-            out.push(FACT_VERSION);
             let count = u32::try_from(n.occurrences.len()).map_err(|_| CodeRefused::TooLarge)?;
+            let mut out = Vec::with_capacity(5 + n.occurrences.len() * Occurrence::BYTES);
+            out.push(FACT_VERSION);
             out.extend_from_slice(&count.to_le_bytes());
             for o in &n.occurrences {
                 out.extend_from_slice(&id(&o.file)?.0.to_le_bytes());

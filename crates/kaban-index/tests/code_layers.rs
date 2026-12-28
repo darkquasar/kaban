@@ -229,8 +229,8 @@ fn query(store: &SqliteStore, view: &ViewName, sql: &str, params: &[&str]) -> Ve
         .rows
 }
 
-/// What `store` answers at `code@C`, every id read back as its stable key.
-fn observe(store: &SqliteStore, commit: &CommitSha) -> BTreeMap<String, String> {
+/// What `store` answers at `code@C` (committed at `at`), every id read back as its stable key.
+fn observe(store: &SqliteStore, commit: &CommitSha, at: i64) -> BTreeMap<String, String> {
     let view = ViewName::Code(commit.clone());
     let (to_id, to_key) = ids(store);
     let keyed = |v: &SqlValue| match v {
@@ -252,7 +252,37 @@ fn observe(store: &SqliteStore, commit: &CommitSha) -> BTreeMap<String, String> 
         .map(|r| keyed(&r[0]))
         .collect();
         reached.sort();
+        // a code edge is created at its view's commit time (Q4): a window holding it reaches
+        // what expand does, one past it reaches no edge
+        let window = |since: i64, until: i64| {
+            let sql = format!(
+                "SELECT id FROM time_window_expand(?1, 'code:REFERENCES,code:CONTAINS,code:DEFINED_IN', {since}, {until}, 1, 100)"
+            );
+            let mut ids: Vec<String> = query(store, &view, &sql, &[id])
+                .iter()
+                .map(|r| keyed(&r[0]))
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(window(at - 1, at), reached, "window over {key} at {commit}");
+        assert!(
+            window(at + 1, at + 1000).iter().all(|k| k == key),
+            "no edge of {key} after {commit}"
+        );
         seen.insert(format!("expand {key}"), reached.join(","));
+        let snippet = query(store, &view, "SELECT snippet FROM code_snippet(?1)", &[id]);
+        seen.insert(format!("snippet {key}"), format!("{snippet:?}"));
+        let occurrences: Vec<String> = query(
+            store,
+            &view,
+            "SELECT file, start_line, start_col, end_line, end_col, roles, enclosing FROM code_occurrences(?1)",
+            &[id],
+        )
+        .iter()
+        .map(|r| r.iter().map(keyed).collect::<Vec<_>>().join(" "))
+        .collect();
+        seen.insert(format!("occurrences {key}"), occurrences.join(";"));
     }
     for path in ["a.go", "c.go"] {
         let mut keys: Vec<String> = query(
@@ -278,6 +308,22 @@ fn a_chained_code_view_answers_as_the_commit_imported_alone() {
     for input in &commits {
         import(&p, input.clone()).unwrap();
     }
+    // commit 3 clears c's occurrences and snippet (Q6): stored at 2, gone at 3
+    let (to_id, _) = ids(&p);
+    let facts = |i: u8| {
+        let view = ViewName::Code(sha(i));
+        let c = [to_id["c"].as_str()];
+        (
+            query(&p, &view, "SELECT snippet FROM code_snippet(?1)", &c).len(),
+            query(&p, &view, "SELECT roles FROM code_occurrences(?1)", &c).len(),
+        )
+    };
+    assert_eq!(facts(2), (1, 1), "c's snippet and occurrence at commit 2");
+    assert_eq!(
+        facts(3),
+        (0, 0),
+        "c's snippet and occurrences cleared at commit 3"
+    );
     for input in &commits {
         let alone = Scratch::new(&format!("alone-{}", input.commit));
         let q = alone.open();
@@ -289,7 +335,11 @@ fn a_chained_code_view_answers_as_the_commit_imported_alone() {
             },
         )
         .unwrap();
-        let (layered, standalone) = (observe(&p, &input.commit), observe(&q, &input.commit));
+        let at = input.committed_at_ms;
+        let (layered, standalone) = (
+            observe(&p, &input.commit, at),
+            observe(&q, &input.commit, at),
+        );
         // the input itself is the oracle for presence: removed keys are absent
         let present: BTreeSet<&str> = input.nodes.iter().map(|n| n.key.as_str()).collect();
         for key in every_key() {
@@ -330,6 +380,18 @@ fn a_chained_code_view_answers_as_the_commit_imported_alone() {
         for (k, v) in &input.meta {
             assert_eq!(meta[k], *v, "meta {k} at {}", input.commit);
         }
+        // the meta is a value like a body: one larger than value_bytes is refused by that limit
+        let small = QueryLimits {
+            value_bytes: 8,
+            ..QueryLimits::default()
+        };
+        let statement = Statement {
+            view: view.clone(),
+            sql: "SELECT meta FROM code_meta()".into(),
+            params: Vec::new(),
+        };
+        let e = p.query(&statement, &small).unwrap_err();
+        assert!(refusal(&e).contains("value_bytes"), "{}", refusal(&e));
     }
 }
 
@@ -341,9 +403,15 @@ fn a_reimport_keeps_every_view_and_another_repository_is_refused() {
     for input in &commits {
         import(&p, input.clone()).unwrap();
     }
-    let before: Vec<_> = commits.iter().map(|c| observe(&p, &c.commit)).collect();
+    let before: Vec<_> = commits
+        .iter()
+        .map(|c| observe(&p, &c.commit, c.committed_at_ms))
+        .collect();
     import(&p, commits[1].clone()).unwrap();
-    let after: Vec<_> = commits.iter().map(|c| observe(&p, &c.commit)).collect();
+    let after: Vec<_> = commits
+        .iter()
+        .map(|c| observe(&p, &c.commit, c.committed_at_ms))
+        .collect();
     assert_eq!(before, after, "re-importing a commit changes no view");
     let foreign = CodeLayerInput {
         repo: "another-repo".into(),
@@ -452,12 +520,14 @@ fn a_self_parent_and_a_dangling_endpoint_are_refused_and_leave_nothing() {
     assert!(rows(&p).is_empty(), "no code row survives a refused import");
     let statement = Statement {
         view: ViewName::Code(dangling.commit.clone()),
-        sql: "SELECT present FROM code_node('x')".into(),
+        sql: "SELECT 1".into(),
         params: Vec::new(),
     };
+    let e = p.query(&statement, &QueryLimits::default()).unwrap_err();
     assert!(
-        p.query(&statement, &QueryLimits::default()).is_err(),
-        "no view"
+        refusal(&e).contains("code view unavailable"),
+        "no view: {}",
+        refusal(&e)
     );
     let other = CodeLayerInput {
         repo: "another-repo".into(),

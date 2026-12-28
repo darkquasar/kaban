@@ -3,7 +3,7 @@ use super::{guard::Guard, refused};
 use crate::SqliteStore;
 use crate::body_codec;
 use crate::catalog::class::ExtentClass;
-use crate::catalog::{graph_class, pin::Pin, text_class::TextInputs};
+use crate::catalog::{code_class, graph_class, pin::Pin, text_class::TextInputs};
 use crate::sql_error::SqlResultExt;
 use kaban_core::BackendSource;
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
@@ -247,6 +247,8 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
         "code_nodes_in_file",
         super::code_functions::CODE_NODES_IN_FILE,
     ),
+    ("code_occurrences", super::code_functions::CODE_OCCURRENCES),
+    ("code_snippet", super::code_functions::CODE_SNIPPET),
     ("code_meta", super::code_functions::CODE_META),
 ];
 /// What each table function returns, published as the `description` of its `model()` column
@@ -334,6 +336,14 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "code_nodes_in_file",
         "The nodes defined in the file path at the statement's code view, with their ranges and roles.",
+    ),
+    (
+        "code_occurrences",
+        "Each occurrence of n at the statement's code view: its file, range, roles and enclosing node.",
+    ),
+    (
+        "code_snippet",
+        "One row at the statement's code view: n's snippet; none without one.",
     ),
     (
         "code_meta",
@@ -486,7 +496,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 rows: i64::try_from(self.model.rows.len()).unwrap_or(i64::MAX),
                 ..Default::default()
             },
-            "body" => estimate(1),
+            // one-row lookups that load no graph
+            "body" | "code_meta" => estimate(1),
             "search" => {
                 self.uses_search.set(true);
                 let strategy = if self.node_ceiling == 0 {
@@ -858,7 +869,17 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     "expand" => g::expand(v, &src, rels, a.dir, caps, budget),
                     "reverse_closure" => g::reverse_closure(v, &src, rels, caps, budget),
                     "time_window_expand" => {
-                        g::time_window_expand(v, &src, rels, a.window, caps, budget)
+                        // a code edge's time is its view's commit time (Q4); stored as 0, so
+                        // the window moves by that time
+                        let at = match self.view {
+                            ViewName::Code(_) => self
+                                .guard
+                                .id_lookup(|| code_class::view_info(self.tx, self.view))?
+                                .map_or(0, |(at, _)| at),
+                            _ => 0,
+                        };
+                        let window = (a.window.0.saturating_sub(at), a.window.1.saturating_sub(at));
+                        g::time_window_expand(v, &src, rels, window, caps, budget)
                     }
                     _ => g::closure(v, &src, rels, caps, budget),
                 }
@@ -1024,18 +1045,14 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             return Err(refused(name, "code functions read a code@ view"));
         }
         if name == "code_meta" {
-            let meta = self
-                .guard
-                .id_lookup(|| super::code_functions::meta(self.tx, self.view))?;
-            let meta = match meta {
-                Some(m) => {
-                    let mut lease = budget.reserve(0)?;
-                    super::charge(&mut lease, m.len() as u64)?;
-                    Some((m, lease))
-                }
-                None => None,
-            };
-            return Ok(Data::Body(meta));
+            let key = code_class::meta_key(self.view);
+            return Ok(Data::Body(self.guard.id_lookup(|| {
+                self.value(
+                    "SELECT value FROM main.cat_meta WHERE key = ?1",
+                    &key,
+                    budget,
+                )
+            })?));
         }
         let graph = self
             .graph
@@ -1047,13 +1064,30 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             args,
             |path| {
                 self.guard
-                    .id_lookup(|| super::code_functions::file_rids(self.tx, path))
+                    .id_lookup(|| super::code_functions::file_rid(self.tx, self.view, path))
             },
             &view,
             |id| self.node(graph, id, "n", budget),
             budget,
         )?;
-        let table = Table::new(rows.len(), rows.into_iter(), None, Vec::new(), budget)?;
+        // the rows' lease is held until the table holds its own charge for them
+        let table = match rows {
+            super::code_functions::Rows::Facts(rows, _lease) => {
+                Table::new(rows.len(), rows.into_iter(), None, Vec::new(), budget)?
+            }
+            super::code_functions::Rows::Occurrences(rows, _lease) => {
+                Table::new(rows.len(), rows.into_iter(), None, Vec::new(), budget)?
+            }
+            super::code_functions::Rows::Snippet(text) => {
+                return text
+                    .map(|t| {
+                        self.sized(t.len() as u64, budget)
+                            .map(|l| (t.to_owned(), l))
+                    })
+                    .transpose()
+                    .map(Data::Body);
+            }
+        };
         Ok(Data::Table(table))
     }
     /// The present nodes the comma-separated `NodeId`s of `argument` name; others are left out.
@@ -1115,29 +1149,50 @@ impl<'a, 'conn> Payload<'a, 'conn> {
     /// The body of the present node `id`: its size checked against `value_bytes` and charged
     /// before it is decoded, through a lookup that reads only the node's id, lifecycle and body.
     fn body(&self, id: &str, budget: &QueryBudget) -> Result<Option<(String, BudgetLease)>> {
-        let mut body = None;
         self.guard.body_lookup(|| {
-            let found = self
-                .tx
-                .query_row(
-                    "SELECT text FROM main.node WHERE id=?1 AND lifecycle IN ('active','archived')",
-                    [id],
-                    |row| {
-                        body = Some(self.decode_body(row.get_ref(0)?, budget));
-                        Ok(())
-                    },
-                )
-                .optional();
-            match found {
-                // A stored value past the public length limit is that limit's refusal.
-                Err(e) if e.sqlite_error_code() == Some(ErrorCode::TooBig) => Err(super::limit(
+            self.value(
+                "SELECT text FROM main.node WHERE id=?1 AND lifecycle IN ('active','archived')",
+                id,
+                budget,
+            )
+        })
+    }
+    /// The one stored value `sql` selects for `key` (a body or a code view's meta), decoded
+    /// as [`Self::decode_body`] does: checked against `value_bytes` and charged first.
+    fn value(
+        &self,
+        sql: &str,
+        key: &str,
+        budget: &QueryBudget,
+    ) -> Result<Option<(String, BudgetLease)>> {
+        let mut value = None;
+        let found = self
+            .tx
+            .query_row(sql, [key], |row| {
+                value = Some(self.decode_body(row.get_ref(0)?, budget));
+                Ok(())
+            })
+            .optional();
+        match found {
+            // A stored value past the public length limit is that limit's refusal.
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::TooBig) => {
+                return Err(super::limit(
                     "value_bytes",
                     self.value_bytes.saturating_add(1),
-                )),
-                other => other.sql(),
+                ));
             }
-        })?;
-        body.transpose()
+            other => other.sql()?,
+        };
+        value.transpose()
+    }
+    /// A lease for a value of `size` bytes, refused past `value_bytes`.
+    fn sized(&self, size: u64, budget: &QueryBudget) -> Result<BudgetLease> {
+        if size > self.value_bytes {
+            return Err(super::limit("value_bytes", size));
+        }
+        let mut lease = budget.reserve(0)?;
+        super::charge(&mut lease, size)?;
+        Ok(lease)
     }
     fn decode_body(
         &self,
@@ -1163,11 +1218,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             },
             _ => 0,
         };
-        if size > self.value_bytes {
-            return Err(super::limit("value_bytes", size));
-        }
-        let mut lease = budget.reserve(0)?;
-        super::charge(&mut lease, size)?;
+        let lease = self.sized(size, budget)?;
         let plain = match stored {
             ValueRef::Text(text) => text.to_vec(),
             ValueRef::Blob(blob) => body_codec::decode(blob).map_err(corrupt)?,

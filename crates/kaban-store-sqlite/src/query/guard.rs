@@ -184,8 +184,12 @@ impl Guard {
             } => {
                 let ok = match (phase, ctx.database_name, table_name, ctx.accessor) {
                     (ID_LOOKUP, Some("main"), "node", None) => {
-                        // `kind` and `dup_key`: a code file's row by its path (code_functions)
-                        matches!(column_name, "id" | "rid" | "lifecycle" | "kind" | "dup_key")
+                        // `workspace_id`, `kind` and `dup_key`: a code file's row by its path
+                        // in the importing workspace (code_functions)
+                        matches!(
+                            column_name,
+                            "id" | "rid" | "lifecycle" | "workspace_id" | "kind" | "dup_key"
+                        )
                     }
                     // a code view's meta by its fixed key (code_functions)
                     (ID_LOOKUP, Some("main"), "cat_meta", None) => {

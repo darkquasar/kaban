@@ -477,6 +477,8 @@ fn the_model_names_the_declared_model_the_fixed_views_and_every_function() {
                 "code_meta",
                 "code_node",
                 "code_nodes_in_file",
+                "code_occurrences",
+                "code_snippet",
                 "common_neighbours",
                 "degree",
                 "expand",
