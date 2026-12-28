@@ -510,7 +510,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 32
+        "seq": 42
       },
       "sections_tombstoned": 0,
       "skipped": 0,
@@ -1243,7 +1243,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 37
+        "seq": 47
       },
       "reconcile": "complete",
       "redactions": 0,
@@ -2031,9 +2031,33 @@ expression: a
       ]
     },
     "recall": {
-      "count": 2,
+      "count": 3,
       "follow_ups": [],
       "results": [
+        {
+          "created_at": "<observed>",
+          "id": "@19",
+          "kind": "code:Symbol",
+          "lifecycle": "active",
+          "props": {
+            "external": 0,
+            "first_seen": "<observed>",
+            "key": "rust-analyzer cargo shop . checkout/cart/CartService#apply_discount().",
+            "label": "apply_discount",
+            "name": "CartService::apply_discount",
+            "path": "src/checkout/cart.rs"
+          },
+          "provenance": {
+            "store": "project"
+          },
+          "score": 0.014,
+          "text": "CartService::apply_discount",
+          "why": [
+            "bm25:1",
+            "query_class: identifier"
+          ],
+          "workspace_id": "default"
+        },
         {
           "created_at": "<observed>",
           "id": "01a17a03-5344-7000-8000-000000000005",
@@ -2051,7 +2075,7 @@ expression: a
           "score": 0.014,
           "text": "Symbol CartService::apply_discount",
           "why": [
-            "bm25:1",
+            "bm25:2",
             "query_class: identifier"
           ],
           "workspace_id": "default"
@@ -2081,11 +2105,11 @@ expression: a
           "provenance": {
             "store": "project"
           },
-          "score": 0.014,
+          "score": 0.013,
           "summary": "docs/ARCHITECTURE.md > How checkout works > Checkout",
           "text": "Checkout builds a Cart, prices it with price_lines, then CartService::apply_discount applies the promotion rules. Discounts are never trusted from the client (see ADR 0007).\n\napply_discount verifies totals on the server. The architecture is the identifier reference for checkout.",
           "why": [
-            "bm25:2",
+            "bm25:3",
             "query_class: identifier"
           ],
           "workspace_id": "default"
@@ -2311,7 +2335,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 49
+        "seq": 60
       },
       "reconcile": "complete",
       "redactions": 0,

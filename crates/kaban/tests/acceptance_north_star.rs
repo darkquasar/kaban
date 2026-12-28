@@ -266,18 +266,11 @@ fn import(db: &Path, keys: &Path, layer: CodeLayerInput) -> PathBuf {
     db.to_path_buf()
 }
 
-/// The code layer of `rows` at `meta.commit` over `parent` for the repository `repo` (its
-/// directory name, the server's repository identity).
-fn layer(
-    rows: &Rows,
-    repo: &Path,
-    meta: &Meta,
-    parent: Option<&Commit>,
-    policy: &Policy,
-) -> CodeLayerInput {
-    let name = repo.file_name().unwrap().to_str().unwrap();
+/// The code layer of `rows` at `meta.commit` over `parent` under `meta.repo_id`, the
+/// repository identity `kaban-index` imports under and the server checks.
+fn layer(rows: &Rows, meta: &Meta, parent: Option<&Commit>, policy: &Policy) -> CodeLayerInput {
     let meta_rows = rows.meta_rows(meta, policy).rows;
-    rows.code_layer(name, &meta.commit, parent, 0, meta_rows)
+    rows.code_layer(&meta.repo_id, &meta.commit, parent, 0, meta_rows)
 }
 
 /// Import the `commit` code layer of `rows` into the project database of `s` with the
@@ -301,7 +294,7 @@ fn publish_with_snippets(
     import(
         &s.db(),
         &s.home().join("keys"),
-        layer(&rows, repo, &meta, None, policy),
+        layer(&rows, &meta, None, policy),
     )
 }
 
@@ -311,7 +304,6 @@ fn publish_with_snippets(
 /// box can produce. Returns the database file.
 fn publish_without(
     s: &Scratch,
-    repo: &Path,
     meta: &Meta,
     parent: &str,
     policy: &Policy,
@@ -319,7 +311,7 @@ fn publish_without(
     marker: &str,
 ) -> PathBuf {
     let parent = Commit::parse(parent).expect("40-hex commit");
-    let mut layer = layer(rows, repo, meta, Some(&parent), policy);
+    let mut layer = layer(rows, meta, Some(&parent), policy);
     let removed: BTreeSet<String> = layer
         .nodes
         .iter()
@@ -344,16 +336,11 @@ fn publish_without(
 /// The `canary-sym` variant (`fixtures/codegraph/synthetic/canary-sym.scip`, README) imported
 /// under the committed reject policy into a project database under `dir`, as `goldens.rs`
 /// derives it. Returns the database file and the layer's meta rows.
-fn publish_canary_sym(
-    dir: &Path,
-    repo: &Path,
-    repo_id: &str,
-) -> (PathBuf, BTreeMap<String, String>) {
+fn publish_canary_sym(dir: &Path, repo_id: &str) -> (PathBuf, BTreeMap<String, String>) {
     let policy = reject_policy();
     let rows = derive_rows(&fixture_bytes("synthetic/canary-sym.scip"), None, &policy);
     let layer = layer(
         &rows,
-        repo,
         &meta(CANARY_SYM_COMMIT, repo_id, &policy),
         None,
         &policy,
@@ -667,7 +654,7 @@ fn acceptance_canary_absent_every_channel() {
     std::fs::create_dir_all(&canary_dir).unwrap();
     std::fs::set_permissions(&canary_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (canary_sym, canary_meta) =
-        publish_canary_sym(&canary_dir, &go.repo, "0123456789abcdef0123456789abcdef");
+        publish_canary_sym(&canary_dir, "0123456789abcdef0123456789abcdef");
     assert_eq!(
         canary_meta["counts:policy_skipped_row"], "4",
         "the owning rows were skipped (policy_skipped_row)"
@@ -765,13 +752,9 @@ fn run_rename() -> RenameRun {
     let rows = go_rows(&policy);
     let keys = scratch.home().join("keys");
     let c2_meta = meta(&c2, &repo_id, &policy);
-    let snap_c2 = import(
-        &scratch.db(),
-        &keys,
-        layer(&rows, &repo, &c2_meta, None, &policy),
-    );
+    let snap_c2 = import(&scratch.db(), &keys, layer(&rows, &c2_meta, None, &policy));
     let c3_meta = meta(&c3, &repo_id, &policy);
-    let snap_c3 = publish_without(&scratch, &repo, &c3_meta, &c2, &policy, &rows, "MemDriver#");
+    let snap_c3 = publish_without(&scratch, &c3_meta, &c2, &policy, &rows, "MemDriver#");
     let mem_key = format!("{GO_KEY}MemDriver#Open().");
     let repo_name = repo.file_name().unwrap().to_str().unwrap().to_owned();
     let anchor = |scoped: bool| {
