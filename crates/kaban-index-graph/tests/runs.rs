@@ -89,13 +89,22 @@ struct Chain {
 fn chain(seed: u64) -> Chain {
     let mut rng = Rng::new(seed + 500);
     let base_recs = random_records(&mut rng, IDS, 150, 5);
-    let base = Base::open(OwnedBytes::new(build_base(&base_recs, 0)), &budget()).unwrap();
+    let base = Base::open(
+        OwnedBytes::new(build_base(&base_recs, 0, &oracle::budget()).unwrap()),
+        &budget(),
+    )
+    .unwrap();
     let mut oracle = Oracle::default();
     oracle.apply(&base_recs);
     let mut layers: Vec<Layer> = Vec::new();
     for ops in [40, 3] {
         let r = random_records(&mut rng, IDS, ops, 30);
-        let bytes = seal(&view::<Records>(Some(&base), &layers, &[]), &r);
+        let bytes = seal(
+            &view::<Records>(Some(&base), &layers, &[]),
+            &r,
+            &oracle::budget(),
+        )
+        .unwrap();
         layers.push(Layer::open(OwnedBytes::new(bytes), &budget()).unwrap());
         oracle.apply(&r);
     }
@@ -339,7 +348,11 @@ fn both_sealing_entries_write_the_same_layer_for_one_batch() {
             let prepared = PreparedSediment::prepare(std::slice::from_ref(r), &b).unwrap();
             let sealed = prepared.seal(&parent, 1, &b).unwrap();
             assert_eq!(sealed.through, 1, "seed {seed} batch {i}");
-            assert_eq!(sealed.layer, seal(&parent, r), "seed {seed} batch {i}");
+            assert_eq!(
+                sealed.layer,
+                seal(&parent, r, &oracle::budget()).unwrap(),
+                "seed {seed} batch {i}"
+            );
         }
     }
 }
@@ -388,7 +401,11 @@ fn a_removal_and_readd_split_across_runs_is_sealed_without_resurrection() {
         edges: vec![edge(1, 0, 2), edge(2, 0, 1), edge(3, 7, 1)],
         facts: vec![fact(1, 0, b"base")],
     };
-    let base = Base::open(OwnedBytes::new(build_base(&base_recs, 0)), &b).unwrap();
+    let base = Base::open(
+        OwnedBytes::new(build_base(&base_recs, 0, &oracle::budget()).unwrap()),
+        &b,
+    )
+    .unwrap();
     // Run 1: a large batch adding more of node 1. Run 2: node 1 removed among unrelated edges.
     // Run 3: node 1 re-added with one edge and a fact. The sizes keep them separate runs.
     let filler = |from: u32, n: u32| (from..from + n).map(|i| edge(20 + i, 0, 21 + i)).collect();

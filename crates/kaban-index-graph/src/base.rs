@@ -48,9 +48,14 @@ impl Base {
 /// Build a base from `r` applied in order to an empty graph. The id domain is `n` widened to
 /// one past the highest id that survives in the net change (removed nodes, edges and facts are
 /// dropped first, so ids named only by removals do not widen it). Only surviving nodes, edges
-/// and facts are stored.
-#[must_use]
-pub fn build_base(r: &Records, n: u32) -> Vec<u8> {
+/// and facts are stored. The base bytes are writer memory, unbudgeted; writing them is polled
+/// on `budget`.
+///
+/// # Errors
+/// [`GraphError::BudgetExceeded`] when `budget` refuses at entry or is cancelled or past its
+/// deadline while writing.
+pub fn build_base(r: &Records, n: u32, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
+    budget.check()?;
     let mut net = Net::default();
     net.apply(r);
     net.nodes.retain(|_, k| *k == OpKind::Add);
@@ -58,16 +63,14 @@ pub fn build_base(r: &Records, n: u32) -> Vec<u8> {
     net.inc.retain(|_, (k, _)| *k == OpKind::Add);
     net.facts.retain(|_, (k, _)| *k == OpKind::Add);
     let domain = u64::from(n).max(net.domain());
-    // an unmetered ticker never refuses
     Extent::write(
         KIND_BASE,
         0,
         domain,
         &net.sections(),
         None,
-        &Ticker::unmetered(),
+        &Ticker::new(budget),
     )
-    .unwrap_or_default()
 }
 
 /// Flatten `view` into base bytes, dropping the `omit` nodes, their edges (both directions)

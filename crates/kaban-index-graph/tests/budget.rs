@@ -156,14 +156,18 @@ fn prepared_sediment_holds_its_charge_and_views_borrow_it() {
 
 fn chain() -> (Base, Vec<Layer>) {
     let base = Base::open(
-        OwnedBytes::new(build_base(
-            &Records {
-                nodes: (0..10).map(|n| node(n, OpKind::Add)).collect(),
-                edges: (1..10).map(|n| edge(0, n, OpKind::Add)).collect(),
-                ..Records::default()
-            },
-            10,
-        )),
+        OwnedBytes::new(
+            build_base(
+                &Records {
+                    nodes: (0..10).map(|n| node(n, OpKind::Add)).collect(),
+                    edges: (1..10).map(|n| edge(0, n, OpKind::Add)).collect(),
+                    ..Records::default()
+                },
+                10,
+                &oracle::budget(),
+            )
+            .unwrap(),
+        ),
         &oracle::budget(),
     )
     .unwrap();
@@ -173,7 +177,12 @@ fn chain() -> (Base, Vec<Layer>) {
             edges: vec![edge(0, i, OpKind::Remove)],
             ..Records::default()
         };
-        let bytes = seal(&view::<Records>(Some(&base), &layers, &[]), &r);
+        let bytes = seal(
+            &view::<Records>(Some(&base), &layers, &[]),
+            &r,
+            &oracle::budget(),
+        )
+        .unwrap();
         layers.push(Layer::open(OwnedBytes::new(bytes), &oracle::budget()).unwrap());
     }
     (base, layers)
@@ -209,14 +218,18 @@ fn simultaneous_iterators_hold_their_cursor_charges() {
 /// them with absent endpoints; a layer re-adds the endpoints but tombstones every edge.
 fn hub() -> (Base, Vec<Layer>) {
     let base = Base::open(
-        OwnedBytes::new(build_base(
-            &Records {
-                nodes: vec![node(0, OpKind::Add)],
-                edges: (1..=HUB_EDGES).map(|n| edge(0, n, OpKind::Add)).collect(),
-                ..Records::default()
-            },
-            0,
-        )),
+        OwnedBytes::new(
+            build_base(
+                &Records {
+                    nodes: vec![node(0, OpKind::Add)],
+                    edges: (1..=HUB_EDGES).map(|n| edge(0, n, OpKind::Add)).collect(),
+                    ..Records::default()
+                },
+                0,
+                &oracle::budget(),
+            )
+            .unwrap(),
+        ),
         &oracle::budget(),
     )
     .unwrap();
@@ -227,7 +240,12 @@ fn hub() -> (Base, Vec<Layer>) {
             .collect(),
         ..Records::default()
     };
-    let layer = seal(&view::<Records>(Some(&base), &[], &[]), &tombstones);
+    let layer = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &tombstones,
+        &oracle::budget(),
+    )
+    .unwrap();
     (
         base,
         vec![Layer::open(OwnedBytes::new(layer), &oracle::budget()).unwrap()],
@@ -349,8 +367,13 @@ fn an_expired_budget_stops_a_traversal_before_it_reads() {
 #[test]
 fn a_recorded_memory_breach_stops_decoding_opening_and_view_preparation() {
     let blob = Records::default().encode();
-    let base = build_base(&Records::default(), 0);
-    let layer = seal(&view::<Records>(None, &[], &[]), &Records::default());
+    let base = build_base(&Records::default(), 0, &oracle::budget()).unwrap();
+    let layer = seal(
+        &view::<Records>(None, &[], &[]),
+        &Records::default(),
+        &oracle::budget(),
+    )
+    .unwrap();
     let budget = QueryBudget::new(1024, None);
     assert!(budget.reserve(4096).is_err(), "records a memory breach");
     let got = Records::decode(&blob, &budget);

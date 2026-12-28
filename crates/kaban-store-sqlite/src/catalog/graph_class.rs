@@ -158,7 +158,7 @@ impl GraphClass {
             }
         }
         budget.check()?;
-        let base = build_base(&records, 0);
+        let base = build_base(&records, 0, budget).map_err(graph_error)?;
         budget.check()?;
         let generation = sql_int(txn.generation()?.0).sql()?;
         retire_graph_rows(catalog, txn.conn(), generation, budget)?;
@@ -417,7 +417,7 @@ impl IndexClass for GraphClass {
         for _ in 0..at {
             budget.check()?;
             let parent = View::new(opened.base(), &layers, &empty, budget).map_err(graph_error)?;
-            layer = seal(&parent, &Records::default());
+            layer = seal(&parent, &Records::default(), budget).map_err(graph_error)?;
             budget.check()?;
             layers.push(Layer::open(OwnedBytes::new(layer.clone()), budget).map_err(graph_error)?);
         }

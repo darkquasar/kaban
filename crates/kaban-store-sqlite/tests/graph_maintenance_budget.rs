@@ -97,7 +97,11 @@ fn fold_refuses_cancelled_or_expired_output_and_releases_its_claim() {
             }],
             ..Records::default()
         };
-        catalog_testing::publish_graph_base(&store, &build_base(&records, 0)).unwrap();
+        catalog_testing::publish_graph_base(
+            &store,
+            &build_base(&records, 0, &QueryBudget::new(u64::MAX, None)).unwrap(),
+        )
+        .unwrap();
         catalog_testing::stage_graph_sediment(&store, &records.encode()).unwrap();
         store.compact().unwrap();
         let store = store

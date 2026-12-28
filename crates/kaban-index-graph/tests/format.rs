@@ -203,8 +203,13 @@ fn truncated_or_padded_bytes_are_corrupt() {
         "records trailing byte"
     );
 
-    let base_bytes = build_base(&f.all[0], 200);
-    let layer_bytes = seal(&view::<Records>(Some(&f.base), &[], &[]), &f.all[1]);
+    let base_bytes = build_base(&f.all[0], 200, &oracle::budget()).unwrap();
+    let layer_bytes = seal(
+        &view::<Records>(Some(&f.base), &[], &[]),
+        &f.all[1],
+        &oracle::budget(),
+    )
+    .unwrap();
     for (name, bytes) in [("base", &base_bytes), ("layer", &layer_bytes)] {
         assert!(bytes.len() > 64, "{name} has content");
         for len in (0..bytes.len()).step_by(7).chain([bytes.len() - 1]) {
@@ -268,8 +273,13 @@ fn without_section(bytes: &[u8], tag: u32) -> Vec<u8> {
 #[test]
 fn an_extent_without_presence_is_corrupt() {
     let f = fixture(4);
-    let base_bytes = build_base(&f.all[0], 200);
-    let layer_bytes = seal(&view::<Records>(Some(&f.base), &[], &[]), &f.all[1]);
+    let base_bytes = build_base(&f.all[0], 200, &oracle::budget()).unwrap();
+    let layer_bytes = seal(
+        &view::<Records>(Some(&f.base), &[], &[]),
+        &f.all[1],
+        &oracle::budget(),
+    )
+    .unwrap();
     // Sanity: dropping nothing keeps the bytes valid.
     assert!(
         Base::open(

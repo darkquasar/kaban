@@ -29,7 +29,11 @@ fn refuses_intermediates(edges: bool) {
         nodes: (0..if edges { 2000 } else { 1 }).map(node).collect(),
         ..Records::default()
     };
-    catalog_testing::publish_graph_base(&store, &build_base(&base, 0)).unwrap();
+    catalog_testing::publish_graph_base(
+        &store,
+        &build_base(&base, 0, &QueryBudget::new(u64::MAX, None)).unwrap(),
+    )
+    .unwrap();
     let pending = if edges {
         Records {
             edges: (0..1000)

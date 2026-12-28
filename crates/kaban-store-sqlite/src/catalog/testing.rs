@@ -1324,12 +1324,14 @@ pub fn publish_code_batch(
             let (class, bytes) = if exists {
                 (
                     ExtentClass::CodeLayer,
-                    kaban_index_graph::seal(&graph, &records),
+                    kaban_index_graph::seal(&graph, &records, &budget)
+                        .map_err(super::graph_class::graph_error)?,
                 )
             } else {
                 (
                     ExtentClass::CodeBase,
-                    kaban_index_graph::build_base(&records, 0),
+                    kaban_index_graph::build_base(&records, 0, &budget)
+                        .map_err(super::graph_class::graph_error)?,
                 )
             };
             let extent = super::kbx::append(&catalog.kbx, class, &bytes, hold)?;

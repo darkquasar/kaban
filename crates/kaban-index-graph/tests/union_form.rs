@@ -75,14 +75,25 @@ struct Chain {
 
 impl Chain {
     fn new(base_recs: &Records, domain: u32, batches: &[Records]) -> Self {
-        let base = Base::open(OwnedBytes::new(build_base(base_recs, domain)), &budget()).unwrap();
+        let base = Base::open(
+            OwnedBytes::new(build_base(base_recs, domain, &oracle::budget()).unwrap()),
+            &budget(),
+        )
+        .unwrap();
         let mut oracle = Oracle::default();
         oracle.apply(base_recs);
         let mut prefixes = vec![oracle.clone()];
         let mut bytes: Vec<Vec<u8>> = Vec::new();
         for r in batches {
             let layers: Vec<Layer> = bytes.iter().map(|b| open_layer(b).unwrap()).collect();
-            bytes.push(seal(&view::<Records>(Some(&base), &layers, &[]), r));
+            bytes.push(
+                seal(
+                    &view::<Records>(Some(&base), &layers, &[]),
+                    r,
+                    &oracle::budget(),
+                )
+                .unwrap(),
+            );
             oracle.apply(r);
             prefixes.push(oracle.clone());
         }

@@ -378,7 +378,7 @@ impl CodeClass {
                     let records = base_records(child, &budget)?;
                     let report = report(input, &rids, None, |_| Ok(None), &budget)?;
                     budget.check()?;
-                    let bytes = build_base(&records, 0);
+                    let bytes = build_base(&records, 0, &budget).map_err(graph_error)?;
                     budget.check()?;
                     return Ok((ExtentClass::CodeBase, bytes, chain, report));
                 };
@@ -428,7 +428,7 @@ impl CodeClass {
                 };
                 let report = report(input, &rids, Some(&records), removed, &budget)?;
                 budget.check()?;
-                let bytes = seal(&graph, &records);
+                let bytes = seal(&graph, &records, &budget).map_err(graph_error)?;
                 budget.check()?;
                 Ok((ExtentClass::CodeLayer, bytes, chain, report))
             })?;

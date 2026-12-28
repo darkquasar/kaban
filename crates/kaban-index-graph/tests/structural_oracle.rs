@@ -87,14 +87,18 @@ struct Gra08 {
 
 fn gra08() -> Gra08 {
     let base = Base::open(
-        OwnedBytes::new(build_base(
-            &Records {
-                nodes: vec![node(1), node(2), node(3)],
-                edges: vec![edge(1, 0, 2)],
-                ..Records::default()
-            },
-            0,
-        )),
+        OwnedBytes::new(
+            build_base(
+                &Records {
+                    nodes: vec![node(1), node(2), node(3)],
+                    edges: vec![edge(1, 0, 2)],
+                    ..Records::default()
+                },
+                0,
+                &oracle::budget(),
+            )
+            .unwrap(),
+        ),
         &oracle::budget(),
     )
     .unwrap();
@@ -104,7 +108,9 @@ fn gra08() -> Gra08 {
             edges: vec![edge(2, 0, 3)],
             ..Records::default()
         },
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     Gra08 {
         base,
         layers: vec![Layer::open(OwnedBytes::new(layer), &oracle::budget()).unwrap()],

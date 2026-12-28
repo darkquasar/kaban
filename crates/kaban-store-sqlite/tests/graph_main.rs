@@ -366,7 +366,7 @@ fn a_chain_of_code_class_extents_loads_when_the_code_classes_are_asked_for() {
         }],
         ..Records::default()
     };
-    catalog_testing::publish_code_base(&store, &build_base(&code, 0)).unwrap();
+    catalog_testing::publish_code_base(&store, &build_base(&code, 0, &budget()).unwrap()).unwrap();
 
     // Act: load main's graph for the code classes
     let (present, reached) = catalog_testing::with_main_code_graph(&store, &budget(), |g| {

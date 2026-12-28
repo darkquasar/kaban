@@ -181,7 +181,11 @@ fn a_fold_whose_engine_estimate_exceeds_its_ceiling_is_refused_by_its_budget() {
             .collect(),
         ..Records::default()
     };
-    catalog_testing::publish_graph_base(&store, &kaban_index_graph::build_base(&base, 0)).unwrap();
+    catalog_testing::publish_graph_base(
+        &store,
+        &kaban_index_graph::build_base(&base, 0, &budget()).unwrap(),
+    )
+    .unwrap();
     let layer = Records {
         edges: vec![edge(0, 199)],
         ..Records::default()
@@ -253,7 +257,11 @@ fn a_refused_graph_fold_keeps_its_diagnostic_when_a_smaller_suffix_is_unsupporte
             .collect(),
         ..Records::default()
     };
-    catalog_testing::publish_graph_base(&store, &kaban_index_graph::build_base(&base, 0)).unwrap();
+    catalog_testing::publish_graph_base(
+        &store,
+        &kaban_index_graph::build_base(&base, 0, &budget()).unwrap(),
+    )
+    .unwrap();
     let layer = Records {
         edges: vec![edge(0, 199)],
         ..Records::default()

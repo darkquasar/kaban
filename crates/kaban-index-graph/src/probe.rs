@@ -301,7 +301,11 @@ mod cancellation {
 
     fn base(r: &Records, domain: u32) -> Base {
         let free = QueryBudget::new(u64::MAX, None);
-        Base::open(OwnedBytes::new(build_base(r, domain)), &free).unwrap()
+        Base::open(
+            OwnedBytes::new(build_base(r, domain, &free).unwrap()),
+            &free,
+        )
+        .unwrap()
     }
 
     /// `layers` layers sealed one over the other from `r`, over `under`.
@@ -309,7 +313,7 @@ mod cancellation {
         let free = QueryBudget::new(u64::MAX, None);
         let mut layers: Vec<Layer> = Vec::new();
         for _ in 0..count {
-            let bytes = seal(&View::new(under, &layers, &EMPTY, &free).unwrap(), r);
+            let bytes = seal(&View::new(under, &layers, &EMPTY, &free).unwrap(), r, &free).unwrap();
             layers.push(Layer::open(OwnedBytes::new(bytes), &free).unwrap());
         }
         layers
@@ -427,7 +431,7 @@ mod cancellation {
         let parent = View::new(None, &[], &runs, &free).unwrap();
 
         // Extents.
-        let base_bytes = OwnedBytes::new(build_base(&descending(0, N), 0));
+        let base_bytes = OwnedBytes::new(build_base(&descending(0, N), 0, &free).unwrap());
         // 300 empty layers: empty presence and edge indexes, a union over each.
         let empty_chain = layers(None, &Records::default(), 300);
         let empty_view = View::new(None, &empty_chain, &EMPTY, &free).unwrap();
@@ -467,17 +471,14 @@ mod cancellation {
         let filtered = View::new(Some(&filtered_base), &filtered_layers, &EMPTY, &free).unwrap();
         // Removing the base's hub: the seal writes a tombstone for each of its N edges.
         let hub = View::new(Some(&filtered_base), &[], &EMPTY, &free).unwrap();
-        let removal = PreparedSediment::prepare(
-            &[Records {
-                nodes: vec![NodeOp {
-                    node: LocalId(0),
-                    kind: OpKind::Remove,
-                }],
-                ..Records::default()
+        let remove_hub = Records {
+            nodes: vec![NodeOp {
+                node: LocalId(0),
+                kind: OpKind::Remove,
             }],
-            &free,
-        )
-        .unwrap();
+            ..Records::default()
+        };
+        let removal = PreparedSediment::prepare(std::slice::from_ref(&remove_hub), &free).unwrap();
         // A bitmap presence whose population sits at the top of the domain: a long run of
         // empty words before the first entry.
         let words_base = base(
@@ -714,6 +715,12 @@ mod cancellation {
                 Phase::Copy,
                 At::FromEnd(300),
                 Box::new(|b| removal.seal(&hub, removal.batches(), b).map(|_| ())),
+            ),
+            (
+                "writing a removed hub's tombstones in one batch's seal",
+                Phase::Copy,
+                At::FromEnd(300),
+                Box::new(|b| seal(&hub, &remove_hub, b).map(|_| ())),
             ),
             (
                 "union coverage over empty edge indexes",

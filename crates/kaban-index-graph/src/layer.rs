@@ -579,8 +579,13 @@ impl Layer {
 /// This is the single-batch entry, kept for writers that hold one decoded batch; it writes
 /// through the same tombstone and section path as [`crate::PreparedSediment::seal`], which
 /// seals several batches (runs) in order and is what a writer holding prepared sediment uses.
-#[must_use]
-pub fn seal(parent: &View<'_>, r: &Records) -> Vec<u8> {
+/// The layer bytes are writer memory, unbudgeted; writing them is polled on `budget`.
+///
+/// # Errors
+/// [`GraphError::BudgetExceeded`] when `budget` refuses at entry or is cancelled or past its
+/// deadline while writing.
+pub fn seal(parent: &View<'_>, r: &Records, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
+    budget.check()?;
     let removed: BTreeSet<u32> = r
         .nodes
         .iter()
@@ -590,8 +595,7 @@ pub fn seal(parent: &View<'_>, r: &Records) -> Vec<u8> {
     let removed: Vec<u32> = removed.into_iter().collect();
     let mut net = Net::default();
     net.apply(r);
-    // an unmetered ticker never refuses
-    seal_over(parent, &removed, net.sections(), &Ticker::unmetered()).unwrap_or_default()
+    seal_over(parent, &removed, net.sections(), &Ticker::new(budget))
 }
 
 /// Overlay `over` on `under` (both sorted and key-unique by `key`) by one linear merge: at an

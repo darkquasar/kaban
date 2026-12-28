@@ -412,13 +412,17 @@ mod memory {
         let empty = PreparedSediment::empty();
         let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))?;
         let _observed = catalog_testing::install_edge_sediment_class(&store);
-        let base_id = catalog_testing::append_and_publish(&store, &build_base(&base, n))?;
+        let base_id = catalog_testing::append_and_publish(&store, &build_base(&base, n, &budget)?)?;
         drop(base);
         let layer_bytes = {
             let pin = catalog_testing::pin(&store, &budget)?;
             let bytes = pin.view().bytes(base_id)?.context("the base extent")?;
             let base = Base::open(bytes, &budget)?;
-            seal(&View::new(Some(&base), &[], &empty, &budget)?, &layer)
+            seal(
+                &View::new(Some(&base), &[], &empty, &budget)?,
+                &layer,
+                &budget,
+            )?
         };
         drop(layer);
         let layer_id = catalog_testing::append_and_publish(&store, &layer_bytes)?;
@@ -441,10 +445,10 @@ mod memory {
         let budget = QueryBudget::new(u64::MAX, None);
         let empty = PreparedSediment::empty();
         let (rss_before, output, elapsed_ms) = match op {
-            Op::BuildBase => timed(|| Ok(build_base(&records, n)))?,
+            Op::BuildBase => timed(|| Ok(build_base(&records, n, &budget)?))?,
             Op::Seal => {
                 let parent = View::new(None, &[], &empty, &budget)?;
-                timed(|| Ok(seal(&parent, &records)))?
+                timed(|| Ok(seal(&parent, &records, &budget)?))?
             }
             Op::Fold => {
                 let dir = std::env::temp_dir().join(format!("kaban-memory-{}", std::process::id()));
