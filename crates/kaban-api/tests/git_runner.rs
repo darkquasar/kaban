@@ -467,3 +467,28 @@ fn a_bound_service_reads_the_codegraph_key_privately_and_never_creates_it() {
     assert!(api.resolve_current().unwrap().r#ref.exact);
 }
 
+/// Spec 11 T17 END: an explicit commit git knows is `commit_not_indexed` on a database that
+/// holds no code yet; another clone at the same commit stays `no_snapshot` once code is in.
+#[test]
+fn an_explicit_commit_on_a_fresh_database_is_not_indexed() {
+    let scratch = common::Scratch::new("kaban-git-bound", "fresh");
+    let (repo, clone, head) = repository_and_clone(&scratch);
+    let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap());
+    let id = repo_id(&scratch.0, &repo.join(".git"));
+    let fresh = bound_service(
+        &store,
+        &repo,
+        Arc::new(Recorder::default()),
+        &scratch.keys(),
+    );
+    assert_eq!(
+        fresh.resolve_at(Some(&head)).unwrap_err(),
+        CodeError::CommitNotIndexed
+    );
+    import_empty(&store, &head, None, &[]);
+    let other = bound_service(&store, &clone, Recorder::of(id), &scratch.keys());
+    assert_eq!(
+        other.resolve_at(Some(&head)).unwrap_err(),
+        CodeError::NoSnapshot
+    );
+}

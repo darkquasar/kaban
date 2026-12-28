@@ -23,7 +23,8 @@
 //!
 //!   explicit commit (KabanApi::resolve_at, a request's `commit`; spec 11 T17 Step 3):
 //!   git rev-parse --verify <commit>^{commit}  --fails-->  CommitUnknown
-//!     ==> bound?  (as above)  ==> SqliteCodeReader::at(code@<sha>) exactly, no ancestor:
+//!     ==> bound?  (as above, but a store with no code yet => CommitNotIndexed)
+//!     ==> SqliteCodeReader::at(code@<sha>) exactly, no ancestor:
 //!         not live => CommitNotIndexed, newer schema => SnapshotTooNew
 //! ```
 
@@ -213,7 +214,7 @@ impl KabanApi {
             tracing::debug!(class = e.class(), "head not fetched; no snapshot");
             CodeError::NoSnapshot
         })?;
-        self.check_code_binding(root)?;
+        self.check_code_binding(root, CodeError::NoSnapshot)?;
         let mut too_new = false;
         let candidates = std::iter::once(&head.commit).chain(&head.ancestors);
         for (i, commit) in candidates.enumerate() {
@@ -246,8 +247,9 @@ impl KabanApi {
     /// [`CodeError::CommitUnknown`] when git cannot resolve the revision to a commit;
     /// [`CodeError::CommitNotIndexed`] when the commit has no live view;
     /// [`CodeError::NoSnapshot`] without a repository root, when git cannot run, or when the
-    /// store's code is another repository's; [`CodeError::SnapshotTooNew`] for a view of a
-    /// newer schema; the reader's named failure for a view it cannot admit.
+    /// store's code is another repository's (a store with no code yet: `CommitNotIndexed`);
+    /// [`CodeError::SnapshotTooNew`] for a view of a newer schema; the reader's named failure
+    /// for a view it cannot admit.
     pub fn resolve_at(&self, commit: Option<&str>) -> Result<Resolved, CodeError> {
         let Some(rev) = commit else {
             return self.resolve_current();
@@ -265,7 +267,8 @@ impl KabanApi {
                 FetchError::Git(_) => CodeError::NoSnapshot,
             }
         })?;
-        self.check_code_binding(root)?;
+        // a database with no code yet has not indexed this commit either
+        self.check_code_binding(root, CodeError::CommitNotIndexed)?;
         let sha = CommitSha::parse(&sha).ok_or(CodeError::CommitUnknown)?;
         match SqliteCodeReader::at(Arc::clone(&self.store), ViewName::Code(sha)) {
             Ok(reader) => Ok(Resolved {
@@ -279,14 +282,15 @@ impl KabanApi {
     }
 
     /// For a bound service, whether the store's code was imported from the repository at
-    /// `root`; an unbound one (a test or bench store) skips the check.
+    /// `root`; an unbound one (a test or bench store) skips the check. `none` is the answer
+    /// for a store that holds no code yet.
     ///
     /// # Errors
     /// [`CodeError::NoSnapshot`] when the id cannot be derived (no `codegraph.key` among
-    /// them), no catalog is wired, or the store holds no code or another repository's;
-    /// [`CodeError::Read`] `codegraph_key` when the key fails the private-file
+    /// them), no catalog is wired, or the store holds another repository's code; `none` when
+    /// it holds none; [`CodeError::Read`] `codegraph_key` when the key fails the private-file
     /// checks; a `store` read failure by class.
-    fn check_code_binding(&self, root: &Path) -> Result<(), CodeError> {
+    fn check_code_binding(&self, root: &Path, none: CodeError) -> Result<(), CodeError> {
         let Some(keys) = self.head.keys.as_deref() else {
             return Ok(());
         };
@@ -312,8 +316,9 @@ impl KabanApi {
         };
         match catalog.code_repository_is(id) {
             Ok(Some(true)) => Ok(()),
-            Ok(bound) => {
-                tracing::debug!(other = bound.is_some(), "code not of this repository");
+            Ok(None) => Err(none),
+            Ok(Some(false)) => {
+                tracing::debug!("code not of this repository");
                 Err(CodeError::NoSnapshot)
             }
             Err(e) => {
