@@ -141,13 +141,13 @@ struct Report {
     source_classified_by_path_per_indexer: BTreeMap<&'static str, u64>,
     /// The tier that ran (`meta.isolation`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    isolation: Option<&'static str>,
+    isolation: Option<String>,
     /// Its detail (`meta.isolation_detail`).
     #[serde(skip_serializing_if = "Option::is_none")]
     isolation_detail: Option<String>,
     /// `meta.resources`: the kinds of admitted read-only resources the runs were given.
     #[serde(skip_serializing_if = "Option::is_none")]
-    resources: Option<Vec<&'static str>>,
+    resources: Option<Vec<String>>,
     /// The effective cgo setting of a Go run as a fixed word (U2 RU2-12; `runner::cgo_setting`).
     #[serde(skip_serializing_if = "Option::is_none")]
     cgo_enabled: Option<&'static str>,
@@ -645,9 +645,12 @@ impl Ctx {
             ok: exit == 0,
             repo_id: self.repo_id.clone(),
             commit: self.commit.clone(),
-            isolation: self.isolation,
+            isolation: self.isolation.map(str::to_owned),
             isolation_detail: self.isolation_detail.clone(),
-            resources: self.resources.clone(),
+            resources: self
+                .resources
+                .as_ref()
+                .map(|r| r.iter().map(|k| (*k).to_owned()).collect()),
             cgo_enabled: self.cgo_enabled,
             overrides: self.overrides.clone(),
             warnings: self.warnings.clone(),
@@ -1362,6 +1365,7 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     report.counts = Some(counts);
     // a replay of a live commit wrote nothing: report the stored layer, not this run
     if let Some(stored) = &applied.code_replay_meta {
+        report.class = Some("already_indexed".to_owned());
         report.counts = Some(
             stored
                 .iter()
@@ -1377,6 +1381,20 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
                     .collect()
             })
             .unwrap_or_default();
+        // and its provenance: this run's scan, rule reports and isolation never reached it
+        report.policy_scan = stored.get("policy_version").map(|v| v != "off");
+        report.policy_redacted_meta_per_indexer.clear();
+        report.policy_skipped_source_per_indexer.clear();
+        report.source_classified_by_path_per_indexer.clear();
+        report.isolation = stored.get("isolation").cloned();
+        report.isolation_detail = None;
+        report.resources = stored.get("resources").map(|r| {
+            r.split(',')
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
+        report.cgo_enabled = None;
     }
     Ok(report)
 }
