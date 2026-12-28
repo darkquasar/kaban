@@ -147,7 +147,7 @@ impl KabanApi {
         let mut refs: Vec<NewNode> = Vec::new();
         for w in &p.refs {
             let gated = self.gate_coderef(t, w, &mut red)?;
-            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref(), &workspace_id)?;
+            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref())?;
             let stored = CodeRef::try_from(gated)?;
             refs.push(NewNode {
                 kind: "CodeRef".into(),
@@ -325,10 +325,11 @@ impl KabanApi {
 
     /// The typed steps after the gate, on one gated ref (G1-F9, SO-2, §4.4): the `symbol`
     /// grammar (stored normalised), the 40-hex canonicalisation of `snapshot_commit`, the
-    /// derivation of `symbol` from `relative_path` and `name_path` through the imported `Symbol`
-    /// rows of `ws`, the workspace the ref is written to (only for this process's repository,
-    /// G1-S7; an explicit `symbol` is never looked up), and the `observed_at` default. Without readable rows the
-    /// derivation is skipped and nothing fails.
+    /// derivation of `symbol` from `relative_path` and `name_path` at the head's code view,
+    /// which also sets an absent `snapshot_commit` to that view's commit (only for this
+    /// process's repository, G1-S7; an explicit `symbol` is never looked up), and the
+    /// `observed_at` default. Without a code view at the head the derivation is skipped and
+    /// nothing fails.
     ///
     /// The derived key comes from an import admitted under the policy of its index time, so it
     /// is gated under the live policy exactly as an explicit `refs.symbol` is (G1-S1, RU3-1): a
@@ -342,7 +343,6 @@ impl KabanApi {
         red: &mut Vec<String>,
         mut w: CodeRefWire,
         head: Option<&HeadInput>,
-        ws: &str,
     ) -> Result<CodeRefWire, ApiError> {
         if let Some(s) = &w.symbol {
             w.symbol = Some(coderef::check_symbol(s)?);
@@ -355,13 +355,19 @@ impl KabanApi {
             && w.repo == self.config.repo.as_deref().unwrap_or("")
         {
             let path = w.relative_path.replace('\\', "/");
-            if let Some(key) = coderef::derive_symbol(&*self.store, ws, &path, name_path)? {
+            // no code view at the head (no code imported, no repository): nothing is derived
+            let head = self.resolve_current().ok();
+            if let Some(head) = head
+                && let Some(key) = coderef::derive_symbol(head.snapshot.as_ref(), &path, name_path)?
+            {
                 if self.gate(t, "refs.symbol", &key, red)? != key {
                     return Err(coderef::symbol_invalid());
                 }
                 // the key-form rule of an explicit `symbol` (RU3-6), on the derived key too (RW1-3)
                 coderef::check_derived_symbol(&key)?;
                 w.symbol = Some(key);
+                // the view the key was derived at, unless the caller named a commit
+                w.snapshot_commit.get_or_insert(head.r#ref.commit);
             }
         }
         match &w.observed_at {
