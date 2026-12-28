@@ -2,6 +2,7 @@
 //! the public views. The match below is exhaustive over what is supported; every other syntax
 //! node, including the parser's `#[non_exhaustive]` fallthroughs, is refused by its name, so a
 //! valid prefix is never lowered with the rest dropped.
+use super::super::functions::FUNCTIONS;
 use super::super::model::Model;
 use super::super::{ROW_CEILING, charge, limit, refused};
 use crate::rollup::{identifier, literal};
@@ -58,7 +59,9 @@ pub(super) fn lower(
     }
     // Each arm is its own scope; the arms' leases hold their text until the union is built.
     let mut arms = Vec::with_capacity(regular.unions.len());
+    charge(&mut lease, head.len() as u64 + 16)?;
     let mut sql = format!("(SELECT * FROM {head}");
+    let mut first = None;
     for branch in &regular.unions {
         budget.check()?;
         let operator = match branch.operator.kind {
@@ -66,13 +69,15 @@ pub(super) fn lower(
             UnionOperator::Default | UnionOperator::Distinct => "UNION",
             _ => return Err(refused("UNION", "UNION or UNION ALL")),
         };
+        if *first.get_or_insert(operator) != operator {
+            return Err(refused("UNION", "UNION and UNION ALL never mix"));
+        }
         let (arm, arm_names, arm_lease) = single(&branch.query, model, view, budget)?;
         if arm_names != names {
             return Err(refused("UNION", "every arm returns the same column names"));
         }
-        let piece = format!(" {operator} SELECT * FROM {arm}");
-        charge(&mut lease, piece.len() as u64)?;
-        sql.push_str(&piece);
+        charge(&mut lease, arm.len() as u64 + 32)?;
+        let _ = write!(sql, " {operator} SELECT * FROM {arm}");
         arms.push(arm_lease);
     }
     sql.push(')');
@@ -710,7 +715,7 @@ impl<'a> Lowering<'a> {
         let l = self.sources[left].alias.clone();
         // A start an OPTIONAL MATCH left null reads as a node no store holds: no rows.
         let call = format!(
-            "expand(coalesce({l}.\"id\", '{NO_NODE}'), {}, {upper}, {ROW_CEILING}, '{dir}')",
+            "main.expand(coalesce({l}.\"id\", '{NO_NODE}'), {}, {upper}, {ROW_CEILING}, '{dir}')",
             literal(&rels)
         );
         let n = self.push(Role::Path, "", ("view", "expand".to_owned()));
@@ -937,19 +942,26 @@ impl<'a> Lowering<'a> {
             }
             ExprKind::Function(f) => self.function(f, nesting)?,
             ExprKind::Case(c) => {
+                // Each append is charged before it is written: `WHEN 1, 2 THEN x` of a simple
+                // CASE is one WHEN per operand, so `x` is copied once per operand.
                 let mut sql = String::from("(CASE");
                 if let Some(operand) = &c.operand {
-                    let _ = write!(sql, " {}", sub(operand, self)?);
+                    let operand = sub(operand, self)?;
+                    charge(&mut self.lease, operand.len() as u64 + 1)?;
+                    let _ = write!(sql, " {operand}");
                 }
                 for alternative in &c.alternatives {
                     let then = sub(&alternative.then, self)?;
-                    // `WHEN 1, 2 THEN x` of a simple CASE is one WHEN per operand.
                     for when in &alternative.when {
-                        let _ = write!(sql, " WHEN {} THEN {then}", sub(when, self)?);
+                        let when = sub(when, self)?;
+                        charge(&mut self.lease, (when.len() + then.len()) as u64 + 12)?;
+                        let _ = write!(sql, " WHEN {when} THEN {then}");
                     }
                 }
                 if let Some(e) = &c.else_expression {
-                    let _ = write!(sql, " ELSE {}", sub(e, self)?);
+                    let e = sub(e, self)?;
+                    charge(&mut self.lease, e.len() as u64 + 6)?;
+                    let _ = write!(sql, " ELSE {e}");
                 }
                 sql.push_str(" END)");
                 sql
@@ -963,6 +975,7 @@ impl<'a> Lowering<'a> {
                         return Err(refused("UNION", "outside an EXISTS subquery"));
                     }
                     for clause in &regular.head.kind.clauses {
+                        child.budget.check()?;
                         match &clause.kind {
                             ClauseKind::Match(m) if !m.optional => child.pattern(m)?,
                             other => {
@@ -1061,6 +1074,31 @@ impl<'a> Lowering<'a> {
         if f.quantifier.is_some() {
             return Err(refused(function, "takes no ALL or DISTINCT"));
         }
+        // The SQL signature's argument count, after the node a ranked lookup takes first.
+        let ranked = usize::from(matches!(call, Call::Ranked(_)));
+        let Some(given) = f.arguments.len().checked_sub(ranked) else {
+            return Err(refused(function, "takes the node first"));
+        };
+        let (required, most) = FUNCTIONS
+            .iter()
+            .find(|(n, _)| *n == sql)
+            .map_or(&[][..], |(_, columns)| columns)
+            .iter()
+            .filter_map(|c| c.argument.as_ref())
+            .fold((0, 0), |(r, m), a| (r + usize::from(a.required), m + 1));
+        if !(required..=most).contains(&given) {
+            return Err(refused(
+                function,
+                &format!(
+                    "takes {} arguments",
+                    if required == most {
+                        format!("{}", required + ranked)
+                    } else {
+                        format!("{} to {}", required + ranked, most + ranked)
+                    }
+                ),
+            ));
+        }
         // An aggregate never nests inside a call's arguments.
         let aggregates = self.aggregates.take();
         let mut args = Vec::with_capacity(f.arguments.len());
@@ -1068,22 +1106,23 @@ impl<'a> Lowering<'a> {
             args.push(self.expr(argument, nesting + 1)?);
         }
         self.aggregates = aggregates;
+        // Qualified, so that an outer CTE of the same name never stands in for the function.
         Ok(match (call, set) {
             (Call::Row(column), false) => {
-                format!("(SELECT \"{column}\" FROM {sql}({}))", args.join(", "))
+                format!("(SELECT \"{column}\" FROM main.{sql}({}))", args.join(", "))
             }
             (Call::Ranked(column), false) => {
-                if args.is_empty() {
-                    return Err(refused(function, "takes the node first"));
-                }
                 let node = args.remove(0);
                 format!(
-                    "(SELECT \"{column}\" FROM {sql}({}) WHERE \"id\" = {node})",
+                    "(SELECT \"{column}\" FROM main.{sql}({}) WHERE \"id\" = {node})",
                     args.join(", ")
                 )
             }
             (Call::Rows(filter), true) => {
-                format!("(SELECT \"id\" FROM {sql}({}){filter})", args.join(", "))
+                format!(
+                    "(SELECT \"id\" FROM main.{sql}({}){filter})",
+                    args.join(", ")
+                )
             }
             (Call::Rows(_), false) => {
                 return Err(refused(
@@ -1102,12 +1141,41 @@ impl<'a> Lowering<'a> {
     /// inside the correlated subquery.
     fn exists(&mut self, body: impl FnOnce(&mut Self) -> Result<()>) -> Result<String> {
         let mut child = Lowering::new(self.model, self.view, self.budget)?;
+        // The child renders no outer source: it copies only their bindings, charged first,
+        // never their SQL.
+        let names = self.vars.keys().chain(self.values.keys());
+        let size = names.map(String::len).sum::<usize>()
+            + self.values.values().map(String::len).sum::<usize>()
+            + self
+                .sources
+                .iter()
+                .map(|s| {
+                    s.alias.len()
+                        + s.object.1.len()
+                        + s.rel.len()
+                        + s.endpoint.len()
+                        + s.core.as_ref().map_or(0, String::len)
+                        + 64
+                })
+                .sum::<usize>();
+        charge(&mut child.lease, size as u64)?;
         child.vars.clone_from(&self.vars);
         child.values.clone_from(&self.values);
-        child.sources.clone_from(&self.sources);
-        for s in &mut child.sources {
-            s.join = Join::Outer;
-        }
+        child.sources = self
+            .sources
+            .iter()
+            .map(|s| Source {
+                role: s.role,
+                alias: s.alias.clone(),
+                view: String::new(),
+                object: s.object.clone(),
+                on: Vec::new(),
+                join: Join::Outer,
+                core: s.core.clone(),
+                rel: s.rel.clone(),
+                endpoint: s.endpoint.clone(),
+            })
+            .collect();
         body(&mut child)?;
         self.references += child.references;
         // A core field of an outer source read inside joins its core row outside.

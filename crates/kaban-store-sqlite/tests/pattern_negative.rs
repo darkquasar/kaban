@@ -111,6 +111,16 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "-[:RELATES_TO]->()".repeat(hops)
         )
     };
+    // A simple CASE copies its THEN once per WHEN operand: nested ones are charged per copy.
+    let mut cases_nested = "a.summary".to_owned();
+    for _ in 0..6 {
+        cases_nested = format!(
+            "CASE a.summary WHEN {} THEN {cases_nested} END",
+            ["'q'"; 10].join(", ")
+        );
+    }
+    let cases_nested =
+        format!("SELECT x FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS ({cases_nested} AS x))");
     let long = |n: usize| {
         format!(
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE a.summary <> '{}' \
@@ -265,6 +275,19 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
              COLUMNS (a.id AS x))",
             Refused("negated pattern predicate"),
         ),
+        // UNION and UNION ALL never mix in one statement, in either order.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) RETURN 1 AS x \
+             UNION MATCH (a {summary: 'log'}) RETURN 2 AS x \
+             UNION ALL MATCH (a {summary: 'log'}) COLUMNS (3 AS x))",
+            Refused("UNION"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) RETURN 1 AS x \
+             UNION ALL MATCH (a {summary: 'log'}) RETURN 2 AS x \
+             UNION MATCH (a {summary: 'log'}) COLUMNS (3 AS x))",
+            Refused("UNION"),
+        ),
         // Functions: a multi-row one only as `x IN fn(...)`, a one-row one never there.
         case(
             "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
@@ -275,6 +298,29 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
              WHERE a IN degree(a, 'RELATES_TO', 'out') COLUMNS (a.id AS x))",
             Refused("degree"),
+        ),
+        // A call takes its function's argument count, the ranked node and optional `dir` included.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) \
+             COLUMNS (degree(a, 'RELATES_TO', 'out', 0) AS x))",
+            Refused("degree"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (pagerank(a, 'RELATES_TO') AS x))",
+            Refused("pagerank"),
+        ),
+        case(
+            "SELECT count(*) >= 0 FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) MATCH (b) \
+             WHERE b IN expand(a, 'RELATES_TO', 1, 10, 'both') COLUMNS (b.id AS x))",
+            Rows(&["1"]),
+        ),
+        // An outer CTE named like a function never stands in for the call.
+        case(
+            "WITH degree AS (SELECT 1 AS degree), expand AS (SELECT 'none' AS id) \
+             SELECT count(*) >= 0 FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) MATCH (b) \
+             WHERE b IN expand(a, 'RELATES_TO', 1, 10) \
+             COLUMNS (degree(a, 'RELATES_TO', 'out') AS x))",
+            Rows(&["1"]),
         ),
         // Clause shape.
         case(
@@ -380,6 +426,11 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             outcome: Limit("memory_bytes"),
         },
         case(&spaced, Limit("pattern_tokens")),
+        Case {
+            statement: cases_nested,
+            memory_bytes: Some(4 << 20),
+            outcome: Limit("memory_bytes"),
+        },
         Case {
             statement: optional_chain(10),
             memory_bytes: Some(4 << 20),
