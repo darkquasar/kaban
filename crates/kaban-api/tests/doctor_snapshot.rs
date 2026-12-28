@@ -1,15 +1,19 @@
 //! `doctor`'s `stale_anchors` check (engine-plan E3.11 Step 6; walkthrough-example Step 6; spec
 //! 11 T16): after a rename the imported `Symbol` rows no longer hold a `CodeRef`'s `symbol`,
-//! and the report names that anchor with `code: symbol_missing`. An intact symbol, a `CodeRef`
+//! and the report names that anchor with `code: snapshot_mismatch`. An intact symbol, a `CodeRef`
 //! of another workspace and one of another repository are not listed; without imported code
 //! the check says it cannot inspect and names nothing; the report writes no `changes` row.
+//! Membership is the head's code view (spec 11 T17): a symbol removed at C2 is stale at a
+//! head of C2 although C1's view still holds its row, and `remember` derives no key from it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 mod common;
 
 use common::Scratch;
-use kaban_api::{ApiConfig, DoctorCheck, DoctorContext, KabanApi, RememberRequest};
+use kaban_api::{
+    ApiConfig, ApiError, CodeRefWire, DoctorCheck, DoctorContext, KabanApi, RememberRequest,
+};
 use kaban_core::{
     Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, DatabaseFileModes, GraphStore,
     IngestStore, WorkspaceId, WriteBatch, WriteCtx,
@@ -21,6 +25,8 @@ use std::sync::Arc;
 
 const REPO: &str = "kaban";
 const COMMIT: &str = "1111111111111111111111111111111111111111";
+/// The commit after [`COMMIT`] in the removal case.
+const C2: &str = "2222222222222222222222222222222222222222";
 const PATH: &str = "memmap.go";
 const RENAMED_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#Create().";
 const INTACT_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#OpenFile().";
@@ -39,21 +45,34 @@ fn context(s: &Scratch) -> DoctorContext {
     }
 }
 
-/// The service over `store` bound to repository `repo`.
-fn api(store: &Arc<SqliteStore>, repo: &str) -> KabanApi {
+/// The service over `store` bound to repository `repo`, its head pinned at [`COMMIT`].
+fn api(store: &Arc<SqliteStore>, s: &Scratch, repo: &str) -> KabanApi {
+    at_head(store, s, repo, COMMIT)
+}
+
+/// The service over `store` bound to repository `repo` with its head pinned at `head`.
+fn at_head(store: &Arc<SqliteStore>, s: &Scratch, repo: &str, head: &str) -> KabanApi {
     KabanApi::with_config(
         Arc::clone(store) as Arc<dyn GraphStore>,
         Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap(),
         store.signer(),
         ApiConfig {
             repo: Some(repo.into()),
+            repo_root: Some(s.0.clone()),
             ..Default::default()
         },
     )
+    .with_pinned_head(head)
 }
 
-/// Import one commit of `PATH` holding the symbols `keys` into the default workspace.
+/// Import [`COMMIT`] of `PATH` holding the symbols `keys` into the default workspace.
 fn import(store: &SqliteStore, keys: &[&str]) {
+    import_at(store, COMMIT, None, keys);
+}
+
+/// Import `commit` over `parent`'s view: `PATH` holding exactly the symbols `keys`, each
+/// named by its key's last segment (`MemMapFs#Create().` is `Create`).
+fn import_at(store: &SqliteStore, commit: &str, parent: Option<&str>, keys: &[&str]) {
     let node = |key: &str, kind: CodeKind| CodeNode {
         key: key.into(),
         kind,
@@ -61,6 +80,7 @@ fn import(store: &SqliteStore, keys: &[&str]) {
             .rsplit(['#', '.'])
             .find(|p| !p.is_empty())
             .unwrap_or(key)
+            .trim_end_matches("()")
             .into(),
         label: "Method".into(),
         path: Some(PATH.into()),
@@ -73,7 +93,8 @@ fn import(store: &SqliteStore, keys: &[&str]) {
         roles: 0,
         occurrences: Vec::new(),
         snippet: None,
-        raw: None,
+        // a symbol's raw SCIP symbol at the view (its `scip:` ref)
+        raw: (kind == CodeKind::Symbol).then(|| key.to_owned()),
         language: None,
         is_test: false,
     };
@@ -82,8 +103,8 @@ fn import(store: &SqliteStore, keys: &[&str]) {
     let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
     batch.code_layer = Some(CodeLayerInput {
         repo: REPO.into(),
-        commit: CommitSha::parse(COMMIT).unwrap(),
-        parent: None,
+        commit: CommitSha::parse(commit).unwrap(),
+        parent: parent.map(|p| CommitSha::parse(p).unwrap()),
         committed_at_ms: 1_700_000_000_000,
         nodes,
         edges: Vec::new(),
@@ -132,12 +153,12 @@ fn write_counts(s: &Scratch) -> [i64; 1] {
 fn renamed_symbol_is_listed_stale_and_nothing_else_is() {
     let s = Scratch::new("doctor-snapshot", "renamed");
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
-    let bound = api(&store, REPO);
+    let bound = api(&store, &s, REPO);
     let renamed = coderef(&bound, "renamed", RENAMED_KEY, None);
     let intact = coderef(&bound, "intact", INTACT_KEY, None);
     let foreign_ws = coderef(&bound, "foreign-ws", RENAMED_KEY, Some("elsewhere"));
     let foreign_repo = coderef(
-        &api(&store, "other-repo"),
+        &api(&store, &s, "other-repo"),
         "foreign-repo",
         RENAMED_KEY,
         None,
@@ -160,7 +181,10 @@ fn renamed_symbol_is_listed_stale_and_nothing_else_is() {
     assert!(check.ok, "a stale anchor is a fact, not damage: {check:?}");
     assert_eq!(
         check.detail,
-        format!("n: 1; anchors: {renamed} code: symbol_missing symbol: {RENAMED_KEY}"),
+        format!(
+            "n: 1; snapshot: {COMMIT}; anchors: {renamed} code: snapshot_mismatch symbol: \
+             {RENAMED_KEY}"
+        ),
         "{check:?}"
     );
     for absent in [&intact, &foreign_ws, &foreign_repo] {
@@ -170,6 +194,58 @@ fn renamed_symbol_is_listed_stale_and_nothing_else_is() {
         );
     }
     assert_eq!(write_counts(&s), before, "doctor writes nothing");
+}
+
+#[test]
+fn symbol_removed_at_head_is_stale_and_not_derived() {
+    let s = Scratch::new("doctor-snapshot", "removed");
+    let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
+    import_at(&store, COMMIT, None, &[RENAMED_KEY, INTACT_KEY]);
+    import_at(&store, C2, Some(COMMIT), &[INTACT_KEY]);
+    let at_c1 = at_head(&store, &s, REPO, COMMIT);
+    let at_c2 = at_head(&store, &s, REPO, C2);
+    let removed = coderef(&at_c2, "removed", RENAMED_KEY, None);
+    coderef(&at_c2, "intact", INTACT_KEY, None);
+
+    // C1's view still holds the symbol: nothing is stale at a head of C1
+    assert_eq!(
+        stale_check(&at_c1, &s).detail,
+        format!("n: 0; snapshot: {COMMIT}")
+    );
+    // the head's view does not: the anchor is stale although C1's row remains
+    let check = stale_check(&at_c2, &s);
+    assert_eq!(
+        check.detail,
+        format!(
+            "n: 1; snapshot: {C2}; anchors: {removed} code: snapshot_mismatch symbol: \
+             {RENAMED_KEY}"
+        ),
+        "{check:?}"
+    );
+
+    // a name the head's view no longer defines derives no key
+    let derive = |api: &KabanApi, name_path: &str| {
+        api.remember(RememberRequest {
+            kind: "Fact".into(),
+            text: format!("a note on {name_path}"),
+            refs: vec![CodeRefWire {
+                repo: REPO.into(),
+                commit: COMMIT.into(),
+                tool: "manual".into(),
+                relative_path: PATH.into(),
+                name_path: Some(name_path.into()),
+                kind: Some("Method".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    match derive(&at_c2, "MemMapFs/Create") {
+        Err(ApiError::Invalid(msg)) => assert_eq!(msg, "refs[].name_path: ambiguous_symbol"),
+        other => panic!("a removed symbol must not resolve: {other:?}"),
+    }
+    assert!(derive(&at_c2, "MemMapFs/OpenFile").is_ok());
+    assert!(derive(&at_c1, "MemMapFs/Create").is_ok());
 }
 
 /// Real store operations used by doctor and reindex, without the CLI adapter dependency.

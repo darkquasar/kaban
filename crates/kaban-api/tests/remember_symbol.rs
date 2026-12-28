@@ -1,7 +1,7 @@
 //! `CodeRef.symbol`, `snapshot_commit` and `observed_at` at `remember` (stage1-spec G1-F9, G1-F10
 //! part, G1-S4 handler step, §4.4; SO-2; stage1-plan CG5.1): the content scan before the grammar
 //! check, the 40-hex canonicalisation of a short commit, the derivation of `symbol` from
-//! `relative_path` and `name_path` through the imported `Symbol` rows, and the `observed_at`
+//! `relative_path` and `name_path` at the head's code view, and the `observed_at`
 //! default. The rows are one code layer written with `apply_batch` (spec 11 T16); the head
 //! comes from a scripted two-commit repository.
 
@@ -26,7 +26,7 @@ use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
 use serde_json::json;
 
-/// The imported code layer's commit (40 hex).
+/// The imported code layer's commit without a repository (40 hex).
 const IMPORTED: &str = "abababababababababababababababababababab";
 /// A normalised key the fixture holds once (the `Open` row of `src/store.go`), and the
 /// versioned symbol of that row (admitted by the code tools' `ref` selector, refused as a
@@ -50,7 +50,7 @@ fn leak_key() -> String {
 /// two-rows-one-key case lives in `tests/anchors_v4.rs`), `Close` in two types (two keys), an
 /// external `Open` placeholder (ignored) and `Leak`, whose key carries the credential canary
 /// (RU3-1). These are the `Symbol` rows `remember` derives a key from (spec 11 T16).
-fn import_code(store: &SqliteStore) {
+fn import_code(store: &SqliteStore, commit: &str) {
     const PATH: &str = "src/store.go";
     let node = |key: &str, kind: CodeKind, name: &str, external: bool| CodeNode {
         key: key.into(),
@@ -67,7 +67,8 @@ fn import_code(store: &SqliteStore) {
         roles: 0,
         occurrences: Vec::new(),
         snippet: None,
-        raw: None,
+        // a symbol's raw SCIP symbol at the view (its `scip:` ref)
+        raw: (kind == CodeKind::Symbol).then(|| key.to_owned()),
         language: None,
         is_test: false,
     };
@@ -97,7 +98,7 @@ fn import_code(store: &SqliteStore) {
     let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
     batch.code_layer = Some(CodeLayerInput {
         repo: "kaban".into(),
-        commit: CommitSha::parse(IMPORTED).unwrap(),
+        commit: CommitSha::parse(commit).unwrap(),
         parent: None,
         committed_at_ms: 1_700_000_000_000,
         nodes,
@@ -157,7 +158,12 @@ fn service_with(
 ) -> (Arc<SqliteStore>, KabanApi) {
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
     if code {
-        import_code(&store);
+        // the layer of the repository's head, so the head's code view is live
+        let head = repo_root.as_deref().map_or_else(
+            || IMPORTED.to_owned(),
+            |r| crate::git(r, &["rev-parse", "HEAD"]),
+        );
+        import_code(&store, &head);
     }
     let policy = Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap();
     let mut api = KabanApi::with_config(
@@ -490,14 +496,14 @@ fn remember_symbol_derived_ambiguous() {
 }
 
 #[test]
-fn remember_symbol_derived_keeps_snapshot_commit_as_given() {
+fn remember_symbol_derived_sets_snapshot_commit() {
     let s = Scratch::new("kaban-cg51", "derived-commit");
-    let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
+    let (root, head, _ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
-    // the imported rows carry no snapshot: a derived symbol sets no commit
+    // a derived symbol records the code view it was derived at: the head's
     let n = one_ref(&store, &api, wire());
     assert_eq!(n.props["symbol"], json!(OPEN_KEY));
-    assert!(n.props.get("snapshot_commit").is_none(), "{}", n.props);
+    assert_eq!(n.props["snapshot_commit"], json!(head));
     // an explicit 40-hex value is kept beside the derived symbol
     let full = "cd".repeat(20);
     let mut w = wire();
