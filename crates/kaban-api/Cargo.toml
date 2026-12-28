@@ -10,7 +10,7 @@ authors.workspace = true
 [dependencies]
 kaban-core.workspace = true
 kaban-policy.workspace = true
-kaban-codegraph.workspace = true # `SnapshotProvider`, `Resolved`, `SnapshotRef` behind `KabanApi` (cg-join-v1 §2, §4; CG5.2)
+kaban-codegraph.workspace = true # `SqliteCodeReader`, `Resolved`, `SnapshotRef` behind `KabanApi` (spec 11 T17)
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
