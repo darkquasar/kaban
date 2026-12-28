@@ -5,14 +5,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test assertions
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use kaban_core::config::CatalogCfg;
 use kaban_core::{
     Actor, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence, CodeRange, CodeRel,
     CommitSha, IngestStore, MemoryStore, NewNode, QueryLimits, SqlValue, Statement, ViewName,
     WorkspaceId, WriteBatch, WriteCtx,
 };
+use kaban_index::admit_index;
 use kaban_store_sqlite::SqliteStore;
 
 const REPO: &str = "repo-under-test";
@@ -206,8 +210,16 @@ fn every_key() -> BTreeSet<String> {
 
 /// Stable key to public id, and back, of `store`'s code rows.
 fn ids(store: &SqliteStore) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    ids_of(store, &every_key())
+}
+
+/// [`ids`] over `keys`.
+fn ids_of(
+    store: &SqliteStore,
+    keys: &BTreeSet<String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut to_id = BTreeMap::new();
-    for key in every_key() {
+    for key in keys.iter().cloned() {
         let rows = store
             .find_dup_key(WorkspaceId::default().as_str(), &key)
             .unwrap();
@@ -232,10 +244,25 @@ fn query(store: &SqliteStore, view: &ViewName, sql: &str, params: &[&str]) -> Ve
         .rows
 }
 
+/// Every code rel, for the `expand` probes.
+const RELS: &str = "code:REFERENCES,code:CONTAINS,code:DEFINED_IN,code:IMPLEMENTS,\
+                    code:IMPLEMENTS_MEMBER,code:TESTED_BY,code:TYPE_OF";
+
 /// What `store` answers at `code@C` (committed at `at`), every id read back as its stable key.
 fn observe(store: &SqliteStore, commit: &CommitSha, at: i64) -> BTreeMap<String, String> {
+    observe_at(store, commit, at, &every_key(), &["a.go", "c.go"])
+}
+
+/// [`observe`] for the rows of `keys` and the files at `paths`.
+fn observe_at(
+    store: &SqliteStore,
+    commit: &CommitSha,
+    at: i64,
+    keys: &BTreeSet<String>,
+    paths: &[&str],
+) -> BTreeMap<String, String> {
     let view = ViewName::Code(commit.clone());
-    let (to_id, to_key) = ids(store);
+    let (to_id, to_key) = ids_of(store, keys);
     let keyed = |v: &SqlValue| match v {
         SqlValue::Text(id) => to_key.get(id).cloned().unwrap_or_else(|| format!("?{id}")),
         other => format!("{other:?}"),
@@ -245,21 +272,26 @@ fn observe(store: &SqliteStore, commit: &CommitSha, at: i64) -> BTreeMap<String,
         let row = query(store, &view, "SELECT * FROM code_node(?1)", &[id]);
         let cells: Vec<String> = row[0].iter().map(keyed).collect();
         seen.insert(format!("node {key}"), cells.join(" "));
-        let mut reached: Vec<String> = query(
+        let expanded = query(
             store,
             &view,
-            "SELECT id FROM expand(?1, 'code:REFERENCES,code:CONTAINS,code:DEFINED_IN', 1, 100)",
+            &format!("SELECT id, kind, from_id, rel FROM expand(?1, '{RELS}', 1, 1000)"),
             &[id],
-        )
-        .iter()
-        .map(|r| keyed(&r[0]))
-        .collect();
+        );
+        let mut reached: Vec<String> = expanded.iter().map(|r| keyed(&r[0])).collect();
         reached.sort();
+        let mut edges: Vec<String> = expanded
+            .iter()
+            .filter(|r| r[1] == SqlValue::Text("edge".into()))
+            .map(|r| format!("{} {} {}", keyed(&r[2]), keyed(&r[3]), keyed(&r[0])))
+            .collect();
+        edges.sort();
+        seen.insert(format!("edges {key}"), edges.join(";"));
         // a code edge is created at its view's commit time (Q4): a window holding it reaches
         // what expand does, one past it reaches no edge
         let window = |since: i64, until: i64| {
             let sql = format!(
-                "SELECT id FROM time_window_expand(?1, 'code:REFERENCES,code:CONTAINS,code:DEFINED_IN', {since}, {until}, 1, 100)"
+                "SELECT id FROM time_window_expand(?1, '{RELS}', {since}, {until}, 1, 1000)"
             );
             let mut ids: Vec<String> = query(store, &view, &sql, &[id])
                 .iter()
@@ -287,7 +319,7 @@ fn observe(store: &SqliteStore, commit: &CommitSha, at: i64) -> BTreeMap<String,
         .collect();
         seen.insert(format!("occurrences {key}"), occurrences.join(";"));
     }
-    for path in ["a.go", "c.go"] {
+    for &path in paths {
         let mut keys: Vec<String> = query(
             store,
             &view,
@@ -954,4 +986,319 @@ fn an_older_view_keeps_its_raw_symbol_language_and_test_flag_after_a_newer_impor
             "file at {i}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the go-drivers chain (`tests/fixtures/chain`, produced once by its `mkchain.sh`)
+
+/// The bytes of `tests/fixtures/chain/<rel>`.
+fn chain_bytes(rel: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chain")
+        .join(rel);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The six chain commits as layer inputs, each over its parent: rows from both runs under the
+/// goldens' policy, C2's runs being the go-drivers index the goldens are published from. Commit
+/// times are an hour apart (not under test). The snippet is a stand-in, the symbol's signature:
+/// no git history is committed for `git show` to slice.
+fn chain() -> Vec<CodeLayerInput> {
+    let commits: Vec<CommitSha> = String::from_utf8(chain_bytes("COMMITS"))
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once(' ').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(commits[1].as_str(), common::GO_DRIVERS_COMMIT);
+    let policy = common::canary_policy();
+    let runs = |k: usize| {
+        if k == 2 {
+            (
+                common::fixture_bytes("go-drivers/index.scip"),
+                common::fixture_bytes("go-drivers/index-notest.scip"),
+            )
+        } else {
+            (
+                chain_bytes(&format!("C{k}/index.scip")),
+                chain_bytes(&format!("C{k}/index-notest.scip")),
+            )
+        }
+    };
+    let mut at = 1_761_466_562_000;
+    let mut inputs = Vec::new();
+    for (i, commit) in commits.iter().enumerate() {
+        let (a, b) = runs(i + 1);
+        let (a, b) = (common::gated(&a, &policy), common::gated(&b, &policy));
+        let rows = common::rows(&admit_index(&a), Some(&admit_index(&b)), &policy);
+        let parent = i.checked_sub(1).map(|p| &commits[p]);
+        let meta = vec![("policy_version".into(), "test".into())];
+        let mut input = rows.code_layer(REPO, commit, parent, at, meta);
+        for n in &mut input.nodes {
+            if n.kind == CodeKind::Symbol && n.def.is_some() {
+                n.snippet.clone_from(&n.signature);
+            }
+        }
+        inputs.push(input);
+        at += 3_600_000;
+    }
+    inputs
+}
+
+/// Every stable key of `inputs`, and every file path.
+fn chain_keys(inputs: &[CodeLayerInput]) -> (BTreeSet<String>, Vec<String>) {
+    let nodes = || inputs.iter().flat_map(|c| &c.nodes);
+    let keys = nodes().map(|n| n.key.clone()).collect();
+    let files: BTreeSet<String> = nodes()
+        .filter(|n| n.kind == CodeKind::File)
+        .map(|n| n.key.clone())
+        .collect();
+    (keys, files.into_iter().collect())
+}
+
+fn observe_chain(
+    store: &SqliteStore,
+    input: &CodeLayerInput,
+    keys: &BTreeSet<String>,
+    files: &[String],
+) -> BTreeMap<String, String> {
+    let paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    observe_at(store, &input.commit, input.committed_at_ms, keys, &paths)
+}
+
+#[test]
+fn the_go_drivers_chain_answers_as_each_commit_imported_alone() {
+    let commits = chain();
+    let (keys, files) = chain_keys(&commits);
+    let chain_dir = Scratch::new("go-chain");
+    let p = chain_dir.open();
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    for input in &commits {
+        let alone = Scratch::new(&format!("go-alone-{}", input.commit));
+        let q = alone.open();
+        import(
+            &q,
+            CodeLayerInput {
+                parent: None,
+                ..input.clone()
+            },
+        )
+        .unwrap();
+        let layered = observe_chain(&p, input, &keys, &files);
+        let standalone = observe_chain(&q, input, &keys, &files);
+        // the input is the oracle for presence: removed keys are absent
+        let present: BTreeSet<&str> = input.nodes.iter().map(|n| n.key.as_str()).collect();
+        for key in &keys {
+            let cells = layered[&format!("node {key}")].as_str();
+            assert_eq!(
+                cells.starts_with("Integer(1)"),
+                present.contains(key.as_str()),
+                "presence of {key} at {}: {cells}",
+                input.commit
+            );
+            assert_eq!(
+                standalone.contains_key(&format!("node {key}")),
+                present.contains(key.as_str()),
+                "{key} stored alone at {}",
+                input.commit
+            );
+        }
+        let common: BTreeMap<_, _> = layered
+            .iter()
+            .filter(|(k, _)| standalone.contains_key(*k))
+            .collect();
+        assert_eq!(
+            common.len(),
+            standalone.len(),
+            "every standalone answer has a chained one at {}",
+            input.commit
+        );
+        let alone_common: BTreeMap<_, _> = standalone.iter().collect();
+        assert_eq!(
+            common, alone_common,
+            "chain and standalone at {}",
+            input.commit
+        );
+    }
+}
+
+#[test]
+fn the_go_drivers_chain_folded_at_every_depth_answers_as_merged() {
+    let commits = chain();
+    let (keys, files) = chain_keys(&commits);
+    let chain_dir = Scratch::new("go-merged");
+    let p = chain_dir.open();
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    // the view of commit k holds k - 1 layers: past `fold_depth` of them, compaction folds it
+    let merged: Vec<_> = commits
+        .iter()
+        .map(|input| observe_chain(&p, input, &keys, &files))
+        .collect();
+    for depth in 1..=5 {
+        let dir = Scratch::new(&format!("go-fold-{depth}"));
+        let f = dir
+            .open()
+            .with_catalog_config(CatalogCfg {
+                fold_depth: depth,
+                fold_delta_ratio: 1000.0,
+                view_retention: 100,
+                ..CatalogCfg::default()
+            })
+            .unwrap();
+        for input in &commits {
+            import(&f, input.clone()).unwrap();
+        }
+        let report = f.compact().unwrap();
+        assert!(!report.published.is_empty(), "a fold at depth {depth}");
+        let folded = usize::try_from(depth).unwrap();
+        for (input, merged) in commits.iter().zip(&merged).skip(folded) {
+            assert_eq!(
+                &observe_chain(&f, input, &keys, &files),
+                merged,
+                "folded at depth {depth} and merged at {}",
+                input.commit
+            );
+        }
+    }
+}
+
+/// A cell as the goldens print it.
+fn cell(v: &SqlValue) -> String {
+    match v {
+        SqlValue::Null => "NULL".into(),
+        SqlValue::Integer(n) => n.to_string(),
+        SqlValue::Text(t) => t.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `expected` and `observed` hold the same lines.
+fn same(what: &str, expected: &BTreeSet<String>, observed: &BTreeSet<String>) {
+    let missing: Vec<_> = expected.difference(observed).collect();
+    let extra: Vec<_> = observed.difference(expected).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{what}: missing {missing:#?}\nextra {extra:#?}"
+    );
+}
+
+#[test]
+fn the_go_drivers_commit_imported_alone_answers_its_goldens() {
+    let commits = chain();
+    let input = CodeLayerInput {
+        parent: None,
+        ..commits[1].clone()
+    };
+    let dir = Scratch::new("go-golden");
+    let q = dir.open();
+    import(&q, input.clone()).unwrap();
+    let golden = |name: &str| {
+        let path = common::fixtures_dir().join(format!("go-drivers/goldens/{name}.txt"));
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| l.split('\t').map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let paths: BTreeMap<String, String> = golden("files")
+        .into_iter()
+        .map(|r| (r[0].clone(), r[1].clone()))
+        .collect();
+    // a golden row's stable key: a symbol's normalised key, a file's path, a local's position
+    let mut key_of = BTreeMap::from([("NULL".to_owned(), "NULL".to_owned())]);
+    let mut symbols = BTreeSet::new();
+    for r in golden("symbols") {
+        let file = paths.get(&r[6]).cloned().unwrap_or_else(|| "NULL".into());
+        let key = match r[1].as_str() {
+            "file" => file.clone(),
+            "local" => format!("{file}:{}:{}", r[7], r[8]),
+            _ if r[3] == "NULL" => r[2].clone(),
+            _ => r[3].clone(),
+        };
+        let file = if r[1] == "file" { "NULL".into() } else { file };
+        symbols.insert(format!("{key}\t{file}\t{}\t{}", r[7..15].join("\t"), r[16]));
+        key_of.insert(r[2].clone(), key);
+    }
+    let edges: BTreeSet<String> = golden("edges")
+        .into_iter()
+        .map(|r| format!("{}\tcode:{}\t{}", key_of[&r[0]], r[1], key_of[&r[2]]))
+        .collect();
+    let occurrences: BTreeSet<String> = golden("occurrences")
+        .into_iter()
+        .map(|r| {
+            let at = r[..5].join("\t");
+            format!("{at}\t{}\t{}\t{}", key_of[&r[5]], r[6], key_of[&r[7]])
+        })
+        .collect();
+    let keys: BTreeSet<String> = input.nodes.iter().map(|n| n.key.clone()).collect();
+    let (to_id, to_key) = ids_of(&q, &keys);
+    let key = |v: &SqlValue| match v {
+        SqlValue::Text(id) => to_key.get(id).cloned().unwrap_or_else(|| id.clone()),
+        other => cell(other),
+    };
+    let view = ViewName::Code(input.commit.clone());
+    let (mut seen_symbols, mut seen_edges, mut seen_occurrences) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for (k, id) in &to_id {
+        let row = &query(&q, &view, "SELECT * FROM code_node(?1)", &[id])[0];
+        let facts: Vec<String> = row[1..10].iter().map(key).collect();
+        seen_symbols.insert(format!("{k}\t{}\t{}", facts.join("\t"), cell(&row[13])));
+        for r in query(
+            &q,
+            &view,
+            &format!("SELECT kind, from_id, rel, id FROM expand(?1, '{RELS}', 1, 1000)"),
+            &[id],
+        ) {
+            if r[0] == SqlValue::Text("edge".into()) && key(&r[1]) == *k {
+                seen_edges.insert(format!("{k}\t{}\t{}", cell(&r[2]), key(&r[3])));
+            }
+        }
+        for r in query(&q, &view, "SELECT * FROM code_occurrences(?1)", &[id]) {
+            let at: Vec<String> = r[..5].iter().map(key).collect();
+            let line = format!("{}\t{k}\t{}\t{}", at.join("\t"), cell(&r[5]), key(&r[6]));
+            seen_occurrences.insert(line);
+        }
+    }
+    same("symbols", &symbols, &seen_symbols);
+    same("edges", &edges, &seen_edges);
+    same("occurrences", &occurrences, &seen_occurrences);
+}
+
+#[test]
+fn the_import_report_names_a_renamed_file_new_and_a_renamed_symbol_rekeyed() {
+    let commits = chain();
+    let dir = Scratch::new("go-report");
+    let p = dir.open();
+    for input in &commits[..3] {
+        import(&p, input.clone()).unwrap();
+    }
+    let sym =
+        |d: &str| format!("scip-go gomod example.com/drivers . `example.com/drivers/drivers`/{d}");
+    let json = |v: serde_json::Value| v.to_string();
+    // C2 renames drivers/mem.go: a file is never paired, its symbols keep their keys
+    let two = meta(&p, &commits[1].commit);
+    assert_eq!(
+        two["import:new_keys"],
+        json(serde_json::json!(["drivers/memory.go"])),
+        "{two}"
+    );
+    assert_eq!(two["import:rekeyed_keys"], "[]", "{two}");
+    // C3 renames MemDriver to MemoryDriver: its methods pair, the type (another name) is new
+    let three = meta(&p, &commits[2].commit);
+    assert_eq!(
+        three["import:new_keys"],
+        json(serde_json::json!([sym("MemoryDriver#")])),
+        "{three}"
+    );
+    assert_eq!(
+        three["import:rekeyed_keys"],
+        json(serde_json::json!([
+            [sym("MemDriver#Close()."), sym("MemoryDriver#Close().")],
+            [sym("MemDriver#Open()."), sym("MemoryDriver#Open().")],
+        ])),
+        "{three}"
+    );
 }
