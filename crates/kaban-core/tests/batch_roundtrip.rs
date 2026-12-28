@@ -48,6 +48,7 @@ fn sample() -> WriteBatch {
         },
         artifacts: vec![],
         gazetteer_claim_sets: vec![],
+        code_layer: None,
     }
 }
 

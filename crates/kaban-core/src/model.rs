@@ -805,6 +805,11 @@ pub struct WriteBatch {
     /// does not opt in keeps today's bytes; the ingest pipeline opts in with `Owned`.
     #[serde(default)]
     pub edge_diff: EdgeDiff,
+    /// One commit's code graph (spec 11 T16, COD-01): its `Symbol`, `CodeFile` and `CodeLocal`
+    /// rows are upserted by stable key and its layer is published as `code@<commit>` in the
+    /// batch's own commit, after the ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_layer: Option<CodeLayerInput>,
 }
 
 impl WriteBatch {
@@ -817,8 +822,230 @@ impl WriteBatch {
             artifacts: Vec::new(),
             gazetteer_claim_sets: Vec::new(),
             edge_diff: EdgeDiff::None,
+            code_layer: None,
         }
     }
+}
+
+/// The seven code relations (spec 11 T16, PC-13): the code graph's edges, each declared
+/// `per_commit` in the shipped `code` ontology, so they exist only at a `code@` view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CodeRel {
+    /// Enclosing symbol to member (descriptor grammar).
+    Contains,
+    /// Symbol to the file of its definition.
+    DefinedIn,
+    /// Implementation to interface (non-members).
+    Implements,
+    /// Member to interface member.
+    ImplementsMember,
+    /// Enclosing symbol or file to referenced symbol; the weight is the site count.
+    References,
+    /// Symbol to test function, or file to test file.
+    TestedBy,
+    /// Symbol to its type definition.
+    TypeOf,
+}
+
+impl CodeRel {
+    /// Every relation, in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Contains,
+        Self::DefinedIn,
+        Self::Implements,
+        Self::ImplementsMember,
+        Self::References,
+        Self::TestedBy,
+        Self::TypeOf,
+    ];
+
+    /// The declared name in the `code` ontology.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contains => "CONTAINS",
+            Self::DefinedIn => "DEFINED_IN",
+            Self::Implements => "IMPLEMENTS",
+            Self::ImplementsMember => "IMPLEMENTS_MEMBER",
+            Self::References => "REFERENCES",
+            Self::TestedBy => "TESTED_BY",
+            Self::TypeOf => "TYPE_OF",
+        }
+    }
+
+    /// The stored (namespace-qualified) relation name that statements and rows use.
+    #[must_use]
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Contains => "code:CONTAINS",
+            Self::DefinedIn => "code:DEFINED_IN",
+            Self::Implements => "code:IMPLEMENTS",
+            Self::ImplementsMember => "code:IMPLEMENTS_MEMBER",
+            Self::References => "code:REFERENCES",
+            Self::TestedBy => "code:TESTED_BY",
+            Self::TypeOf => "code:TYPE_OF",
+        }
+    }
+}
+
+/// The kind of a code node's row (spec 11 T16, PC-12): each is keyed by its own stable key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeKind {
+    /// A global symbol, keyed by its normalised symbol key.
+    Symbol,
+    /// A file, keyed by its repository path.
+    File,
+    /// A document-local symbol, keyed by its file and definition position.
+    Local,
+}
+
+impl CodeKind {
+    /// The stored kind name of the row.
+    #[must_use]
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Symbol => "code:Symbol",
+            Self::File => "code:CodeFile",
+            Self::Local => "code:CodeLocal",
+        }
+    }
+}
+
+/// A source range: 0-based lines and columns, end exclusive (SCIP coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CodeRange {
+    /// Start line.
+    pub sl: u32,
+    /// Start column.
+    pub sc: u32,
+    /// End line.
+    pub el: u32,
+    /// End column.
+    pub ec: u32,
+}
+
+/// One occurrence of a code node at a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeOccurrence {
+    /// The stable key of the file it occurs in.
+    pub file: String,
+    /// The site.
+    pub range: CodeRange,
+    /// SCIP `SymbolRole` bits.
+    pub roles: u32,
+    /// The stable key of the enclosing node, `None` when attributed to the file.
+    pub enclosing: Option<String>,
+}
+
+/// One node of a commit's code graph: its row (upserted by `kind` and `key`) and its facts at
+/// the commit. An external symbol has no file and no ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeNode {
+    /// The stable key: the normalised symbol key, the repository path, or `path:line:col` of a
+    /// local's definition.
+    pub key: String,
+    /// The row's kind.
+    pub kind: CodeKind,
+    /// The last descriptor's identifier, or the file name.
+    pub name: String,
+    /// SCIP `SymbolInformation.Kind` name, or `File`.
+    pub label: String,
+    /// The repository path of the defining file.
+    pub path: Option<String>,
+    /// Signature text, gated.
+    pub signature: Option<String>,
+    /// Documentation text, gated.
+    pub doc: Option<String>,
+    /// Defined outside the repository.
+    pub external: bool,
+    /// The stable key of the defining file.
+    pub file: Option<String>,
+    /// Definition range.
+    pub def: Option<CodeRange>,
+    /// Enclosing range.
+    pub enclosing: Option<CodeRange>,
+    /// SCIP `SymbolRole` bits of the definition occurrence (0 without one).
+    pub roles: u32,
+    /// Every occurrence, in file and position order.
+    pub occurrences: Vec<CodeOccurrence>,
+    /// Bounded, scanned source text of the definition.
+    pub snippet: Option<String>,
+}
+
+/// One edge of a commit's code graph, between the stable keys of two of its nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeEdge {
+    /// Source node key.
+    pub src: String,
+    /// The relation.
+    pub rel: CodeRel,
+    /// Destination node key.
+    pub dst: String,
+    /// Site count for `REFERENCES`, 1 otherwise.
+    pub weight: u32,
+}
+
+/// A commit id on the wire: its 40 hex characters, validated on the way in.
+mod commit_text {
+    use crate::CommitSha;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(c: &CommitSha, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(c)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CommitSha, D::Error> {
+        let text = String::deserialize(d)?;
+        CommitSha::parse(&text).ok_or_else(|| D::Error::custom("invalid commit id"))
+    }
+
+    pub(super) mod option {
+        use crate::CommitSha;
+        use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+        #[expect(clippy::ref_option, reason = "the signature serde's `with` calls")]
+        pub(in super::super) fn serialize<S: Serializer>(
+            c: &Option<CommitSha>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match c {
+                Some(c) => s.collect_str(c),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<CommitSha>, D::Error> {
+            Option::<String>::deserialize(d)?
+                .map(|t| CommitSha::parse(&t).ok_or_else(|| D::Error::custom("invalid commit id")))
+                .transpose()
+        }
+    }
+}
+
+/// One commit's code graph, complete (spec 11 T16): every node present at `commit` and every
+/// edge between them. The store diffs it against `parent`'s view, so a node, edge or fact the
+/// parent holds and this input does not is removed at `commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeLayerInput {
+    /// The identity of the indexed repository: a project indexes one repository, and the
+    /// store refuses an input from another.
+    pub repo: String,
+    /// The indexed commit.
+    #[serde(with = "commit_text")]
+    pub commit: crate::CommitSha,
+    /// The parent commit whose view the layer goes over (`None`, or one not imported: a base).
+    #[serde(with = "commit_text::option")]
+    pub parent: Option<crate::CommitSha>,
+    /// The commit time in epoch milliseconds: the timestamp of the edges it introduces.
+    pub committed_at_ms: i64,
+    /// The nodes present at `commit`.
+    pub nodes: Vec<CodeNode>,
+    /// The edges present at `commit`.
+    pub edges: Vec<CodeEdge>,
 }
 
 /// The end-of-batch edge diff rule (engine-spec EN-E4; docs-ingest-spec D5 [A-3]; OWN-83

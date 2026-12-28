@@ -1,4 +1,5 @@
 //! Read-only SQL over one request budget, catalog pin and SQLite read transaction.
+mod code_functions;
 mod declarations;
 mod functions;
 mod guard;

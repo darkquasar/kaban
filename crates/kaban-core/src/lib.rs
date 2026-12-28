@@ -47,8 +47,9 @@ pub use lifecycle::{
     StoreScope, is_lifecycle_rel, lifecycle_transition, reconciliation_transition,
 };
 pub use model::{
-    BatchReport, BodyLocation, CodeRef, CodeRefFilter, ConventionProps, DecisionProps, Edge,
-    EdgeDiff, EdgeFilter, EdgeRescanAction, Evidence, FailureProps, ForgetMode, ForgetOutcome, Hit,
+    BatchReport, BodyLocation, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence,
+    CodeRange, CodeRef, CodeRefFilter, CodeRel, ConventionProps, DecisionProps, Edge, EdgeDiff,
+    EdgeFilter, EdgeRescanAction, Evidence, FailureProps, ForgetMode, ForgetOutcome, Hit,
     IndexMeta, LinkReq, Location, NewNode, Node, Op, OpOutcome, OutcomeKind, RecallMode,
     RecallQuery, RedactedStrings, RememberOutcome, RescanAction, RescanCursor, RescanJudge,
     RescanReport, SqlValue, TraverseDirection, TraverseQuery, TraverseResult, TypeDeclaration,
@@ -87,11 +88,16 @@ pub mod shipped {
     pub const KABAN_CORE_YAML: &str = include_str!("../ontology/kaban-core.yaml");
     /// `adr.yaml`: the `adr` namespace (extends `core`).
     pub const ADR_YAML: &str = include_str!("../ontology/adr.yaml");
+    /// `code.yaml`: the `code` namespace (extends `core`): the code graph's rows and relations.
+    pub const CODE_YAML: &str = include_str!("../ontology/code.yaml");
     /// The meta-schema every ontology file is validated against (EN-F1).
     pub const META_SCHEMA_YAML: &str = crate::ontology::meta::META_SCHEMA_YAML;
     /// The shipped files in load order, with the name each is known by.
-    pub const FILES: [(&str, &str); 2] =
-        [("kaban-core.yaml", KABAN_CORE_YAML), ("adr.yaml", ADR_YAML)];
+    pub const FILES: [(&str, &str); 3] = [
+        ("kaban-core.yaml", KABAN_CORE_YAML),
+        ("adr.yaml", ADR_YAML),
+        ("code.yaml", CODE_YAML),
+    ];
 
     /// The shipped files parsed, in load order.
     ///

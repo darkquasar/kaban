@@ -184,7 +184,8 @@ impl Guard {
             } => {
                 let ok = match (phase, ctx.database_name, table_name, ctx.accessor) {
                     (ID_LOOKUP, Some("main"), "node", None) => {
-                        matches!(column_name, "id" | "rid" | "lifecycle")
+                        // `kind` and `dup_key`: a code file's row by its path (code_functions)
+                        matches!(column_name, "id" | "rid" | "lifecycle" | "kind" | "dup_key")
                     }
                     (BODY_LOOKUP, Some("main"), "node", None) => {
                         matches!(column_name, "id" | "lifecycle" | "text")

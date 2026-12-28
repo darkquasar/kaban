@@ -1,0 +1,337 @@
+//! A commit imports as a `code@C` layer through `apply_batch` (spec 11 T16, COD-01): a chain
+//! P (each commit over its parent) and a standalone `Q_k` (commit k alone) answer the same code
+//! functions and `expand` at `code@C_k`, compared by stable key; removed keys are absent; a
+//! re-import leaves the views as they were; another repository is refused.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test assertions
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use kaban_core::{
+    Actor, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence, CodeRange, CodeRel,
+    CommitSha, IngestStore, MemoryStore, QueryLimits, SqlValue, Statement, ViewName, WorkspaceId,
+    WriteBatch, WriteCtx,
+};
+use kaban_store_sqlite::SqliteStore;
+
+const REPO: &str = "repo-under-test";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let d =
+            std::env::temp_dir().join(format!("kaban-code-layers-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Self(d)
+    }
+    fn open(&self) -> SqliteStore {
+        SqliteStore::open(&self.0.join("kaban.db"), &self.0.join("keys")).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sha(i: u8) -> CommitSha {
+    format!("{:040x}", u128::from(i) + 0xc0de).parse().unwrap()
+}
+
+fn range(line: u32) -> CodeRange {
+    CodeRange {
+        sl: line,
+        sc: 0,
+        el: line + 2,
+        ec: 1,
+    }
+}
+
+fn file(path: &str) -> CodeNode {
+    node(path, CodeKind::File, path, None, None)
+}
+
+fn node(key: &str, kind: CodeKind, name: &str, file: Option<&str>, def: Option<u32>) -> CodeNode {
+    CodeNode {
+        key: key.into(),
+        kind,
+        name: name.into(),
+        label: if kind == CodeKind::File {
+            "File"
+        } else {
+            "Function"
+        }
+        .into(),
+        path: file.map(Into::into),
+        signature: None,
+        doc: None,
+        external: file.is_none() && kind == CodeKind::Symbol,
+        file: file.map(Into::into),
+        def: def.map(range),
+        enclosing: def.map(|l| range(l + 1)),
+        roles: u32::from(def.is_some()),
+        occurrences: file
+            .zip(def)
+            .map(|(f, l)| CodeOccurrence {
+                file: f.into(),
+                range: range(l),
+                roles: 1,
+                enclosing: None,
+            })
+            .into_iter()
+            .collect(),
+        snippet: def.map(|l| format!("func {name}() // line {l}")),
+    }
+}
+
+fn edge(src: &str, rel: CodeRel, dst: &str) -> CodeEdge {
+    CodeEdge {
+        src: src.into(),
+        rel,
+        dst: dst.into(),
+        weight: 1,
+    }
+}
+
+/// Three scripted commits: `b` vanishes at 2 and returns at 3, `c` arrives at 2 and moves
+/// file at 3, `a`'s definition line and references change, the external `fmt` stays.
+fn commits() -> Vec<CodeLayerInput> {
+    let sym = |k: &str, f: &str, l: u32| node(k, CodeKind::Symbol, k, Some(f), Some(l));
+    let ext = node("fmt Println", CodeKind::Symbol, "Println", None, None);
+    let local = |f: &str, l: u32| {
+        node(
+            &format!("{f}:{l}:0"),
+            CodeKind::Local,
+            "x",
+            Some(f),
+            Some(l),
+        )
+    };
+    let one = (
+        vec![
+            file("a.go"),
+            sym("a", "a.go", 1),
+            sym("b", "a.go", 9),
+            ext.clone(),
+            local("a.go", 3),
+        ],
+        vec![
+            edge("a", CodeRel::References, "b"),
+            edge("a", CodeRel::References, "fmt Println"),
+            edge("a.go", CodeRel::Contains, "a"),
+            edge("a.go", CodeRel::Contains, "b"),
+            edge("a", CodeRel::DefinedIn, "a.go"),
+        ],
+    );
+    let two = (
+        vec![
+            file("a.go"),
+            file("c.go"),
+            sym("a", "a.go", 4),
+            sym("c", "c.go", 1),
+            ext.clone(),
+        ],
+        vec![
+            edge("a", CodeRel::References, "c"),
+            edge("a.go", CodeRel::Contains, "a"),
+            edge("c.go", CodeRel::Contains, "c"),
+            edge("a", CodeRel::DefinedIn, "a.go"),
+        ],
+    );
+    let three = (
+        vec![
+            file("a.go"),
+            sym("a", "a.go", 4),
+            sym("b", "a.go", 9),
+            sym("c", "a.go", 12),
+            ext,
+        ],
+        vec![
+            edge("a", CodeRel::References, "b"),
+            edge("a", CodeRel::References, "c"),
+            edge("a.go", CodeRel::Contains, "a"),
+            edge("a.go", CodeRel::Contains, "b"),
+            edge("a.go", CodeRel::Contains, "c"),
+            CodeEdge {
+                weight: 3,
+                ..edge("a", CodeRel::References, "fmt Println")
+            },
+        ],
+    );
+    [one, two, three]
+        .into_iter()
+        .zip(1_u8..)
+        .map(|((nodes, edges), i)| CodeLayerInput {
+            repo: REPO.into(),
+            commit: sha(i),
+            parent: (i > 1).then(|| sha(i - 1)),
+            committed_at_ms: 1_700_000_000_000 + i64::from(i),
+            nodes,
+            edges,
+        })
+        .collect()
+}
+
+fn import(store: &SqliteStore, input: CodeLayerInput) -> kaban_core::Result<()> {
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(input);
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .map(|_| ())
+}
+
+fn every_key() -> BTreeSet<String> {
+    commits()
+        .into_iter()
+        .flat_map(|c| c.nodes.into_iter().map(|n| n.key))
+        .collect()
+}
+
+/// Stable key to public id, and back, of `store`'s code rows.
+fn ids(store: &SqliteStore) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut to_id = BTreeMap::new();
+    for key in every_key() {
+        let rows = store
+            .find_dup_key(WorkspaceId::default().as_str(), &key)
+            .unwrap();
+        assert!(rows.len() <= 1, "one row per stable key: {key}");
+        if let Some(row) = rows.first() {
+            to_id.insert(key, row.id.clone());
+        }
+    }
+    let to_key = to_id.iter().map(|(k, v)| (v.clone(), k.clone())).collect();
+    (to_id, to_key)
+}
+
+fn query(store: &SqliteStore, view: &ViewName, sql: &str, params: &[&str]) -> Vec<Vec<SqlValue>> {
+    let statement = Statement {
+        view: view.clone(),
+        sql: sql.into(),
+        params: params.iter().map(|p| SqlValue::Text((*p).into())).collect(),
+    };
+    store
+        .query(&statement, &QueryLimits::default())
+        .unwrap_or_else(|e| panic!("{sql} at {view}: {e}"))
+        .rows
+}
+
+/// What `store` answers at `code@C`, every id read back as its stable key.
+fn observe(store: &SqliteStore, commit: &CommitSha) -> BTreeMap<String, String> {
+    let view = ViewName::Code(commit.clone());
+    let (to_id, to_key) = ids(store);
+    let keyed = |v: &SqlValue| match v {
+        SqlValue::Text(id) => to_key.get(id).cloned().unwrap_or_else(|| format!("?{id}")),
+        other => format!("{other:?}"),
+    };
+    let mut seen = BTreeMap::new();
+    for (key, id) in &to_id {
+        let row = query(store, &view, "SELECT * FROM code_node(?1)", &[id]);
+        let cells: Vec<String> = row[0].iter().map(keyed).collect();
+        seen.insert(format!("node {key}"), cells.join(" "));
+        let mut reached: Vec<String> = query(
+            store,
+            &view,
+            "SELECT id FROM expand(?1, 'code:REFERENCES,code:CONTAINS,code:DEFINED_IN', 1, 100)",
+            &[id],
+        )
+        .iter()
+        .map(|r| keyed(&r[0]))
+        .collect();
+        reached.sort();
+        seen.insert(format!("expand {key}"), reached.join(","));
+    }
+    for path in ["a.go", "c.go"] {
+        let mut keys: Vec<String> = query(
+            store,
+            &view,
+            "SELECT id FROM code_nodes_in_file(?1)",
+            &[path],
+        )
+        .iter()
+        .map(|r| keyed(&r[0]))
+        .collect();
+        keys.sort();
+        seen.insert(format!("file {path}"), keys.join(","));
+    }
+    seen
+}
+
+#[test]
+fn a_chained_code_view_answers_as_the_commit_imported_alone() {
+    let chain = Scratch::new("chain");
+    let p = chain.open();
+    let commits = commits();
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    for input in &commits {
+        let alone = Scratch::new(&format!("alone-{}", input.commit));
+        let q = alone.open();
+        import(
+            &q,
+            CodeLayerInput {
+                parent: None,
+                ..input.clone()
+            },
+        )
+        .unwrap();
+        let (layered, standalone) = (observe(&p, &input.commit), observe(&q, &input.commit));
+        // the input itself is the oracle for presence: removed keys are absent
+        let present: BTreeSet<&str> = input.nodes.iter().map(|n| n.key.as_str()).collect();
+        for key in every_key() {
+            let cells = layered
+                .get(&format!("node {key}"))
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                cells.starts_with("Integer(1)"),
+                present.contains(key.as_str()),
+                "presence of {key} at {}: {cells}",
+                input.commit
+            );
+        }
+        let common: BTreeMap<_, _> = layered
+            .iter()
+            .filter(|(k, _)| standalone.contains_key(*k))
+            .collect();
+        let alone_common: BTreeMap<_, _> = standalone
+            .iter()
+            .filter(|(k, _)| layered.contains_key(*k))
+            .collect();
+        assert_eq!(
+            common, alone_common,
+            "chain and standalone at {}",
+            input.commit
+        );
+    }
+}
+
+#[test]
+fn a_reimport_keeps_every_view_and_another_repository_is_refused() {
+    let chain = Scratch::new("reimport");
+    let p = chain.open();
+    let commits = commits();
+    for input in &commits {
+        import(&p, input.clone()).unwrap();
+    }
+    let before: Vec<_> = commits.iter().map(|c| observe(&p, &c.commit)).collect();
+    import(&p, commits[1].clone()).unwrap();
+    let after: Vec<_> = commits.iter().map(|c| observe(&p, &c.commit)).collect();
+    assert_eq!(before, after, "re-importing a commit changes no view");
+    let foreign = CodeLayerInput {
+        repo: "another-repo".into(),
+        commit: sha(9),
+        parent: Some(sha(3)),
+        ..commits[2].clone()
+    };
+    let refused = import(&p, foreign).unwrap_err();
+    let refused = std::iter::successors(Some(&refused as &dyn std::error::Error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    assert!(refused.contains("foreign_repository"), "{refused}");
+}

@@ -24,7 +24,7 @@ pub(crate) mod capture;
 pub(crate) mod checkpoint;
 pub(crate) mod class;
 pub(crate) mod classes;
-mod code_class;
+pub(crate) mod code_class;
 pub(crate) mod commit;
 pub(crate) mod compact;
 pub(crate) mod fail;

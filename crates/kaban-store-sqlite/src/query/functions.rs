@@ -242,6 +242,11 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
     ("adamic_adar", PAIR),
     ("triangle_count", TRIANGLES),
     ("clustering", CLUSTERING),
+    ("code_node", super::code_functions::CODE_NODE),
+    (
+        "code_nodes_in_file",
+        super::code_functions::CODE_NODES_IN_FILE,
+    ),
 ];
 /// What each table function returns, published as the `description` of its `model()` column
 /// rows (QRY-05). A response's `truncated` reports any cut: the final row cap, `k` or a `cap`.
@@ -321,6 +326,14 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
         "One row: the number of triangles; a graph of more than cap nodes is refused.",
     ),
     ("clustering", "One row: n's local clustering coefficient."),
+    (
+        "code_node",
+        "One row at the statement's code view: whether n is present, its file, definition and enclosing ranges and roles.",
+    ),
+    (
+        "code_nodes_in_file",
+        "The nodes defined in the file path at the statement's code view, with their ranges and roles.",
+    ),
 ];
 /// The syntax of each argument name, published as the `description` of its `model()` row.
 pub(super) const ARGUMENTS: &[(&str, &str)] = &[
@@ -355,6 +368,7 @@ pub(super) const ARGUMENTS: &[(&str, &str)] = &[
     ("dir", "out, in or both."),
     ("since", "Epoch milliseconds, inclusive."),
     ("until", "Epoch milliseconds, inclusive."),
+    ("path", "A repository-relative file path."),
 ];
 /// Whether `name` is a graph function.
 fn on_graph(name: &str) -> bool {
@@ -589,6 +603,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 }
             }
             ("body", [Value::Text(id)]) => Data::Body(self.body(id, budget)?),
+            (name, args) if super::code_functions::is_code(name) => {
+                self.code(name, args, budget)?
+            }
             (name, args) if on_graph(name) => self.graph(name, args, &mut storage, budget)?,
             _ => return Err(refused("arguments", "invalid table function arguments")),
         };
@@ -996,6 +1013,30 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         };
         Ok(Data::Table(table))
     }
+    /// A code function's rows at the statement's code view (`code_functions`).
+    fn code(&self, name: &str, args: &[Value], budget: &QueryBudget) -> Result<Data> {
+        if !matches!(self.view, ViewName::Code(_)) {
+            return Err(refused(name, "code functions read a code@ view"));
+        }
+        let graph = self
+            .graph
+            .get()
+            .ok_or_else(|| refused(name, "no pinned graph inputs"))?;
+        let view = graph.view(budget)?;
+        let rows = super::code_functions::rows(
+            name,
+            args,
+            |path| {
+                self.guard
+                    .id_lookup(|| super::code_functions::file_rid(self.tx, path))
+            },
+            &view,
+            |id| self.node(graph, id, "n", budget),
+            budget,
+        )?;
+        let table = Table::new(rows.len(), rows.into_iter(), None, Vec::new(), budget)?;
+        Ok(Data::Table(table))
+    }
     /// The present nodes the comma-separated `NodeId`s of `argument` name; others are left out.
     fn nodes(
         &self,
@@ -1198,7 +1239,7 @@ impl Args<'_> {
 /// One value of a graph function's row; local ids and relation ids become public names only
 /// as the row is handed to SQLite.
 #[derive(Clone, Copy)]
-enum Out {
+pub(super) enum Out {
     Node(LocalId),
     Integer(i64),
     Real(f64),

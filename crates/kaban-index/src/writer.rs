@@ -52,6 +52,31 @@ use crate::ranges::{RangeForm, RangeForms};
 use crate::union::{self, UNION_REASON};
 use std::borrow::Cow;
 
+/// The core relation of a snapshot edge type (one vocabulary, DEL-06).
+const fn code_rel(t: EdgeType) -> kaban_core::CodeRel {
+    use kaban_core::CodeRel;
+    match t {
+        EdgeType::Contains => CodeRel::Contains,
+        EdgeType::DefinedIn => CodeRel::DefinedIn,
+        EdgeType::Implements => CodeRel::Implements,
+        EdgeType::ImplementsMember => CodeRel::ImplementsMember,
+        EdgeType::References => CodeRel::References,
+        EdgeType::TestedBy => CodeRel::TestedBy,
+        EdgeType::TypeOf => CodeRel::TypeOf,
+    }
+}
+
+/// Why [`Rows::from_scip`] failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DeriveError {
+    /// Decode or committed-source classification failed.
+    #[error("index decode or classification failed")]
+    Gate(crate::IndexError),
+    /// An index names another project root.
+    #[error("project root mismatch")]
+    ProjectRoot,
+}
+
 /// The `scip` crate pin the schema was read from (`meta.scip_version`).
 pub const SCIP_VERSION: &str = "0.10.0";
 
@@ -174,6 +199,153 @@ impl Rows {
             commit,
             kaban_core::process::InheritedFds::Refuse,
         )
+    }
+
+    /// The one pipeline from `index.scip` bytes to rows (S0 7 I-8, DEL-06: SCIP is decoded
+    /// here only): decode and gate run A (and run B), check the project root, admit, derive
+    /// with the committed-source test classification, then collect the snippets.
+    ///
+    /// # Errors
+    /// [`DeriveError::Gate`] for decode or classification, [`DeriveError::ProjectRoot`] when an
+    /// index names another root.
+    pub fn from_scip(
+        a: &[u8],
+        b: Option<&[u8]>,
+        policy: &Policy,
+        repo: &Path,
+        commit: &Commit,
+    ) -> Result<Self, DeriveError> {
+        let a = crate::scip_read::decode_and_gate(a, policy).map_err(DeriveError::Gate)?;
+        let b = b
+            .map(|bytes| crate::scip_read::decode_and_gate(bytes, policy))
+            .transpose()
+            .map_err(DeriveError::Gate)?;
+        // the root is validated as an identity parsed before the gate (df23-6): a meta hit on
+        // its text is masked and counted by admission, never a refusal
+        for gated in std::iter::once(&a).chain(b.as_ref()) {
+            derive::check_project_root(&gated.metadata().project_root_identity, repo)
+                .map_err(|_| DeriveError::ProjectRoot)?;
+        }
+        let admitted_a = gate::admit_index(&a);
+        let admitted_b = b.as_ref().map(gate::admit_index);
+        let mut rows =
+            Self::derive_committed(&admitted_a, admitted_b.as_ref(), policy, repo, commit)
+                .map_err(DeriveError::Gate)?;
+        // CG8.2: the snippets come from `git show <commit>:<path>` through the pinned git,
+        // gated as free fields before they are rows (never the working tree)
+        let snippets = crate::snippets::collect(repo, commit.as_str(), &rows, policy);
+        rows.set_snippets(snippets);
+        Ok(rows)
+    }
+
+    /// The rows as one commit's code graph for `apply_batch` (spec 11 T16, PC-12): every row
+    /// a node keyed by its stable key (a symbol by its normalised key, a file by its path, a
+    /// local by its file and definition position), its occurrences and snippet attached, and
+    /// every edge between two keys. `repo` is the indexed repository's identity, `parent` the
+    /// commit whose view the layer goes over and `committed_at_ms` the commit time.
+    #[must_use]
+    pub fn code_layer(
+        &self,
+        repo: &str,
+        commit: &Commit,
+        parent: Option<&Commit>,
+        committed_at_ms: i64,
+    ) -> kaban_core::CodeLayerInput {
+        use kaban_codegraph::schema::NodeKind;
+        use kaban_core::{CodeKind, CodeNode, CodeOccurrence, CodeRange};
+        let range = |r: kaban_codegraph::schema::Range| CodeRange {
+            sl: r.sl,
+            sc: r.sc,
+            el: r.el,
+            ec: r.ec,
+        };
+        let paths: BTreeMap<i64, &str> = self
+            .files
+            .iter()
+            .map(|f| (f.id.0, f.path.as_str()))
+            .collect();
+        let path = |id: kaban_codegraph::schema::FileId| paths.get(&id.0).map(|p| (*p).to_owned());
+        let key = |s: &SymbolRow| match s.kind {
+            NodeKind::Symbol => s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
+            NodeKind::File => s.file_id.and_then(path).unwrap_or_else(|| s.r#ref.clone()),
+            NodeKind::Local => match (s.file_id.and_then(path), s.def) {
+                (Some(p), Some(d)) => format!("{p}:{}:{}", d.sl, d.sc),
+                _ => s.r#ref.clone(),
+            },
+        };
+        let keys: BTreeMap<i64, String> = self.symbols.iter().map(|s| (s.id.0, key(s))).collect();
+        let key_of = |id: NodeId| keys.get(&id.0).cloned().unwrap_or_default();
+        let mut occurrences: BTreeMap<i64, Vec<CodeOccurrence>> = BTreeMap::new();
+        for o in &self.occurrences {
+            let Some(file) = path(o.file_id) else {
+                continue;
+            };
+            occurrences
+                .entry(o.symbol_id.0)
+                .or_default()
+                .push(CodeOccurrence {
+                    file,
+                    range: range(o.range),
+                    roles: o.roles,
+                    enclosing: o.enclosing_id.map(key_of),
+                });
+        }
+        let snippets: BTreeMap<i64, &str> = self
+            .snippets
+            .iter()
+            .map(|s| (s.symbol_id.0, s.text.as_str()))
+            .collect();
+        let nodes = self
+            .symbols
+            .iter()
+            .map(|s| {
+                let occurrences = occurrences.remove(&s.id.0).unwrap_or_default();
+                let file = s.file_id.and_then(path);
+                // the roles of the definition occurrence (SCIP `Definition` is bit 1)
+                let roles = occurrences
+                    .iter()
+                    .find(|o| o.roles & 1 != 0 && Some(o.range) == s.def.map(range))
+                    .map_or(0, |o| o.roles);
+                CodeNode {
+                    key: key(s),
+                    kind: match s.kind {
+                        NodeKind::Symbol => CodeKind::Symbol,
+                        NodeKind::File => CodeKind::File,
+                        NodeKind::Local => CodeKind::Local,
+                    },
+                    name: s.name.clone(),
+                    label: s.label.clone(),
+                    path: file.clone(),
+                    signature: s.signature.clone(),
+                    doc: s.doc.clone(),
+                    external: s.external,
+                    file: if s.kind == NodeKind::File { None } else { file },
+                    def: s.def.map(range),
+                    enclosing: s.enc.map(range),
+                    roles,
+                    occurrences,
+                    snippet: snippets.get(&s.id.0).map(|t| (*t).to_owned()),
+                }
+            })
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .map(|e| kaban_core::CodeEdge {
+                src: key_of(e.src),
+                rel: code_rel(e.r#type),
+                dst: key_of(e.dst),
+                weight: e.weight,
+            })
+            .collect();
+        kaban_core::CodeLayerInput {
+            repo: repo.to_owned(),
+            commit: commit.clone(),
+            parent: parent.cloned(),
+            committed_at_ms,
+            nodes,
+            edges,
+        }
     }
 
     /// [`Self::derive_committed`] with an explicit git descriptor policy for in-process

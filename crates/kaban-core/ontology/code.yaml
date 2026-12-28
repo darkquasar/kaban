@@ -1,0 +1,45 @@
+# The shipped `code` ontology (spec 11 T16, PC-12, PC-13): the rows a code import upserts and
+# the seven code relations. A row is keyed by its stable key (`key`, also the row's dedup key):
+# a Symbol by its normalised symbol key, a CodeFile by its repository path, a CodeLocal by its
+# file and definition position. The relations are `per_commit`: they exist only in the layers
+# of the `code@<commit>` views, never as edge rows, so a statement reaches them at a code view.
+# Embedded with `include_str!`.
+ontology: code
+version: 1
+extends: [core]
+kinds:
+  Symbol:
+    description: "A symbol of an indexed repository, present at the commits whose code view holds it."
+    props_schema: {type: object}
+    columns:
+      - {name: key, ty: text, indexed: true}
+      - {name: name, ty: text, indexed: true}
+      - {name: label, ty: text}
+      - {name: path, ty: text}
+      - {name: signature, ty: text}
+      - {name: doc, ty: text}
+      - {name: external, ty: integer}
+      - {name: first_seen, ty: text}
+  CodeFile:
+    description: "A file of an indexed repository."
+    props_schema: {type: object}
+    columns:
+      - {name: key, ty: text, indexed: true}
+      - {name: path, ty: text, indexed: true}
+      - {name: first_seen, ty: text}
+  CodeLocal:
+    description: "A document-local symbol, keyed by its file and definition position."
+    props_schema: {type: object}
+    columns:
+      - {name: key, ty: text, indexed: true}
+      - {name: name, ty: text}
+      - {name: path, ty: text}
+      - {name: first_seen, ty: text}
+rels:
+  CONTAINS: {from: [], to: [], per_commit: true, directed: true, description: "Enclosing symbol to member."}
+  DEFINED_IN: {from: [], to: [], per_commit: true, directed: true, description: "Symbol to the file of its definition."}
+  IMPLEMENTS: {from: [], to: [], per_commit: true, directed: true, description: "Implementation to interface."}
+  IMPLEMENTS_MEMBER: {from: [], to: [], per_commit: true, directed: true, description: "Member to interface member."}
+  REFERENCES: {from: [], to: [], per_commit: true, directed: true, description: "Enclosing symbol or file to referenced symbol; weight is the site count."}
+  TESTED_BY: {from: [], to: [], per_commit: true, directed: true, description: "Symbol to test function, or file to test file."}
+  TYPE_OF: {from: [], to: [], per_commit: true, directed: true, description: "Symbol to its type definition."}

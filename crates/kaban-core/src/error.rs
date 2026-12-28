@@ -270,6 +270,10 @@ pub enum StoreError {
     /// is not echoed.
     #[error("edge_set_refused")]
     EdgeSetRefused,
+    /// A code import or code fact refused by its fixed class (spec 11 T16: `foreign_repository`,
+    /// `unresolved_endpoint`, `parent_changed`, ...); nothing is written. Keys are not echoed.
+    #[error("code_refused: {0}")]
+    CodeRefused(&'static str),
     /// A fixed-point input is out of range (EN-F12a: a value above 10000); nothing is written.
     #[error(transparent)]
     Fixed(#[from] crate::FixedError),
@@ -366,6 +370,7 @@ impl std::fmt::Debug for StoreError {
             }
             Self::Ontology(e) => f.debug_tuple("Ontology").field(e).finish(),
             Self::EdgeSetRefused => f.write_str("EdgeSetRefused"),
+            Self::CodeRefused(class) => f.debug_tuple("CodeRefused").field(class).finish(),
             Self::Fixed(e) => f.debug_tuple("Fixed").field(e).finish(),
         }
     }

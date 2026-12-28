@@ -183,7 +183,7 @@ impl SqliteStore {
     /// The body of [`kaban_core::IngestStore::apply_batch`].
     pub(super) fn apply_batch_impl(
         &self,
-        batch: WriteBatch,
+        mut batch: WriteBatch,
         ctx: &WriteCtx,
     ) -> Result<BatchReport> {
         // every row the batch touches must belong to one tenant
@@ -194,12 +194,35 @@ impl SqliteStore {
                 batch: batch.workspace_id.to_string(),
             });
         }
+        // a commit's code graph publishes its view in this same commit (spec 11 T16)
+        let code = batch.code_layer.take();
+        let hold = match &code {
+            Some(_) => self.catalog.maintenance_hold()?.map(std::sync::Arc::new),
+            None => None,
+        };
+        let ws = batch.workspace_id.clone();
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
-            let tx = txn.conn();
-            let report = self.apply_batch_body(tx, batch)?;
+            let mut report = self.apply_batch_body(txn.conn(), batch)?;
             if report.stale_source == 0 {
-                crate::changelog::record_terminal(tx, ctx)?;
+                if let Some(code) = &code {
+                    let db = self.path.as_deref().ok_or_else(|| {
+                        StoreError::from(crate::catalog::code_class::CodeRefused::NoContainer)
+                    })?;
+                    let tenant = self.tenant(ws.as_str());
+                    crate::catalog::code_class::CodeClass::import(
+                        &self.catalog,
+                        db,
+                        txn,
+                        ws.as_str(),
+                        code,
+                        &mut |conn, id, node| {
+                            Self::upsert_node(conn, &tenant, id, node, &mut report)
+                        },
+                        hold,
+                    )?;
+                }
+                crate::changelog::record_terminal(txn.conn(), ctx)?;
             }
             Ok(report)
         })
