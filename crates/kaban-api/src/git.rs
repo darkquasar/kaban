@@ -133,16 +133,17 @@ impl GitRunner {
     ///
     /// # Errors
     /// [`GitError`] of either enumeration, [`GitError::Output`] for an id that is not a
-    /// 40-hex commit: the caller skips retention, never treats the set as empty.
+    /// 40-hex commit or an incomplete worktree listing: the caller skips retention, never
+    /// treats the set as empty.
     pub fn live_commits(&self, root: &Path) -> Result<Vec<CommitSha>, GitError> {
         // `%(*objectname)` is the peeled commit of an annotated tag, empty for any other ref
         let refs = self.run(
             root,
             &["for-each-ref", "--format=%(objectname) %(*objectname)"],
         )?;
-        let heads = self.run(root, &["worktree", "list", "--porcelain"])?;
+        let listing = self.run(root, &["worktree", "list", "--porcelain"])?;
+        let heads = worktree_heads(&listing)?;
         let refs = refs.lines().filter_map(|l| l.split_whitespace().last());
-        let heads = heads.lines().filter_map(|l| l.strip_prefix("HEAD "));
         // an id this build cannot name (a SHA-256 repository) fails the set, never shrinks it
         let mut live = refs
             .chain(heads)
@@ -152,6 +153,31 @@ impl GitRunner {
         live.dedup();
         Ok(live)
     }
+}
+
+/// The `HEAD` of every record of `git worktree list --porcelain` (blank-line separated, each
+/// opening with `worktree <path>`). A listing without records, or a record that names neither
+/// a `HEAD` nor `bare`, is an enumeration git did not finish: [`GitError::Output`].
+fn worktree_heads(listing: &str) -> Result<Vec<&str>, GitError> {
+    let records: Vec<&str> = listing
+        .split("\n\n")
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    if records.is_empty() {
+        return Err(GitError::Output);
+    }
+    let mut heads = Vec::with_capacity(records.len());
+    for record in records {
+        if !record.starts_with("worktree ") {
+            return Err(GitError::Output);
+        }
+        match record.lines().find_map(|l| l.strip_prefix("HEAD ")) {
+            Some(head) => heads.push(head),
+            None if record.lines().any(|l| l == "bare") => {}
+            None => return Err(GitError::Output),
+        }
+    }
+    Ok(heads)
 }
 
 /// A refusal before the spawn or a failed spawn: both mean no usable git ran.
