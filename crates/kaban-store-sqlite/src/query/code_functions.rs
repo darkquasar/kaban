@@ -304,12 +304,12 @@ pub(super) fn file_rid(
 ) -> Result<Option<LocalId>> {
     current_facts(rows, view)?;
     view_info(rows, view, |_, ws| {
-        // the active row by its key's index (unpinned, SQLite scans the workspace), then the
-        // archived or tombstoned ones
+        // the active row by its key's index (`+kind` keeps the kind off node_scope, which
+        // would scan the workspace's active files), then the archived or tombstoned ones
         let mut stmt = rows
             .prepare_cached(
-                "SELECT rid FROM main.node INDEXED BY node_active_dup_key
-                   WHERE workspace_id = ?1 AND dup_key = ?3 AND kind = ?2 AND lifecycle = 'active'
+                "SELECT rid FROM main.node
+                   WHERE workspace_id = ?1 AND dup_key = ?3 AND +kind = ?2 AND lifecycle = 'active'
                  UNION ALL
                  SELECT rid FROM main.node WHERE kind = ?2 AND lifecycle IN ('archived', 'tombstoned')
                    AND workspace_id = ?1 AND dup_key = ?3",

@@ -682,8 +682,11 @@ impl Catalog {
     /// rewrites in place of the old extents in every chain that holds them (one switch per
     /// class), retire the old ones, then reclaim. A code view's run from its base is rewritten
     /// as one and switches alone, as its fold does (`fold_view`): its extents are shared at
-    /// other depths, and a replaced one dies once no view holds it. A class whose claim or switch is refused, or
-    /// whose rewrite its budget refuses, is reported skipped: the caller purges again.
+    /// other depths. Every rewritten extent that no unchanged view holds retires, so a view
+    /// that took one up after the pin (a child imported meanwhile) refuses the switch, and the
+    /// class is pinned and purged again, up to [`PURGE_ATTEMPTS`] times. A class whose claim
+    /// or switch is still refused, or whose rewrite its budget refuses, is reported skipped:
+    /// the caller purges again.
     ///
     /// The purge first waits for every compaction pass in flight, in any process
     /// ([`Self::await_compaction`]): a seal that pinned its rows before the purge committed
@@ -698,90 +701,124 @@ impl Catalog {
         self.await_compaction()?;
         if let Some(_hold) = self.maintenance_hold()? {
             let budget = self.maintenance_budget();
-            let pinned = self.pin_every_view(&step(conn), budget)?;
+            let mut pinned = self.pin_every_view(&step(conn), budget)?;
             for class in self.classes() {
-                // each run to rewrite, whether it is a code view's from its base, and the views
-                // that switch it
-                let mut runs: Vec<(Vec<ExtentRef>, bool, Vec<usize>)> = Vec::new();
-                for (at, v) in pinned.views.iter().enumerate() {
-                    let own: Vec<ExtentRef> = v
-                        .chain()
-                        .iter()
-                        .filter(|e| class.classes().contains(&e.class))
-                        .cloned()
-                        .collect();
-                    let from_base = own
-                        .first()
-                        .is_some_and(|e| e.class == ExtentClass::CodeBase);
-                    let split = if from_base {
-                        vec![own]
-                    } else {
-                        own.into_iter().map(|e| vec![e]).collect()
+                let mut attempt = 1;
+                loop {
+                    let (unit, outcome) = self.purge_class(conn, &pinned, class.as_ref(), rids)?;
+                    let Some(unit) = unit else {
+                        break;
                     };
-                    for run in split {
-                        match runs.iter_mut().find(|(r, ..)| *r == run) {
-                            Some((.., views)) => views.push(at),
-                            None => runs.push((run, from_base, vec![at])),
-                        }
+                    if matches!(outcome, Outcome::Skipped(SkipReason::Refused(_)))
+                        && attempt < PURGE_ATTEMPTS
+                    {
+                        attempt += 1;
+                        pinned = self.pin_every_view(&step(conn), budget)?;
+                        continue;
                     }
+                    outcome.record(&unit, &mut report.published, &mut report.skipped);
+                    break;
                 }
-                let mut extents: Vec<ExtentRef> = Vec::new();
-                for e in runs.iter().flat_map(|(run, ..)| run) {
-                    if !extents.contains(e) {
-                        extents.push(e.clone());
-                    }
-                }
-                if extents.is_empty() {
-                    continue;
-                }
-                let unit = Unit {
-                    class: class.as_ref(),
-                    kind: WorkKind::Purge,
-                    extents,
-                    rows: Vec::new(),
-                };
-                let mut work = budget.unit();
-                let outcome = self.run_unit(conn, &unit, &mut work, |work| {
-                    let mut added = Vec::new();
-                    let mut views = Vec::new();
-                    let mut retired = Vec::new();
-                    // each output stays charged while the pass holds it
-                    let mut held = Vec::new();
-                    for (run, from_base, holders) in &runs {
-                        let Some(bytes) = class.purge(&pinned.pin, run, rids, work)? else {
-                            continue;
-                        };
-                        held.push(
-                            work.reserve(bytes.len() as u64)
-                                .map_err(StoreError::BudgetExceeded)?,
-                        );
-                        let replaced: Vec<ExtentId> = run.iter().map(|e| e.id).collect();
-                        for &at in holders {
-                            views.push(ViewSwitch {
-                                view: view_name(&pinned.views[at])?,
-                                replaced: replaced.clone(),
-                                added: vec![added.len()],
-                            });
-                        }
-                        // the rewrite takes the class of its oldest input (a base stays a base)
-                        added.push((run[0].class, bytes));
-                        if !from_base {
-                            retired.extend(replaced);
-                        }
-                    }
-                    Ok((!added.is_empty()).then_some(Planned {
-                        added,
-                        views,
-                        retired,
-                        sediment: Vec::new(),
-                        held: None,
-                    }))
-                })?;
-                outcome.record(&unit, &mut report.published, &mut report.skipped);
             }
         }
         report.reclaim = self.reclaim(&mut step(conn))?;
         Ok(report)
+    }
+
+    /// One purge unit of `class` over the views of `pinned` ([`Self::purge`]): the unit and
+    /// how it ended, no unit when the class holds no extent.
+    fn purge_class<'c>(
+        &self,
+        conn: &Mutex<Connection>,
+        pinned: &Pinned,
+        class: &'c dyn IndexClass,
+        rids: &[i64],
+    ) -> Result<(Option<Unit<'c>>, Outcome)> {
+        let budget = self.maintenance_budget();
+        // each run to rewrite (a code view's from its base, else one extent) and the views
+        // that switch it
+        let mut runs: Vec<(Vec<ExtentRef>, Vec<usize>)> = Vec::new();
+        for (at, v) in pinned.views.iter().enumerate() {
+            let own: Vec<ExtentRef> = v
+                .chain()
+                .iter()
+                .filter(|e| class.classes().contains(&e.class))
+                .cloned()
+                .collect();
+            let from_base = own
+                .first()
+                .is_some_and(|e| e.class == ExtentClass::CodeBase);
+            let split = if from_base {
+                vec![own]
+            } else {
+                own.into_iter().map(|e| vec![e]).collect()
+            };
+            for run in split {
+                match runs.iter_mut().find(|(r, _)| *r == run) {
+                    Some((_, views)) => views.push(at),
+                    None => runs.push((run, vec![at])),
+                }
+            }
+        }
+        let mut extents: Vec<ExtentRef> = Vec::new();
+        for e in runs.iter().flat_map(|(run, _)| run) {
+            if !extents.contains(e) {
+                extents.push(e.clone());
+            }
+        }
+        if extents.is_empty() {
+            return Ok((None, Outcome::Nothing));
+        }
+        let unit = Unit {
+            class,
+            kind: WorkKind::Purge,
+            extents,
+            rows: Vec::new(),
+        };
+        let mut work = budget.unit();
+        let outcome = self.run_unit(conn, &unit, &mut work, |work| {
+            let mut added = Vec::new();
+            let mut views = Vec::new();
+            let mut retired: Vec<ExtentId> = Vec::new();
+            // the extents of runs that name none of `rids`: their views keep them
+            let mut kept: Vec<ExtentId> = Vec::new();
+            // each output stays charged while the pass holds it
+            let mut held = Vec::new();
+            for (run, holders) in &runs {
+                let replaced: Vec<ExtentId> = run.iter().map(|e| e.id).collect();
+                let Some(bytes) = class.purge(&pinned.pin, run, rids, work)? else {
+                    kept.extend(replaced);
+                    continue;
+                };
+                held.push(
+                    work.reserve(bytes.len() as u64)
+                        .map_err(StoreError::BudgetExceeded)?,
+                );
+                for &at in holders {
+                    views.push(ViewSwitch {
+                        view: view_name(&pinned.views[at])?,
+                        replaced: replaced.clone(),
+                        added: vec![added.len()],
+                    });
+                }
+                // the rewrite takes the class of its oldest input (a base stays a base)
+                added.push((run[0].class, bytes));
+                for id in replaced {
+                    if !retired.contains(&id) {
+                        retired.push(id);
+                    }
+                }
+            }
+            retired.retain(|id| !kept.contains(id));
+            Ok((!added.is_empty()).then_some(Planned {
+                added,
+                views,
+                retired,
+                sediment: Vec::new(),
+                held: None,
+            }))
+        })?;
+        Ok((Some(unit), outcome))
     }
 
     /// Wait until no compaction pass is in flight (amendment 2.2.10: every pass holds the
@@ -1134,6 +1171,9 @@ fn step(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
 
 /// How many free pages one compaction's incremental vacuum releases at most.
 const VACUUM_PAGES: u32 = 1024;
+
+/// How often [`Catalog::purge`] pins and purges a class whose switch was refused.
+const PURGE_ATTEMPTS: u32 = 3;
 
 /// A pin of every view with a chain, and the views it loaded (`main` first).
 struct Pinned {

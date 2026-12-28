@@ -121,6 +121,9 @@ pub(crate) enum CodeRefused {
     /// The view or its parent predates this build's fact format (no stored
     /// [`FACT_VERSION`], or a removed symbol without a [`SYMBOL`] fact): re-import it.
     Reimport,
+    /// The commit's view is live from another workspace's import: its rows are that
+    /// workspace's, so a replay here would give this workspace none.
+    WorkspaceMismatch,
 }
 
 impl From<CodeRefused> for StoreError {
@@ -138,6 +141,7 @@ impl From<CodeRefused> for StoreError {
             CodeRefused::PerCommitRel => "per_commit_rel",
             CodeRefused::ReservedMeta => "reserved_meta_key",
             CodeRefused::Reimport => "parent_needs_reimport",
+            CodeRefused::WorkspaceMismatch => "workspace_mismatch",
         })
     }
 }
@@ -411,8 +415,8 @@ impl CodeClass {
     /// (keyed by kind and stable key), then publish `code@<commit>` over the parent's live view,
     /// leaving the parent's chain as it was, with the input's meta stored for the view. A
     /// commit whose view is live is a no-op (no row is written: a replay never moves a row
-    /// back) that returns the view's stored meta; one marked `needs_reimport` is published
-    /// afresh. A live view or parent of an older fact format is refused ([`current_facts`]).
+    /// back) that returns the view's stored meta, refused from another workspace than the one
+    /// that imported it; one marked `needs_reimport` is published afresh. A live view or parent of an older fact format is refused ([`current_facts`]).
     ///
     /// # Errors
     /// [`CodeRefused`] by name; the upsert's, the budget's, the container's and SQLite's errors.
@@ -446,6 +450,9 @@ impl CodeClass {
         let view = ViewName::Code(input.commit.clone());
         if view_state(txn.conn(), &view)?.as_deref() == Some("live") {
             current_facts(txn.conn(), &view)?;
+            if view_info(txn.conn(), &view, |_, by| Ok(by == ws))? == Some(false) {
+                return Err(CodeRefused::WorkspaceMismatch.into());
+            }
             return stored_meta(txn.conn(), &view, &budget).map(Some);
         }
         // a parent that is not imported (or not live) makes the commit a base
@@ -601,25 +608,31 @@ impl CodeClass {
     }
 }
 
-/// The meta stored for the live code view `view` ([`meta_key`]; empty when none), its bytes
-/// reserved on `budget` before the parse copies them.
+/// The meta stored for the live code view `view` ([`meta_key`]; empty when none), its stored
+/// length reserved on `budget` twice (the read text and its parse) before either copy.
 fn stored_meta(
     conn: &Connection,
     view: &ViewName,
     budget: &QueryBudget,
 ) -> Result<BTreeMap<String, String>> {
-    let stored: Option<String> = conn
+    let key = meta_key(view);
+    let len: Option<i64> = conn
         .query_row(
-            "SELECT value FROM cat_meta WHERE key = ?1",
-            [meta_key(view)],
+            "SELECT octet_length(value) FROM cat_meta WHERE key = ?1",
+            [&key],
             |r| r.get(0),
         )
         .optional()
         .sql()?;
-    let Some(stored) = stored else {
+    let Some(len) = len else {
         return Ok(BTreeMap::new());
     };
-    let _parsed = budget.reserve(stored.len() as u64)?;
+    let _held = budget.reserve(u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(2))?;
+    let stored: String = conn
+        .query_row("SELECT value FROM cat_meta WHERE key = ?1", [&key], |r| {
+            r.get(0)
+        })
+        .sql()?;
     serde_json::from_str(&stored).map_err(|e| StoreError::Backend {
         source: BackendSource::new(e),
     })
@@ -815,6 +828,57 @@ pub(super) fn drop_meta(conn: &Connection, view: &str) -> Result<()> {
     )
     .sql()
     .map(|_| ())
+}
+
+/// Drop the stable key of the purged row `rid` from every code view's import report
+/// (`import:new_keys` and `import:rekeyed_keys`, a pair naming it dropped whole, and their
+/// counts) in the purge's transaction on `conn`, before the row loses its key: a purge leaves
+/// no key a view reports (KER-05). A row that is no symbol or file changes nothing.
+///
+/// # Errors
+/// SQLite errors.
+pub(crate) fn scrub_reports(conn: &Connection, rid: i64) -> Result<()> {
+    let key: Option<Option<String>> = conn
+        .query_row(
+            "SELECT dup_key FROM node WHERE rid = ?1 AND kind IN (?2, ?3)",
+            rusqlite::params![rid, CodeKind::Symbol.stored(), CodeKind::File.stored()],
+            |r| r.get(0),
+        )
+        .optional()
+        .sql()?;
+    let Some(key) = key.flatten() else {
+        return Ok(());
+    };
+    // a list is text holding a JSON array: `'' ||` keeps the rewrite a JSON string
+    conn.execute(
+        r#"UPDATE cat_meta SET value = json_set(value,
+             '$."import:new_keys"', '' || (SELECT json_group_array(j.value ORDER BY j.key)
+               FROM json_each(cat_meta.value ->> '$."import:new_keys"') AS j
+               WHERE j.value IS NOT ?1),
+             '$."import:new"', '' || (SELECT count(*)
+               FROM json_each(cat_meta.value ->> '$."import:new_keys"') AS j
+               WHERE j.value IS NOT ?1))
+           WHERE substr(key, 1, 10) = 'code_meta:'
+             AND EXISTS (SELECT 1 FROM json_each(cat_meta.value ->> '$."import:new_keys"') AS j
+                         WHERE j.value = ?1)"#,
+        [&key],
+    )
+    .sql()?;
+    conn.execute(
+        r#"UPDATE cat_meta SET value = json_set(value,
+             '$."import:rekeyed_keys"', '' || (SELECT json_group_array(json(j.value) ORDER BY j.key)
+               FROM json_each(cat_meta.value ->> '$."import:rekeyed_keys"') AS j
+               WHERE ?1 NOT IN (j.value ->> 0, j.value ->> 1)),
+             '$."import:rekeyed"', '' || (SELECT count(*)
+               FROM json_each(cat_meta.value ->> '$."import:rekeyed_keys"') AS j
+               WHERE ?1 NOT IN (j.value ->> 0, j.value ->> 1)))
+           WHERE substr(key, 1, 10) = 'code_meta:'
+             AND EXISTS (SELECT 1 FROM json_each(cat_meta.value ->> '$."import:rekeyed_keys"') AS j
+                         WHERE ?1 IN (j.value ->> 0, j.value ->> 1))"#,
+        [&key],
+    )
+    .sql()?;
+    Ok(())
 }
 
 /// Drop every live code view in `txn` ([`super::views::drop_view`], PC-6): its facts are not in
@@ -1119,11 +1183,13 @@ fn upsert_rows<'a>(
     // the active rows (the partial dup_key index), then the archived or tombstoned ones, with
     // their props' byte length (read without the props). Without statistics SQLite prefers
     // node_scope (kind, lifecycle, workspace) for the active arm, a scan of every active row of
-    // the kind per key: a base import turns quadratic. The few inactive rows keep node_scope.
+    // the kind per key: a base import turns quadratic. `+kind` keeps the kind off every index,
+    // so the active arm takes the dup_key index without naming it (a database lacking it still
+    // prepares). The few inactive rows keep node_scope.
     let mut known = conn
         .prepare(
-            "SELECT rid, id, octet_length(props) FROM node INDEXED BY node_active_dup_key
-             WHERE workspace_id = ?1 AND dup_key = ?2 AND kind = ?3 AND lifecycle = 'active'
+            "SELECT rid, id, octet_length(props) FROM node
+             WHERE workspace_id = ?1 AND dup_key = ?2 AND +kind = ?3 AND lifecycle = 'active'
              UNION ALL
              SELECT rid, id, octet_length(props) FROM node
              WHERE kind = ?3 AND lifecycle IN ('archived', 'tombstoned') AND workspace_id = ?1
@@ -1459,8 +1525,8 @@ fn diff(
 }
 
 /// The fact rewrites that scrub the purged nodes `omit` (sorted) from the kept nodes of `view`
-/// (Q10): each [`OCCURRENCES`] and [`MEMBERS`] fact that names one, rewritten by
-/// [`scrub_fact`], its bytes held on `budget` (the leases) until the fold has run.
+/// (Q10): each [`DEFINITION`], [`OCCURRENCES`] and [`MEMBERS`] fact that names one, rewritten
+/// by [`scrub_fact`], its bytes held on `budget` (the leases) until the fold has run.
 fn scrub(
     view: &View<'_>,
     omit: &[LocalId],
@@ -1473,11 +1539,11 @@ fn scrub(
         if omit.binary_search(&n).is_ok() {
             continue;
         }
-        for key in [OCCURRENCES, MEMBERS] {
+        for key in [DEFINITION, OCCURRENCES, MEMBERS] {
             let Some(fact) = view.fact(n, key) else {
                 continue;
             };
-            if let Some(payload) = scrub_fact(key, fact, omit)? {
+            if let Some(payload) = scrub_fact(key, fact, omit, budget)? {
                 held.push(budget.reserve(payload.len() as u64)?);
                 records.facts.push(FactOp {
                     node: n,
@@ -1491,13 +1557,33 @@ fn scrub(
     Ok((records, held))
 }
 
-/// `fact`, an [`OCCURRENCES`] or a [`MEMBERS`] fact, without the purged nodes `omit` (sorted):
-/// an occurrence in a purged file is dropped and one a purged node encloses loses its
-/// enclosing node; a purged member is dropped. `None` when it names none of them.
+/// `fact`, a [`DEFINITION`], an [`OCCURRENCES`] or a [`MEMBERS`] fact, without the purged
+/// nodes `omit` (sorted): a definition in a purged file loses the file and its ranges, an
+/// occurrence in a purged file is dropped and one a purged node encloses loses its enclosing
+/// node; a purged member is dropped. `None` when it names none of them. `budget` is polled
+/// every [`SCRUB_POLL`] entries.
 ///
 /// # Errors
-/// [`CodeRefused::FactFormat`] for a fact of another version or length.
-fn scrub_fact(key: u8, fact: &[u8], omit: &[LocalId]) -> Result<Option<Vec<u8>>> {
+/// [`CodeRefused::FactFormat`] for a fact of another version or length; the budget's refusal.
+fn scrub_fact(
+    key: u8,
+    fact: &[u8],
+    omit: &[LocalId],
+    budget: &QueryBudget,
+) -> Result<Option<Vec<u8>>> {
+    let purged = |n: LocalId| omit.binary_search(&n).is_ok();
+    if key == DEFINITION {
+        let d = Definition::decode(fact)?;
+        return Ok(d.file.is_some_and(purged).then(|| {
+            Definition {
+                file: None,
+                def: None,
+                enclosing: None,
+                ..d
+            }
+            .encode()
+        }));
+    }
     // the fact validated: its version, its count, then `width` bytes an entry
     let (width, enclosing) = if key == OCCURRENCES {
         let _valid = Occurrence::decode_all(fact)?;
@@ -1507,18 +1593,28 @@ fn scrub_fact(key: u8, fact: &[u8], omit: &[LocalId]) -> Result<Option<Vec<u8>>>
         (4, None)
     };
     let entries = fact.get(5..).unwrap_or_default().chunks_exact(width);
-    let gone = |entry: &[u8], at: usize| omit.binary_search(&LocalId(word(entry, at))).is_ok();
-    if !entries
-        .clone()
-        .any(|e| gone(e, 0) || enclosing.is_some_and(|at| gone(e, at)))
-    {
+    let gone = |entry: &[u8], at: usize| purged(LocalId(word(entry, at)));
+    let mut named = false;
+    for (i, e) in entries.clone().enumerate() {
+        if i % SCRUB_POLL == 0 {
+            budget.check()?;
+        }
+        if gone(e, 0) || enclosing.is_some_and(|at| gone(e, at)) {
+            named = true;
+            break;
+        }
+    }
+    if !named {
         return Ok(None);
     }
     let mut out = buffer(Some(fact.len() as u64))?;
     out.push(FACT_VERSION);
     out.extend_from_slice(&[0; 4]);
     let mut count = 0_u32;
-    for e in entries {
+    for (i, e) in entries.enumerate() {
+        if i % SCRUB_POLL == 0 {
+            budget.check()?;
+        }
         if gone(e, 0) {
             continue;
         }
@@ -1536,6 +1632,9 @@ fn scrub_fact(key: u8, fact: &[u8], omit: &[LocalId]) -> Result<Option<Vec<u8>>>
     }
     Ok(Some(out))
 }
+
+/// How many entries of one fact [`scrub_fact`] walks between two budget polls.
+const SCRUB_POLL: usize = 4096;
 
 /// The chain of `view` at the pin, as extent ids in order, charged on `lease` before the copy.
 fn chain_ids(
@@ -2302,6 +2401,31 @@ mod tests {
         };
         let rows = f.store.query(&statement, &QueryLimits::default()).unwrap();
         assert!(!rows.rows.is_empty(), "the re-imported view answers");
+    }
+
+    #[test]
+    fn a_replay_of_a_live_view_from_another_workspace_refuses() {
+        let dir = std::env::temp_dir().join(format!("kaban-code-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = Fixture {
+            store: open(&dir, fold_cfg()),
+            dir: Scratch(dir),
+        };
+        let input = commit(1, None, &[("s1", Some(1))]);
+        import(&f.store, input.clone()).unwrap();
+        // the view's rows are the first workspace's: the second gets none of them
+        let other = WorkspaceId::new("other");
+        let mut batch = WriteBatch::new(other.clone(), Vec::new());
+        batch.code_layer = Some(input.clone());
+        let replay = f
+            .store
+            .apply_batch(batch, &WriteCtx::new(other, Actor::Agent));
+        assert!(
+            matches!(replay, Err(StoreError::CodeRefused("workspace_mismatch"))),
+            "{replay:?}"
+        );
+        import(&f.store, input).unwrap();
     }
 
     /// The rows, the catalog meta and the views, as text.

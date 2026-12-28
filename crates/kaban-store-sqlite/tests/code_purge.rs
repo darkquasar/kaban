@@ -18,6 +18,7 @@ mod common;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Scratch, ctx, nid};
@@ -30,7 +31,7 @@ use kaban_core::{
 };
 use kaban_index_graph::{Base, Layer, LocalId};
 use kaban_store_sqlite::SqliteStore;
-use kaban_store_sqlite::catalog_testing;
+use kaban_store_sqlite::catalog_testing::{self, Window};
 use tantivy::directory::OwnedBytes;
 
 fn sha(i: u8) -> CommitSha {
@@ -216,6 +217,20 @@ fn names(rows: &[Vec<SqlValue>], id: &str) -> bool {
         .any(|v| matches!(v, SqlValue::Text(t) if t == id))
 }
 
+/// The meta of `code@<sha(i)>` (its import report among it), as stored JSON.
+fn meta(store: &SqliteStore, i: u8) -> String {
+    let statement = Statement {
+        view: ViewName::Code(sha(i)),
+        sql: catalog_testing::CODE_META.into(),
+        params: Vec::new(),
+    };
+    let rows = store.query(&statement, &QueryLimits::default()).unwrap().rows;
+    match rows.first().and_then(|r| r.first()) {
+        Some(SqlValue::Text(meta)) => meta.clone(),
+        other => panic!("no meta at c{i}: {other:?}"),
+    }
+}
+
 /// The live code extents that name `rid` (a removal included), read on `side` and from the
 /// container beside `db`.
 fn extents_naming(side: &rusqlite::Connection, db: &Path, rid: i64) -> Vec<i64> {
@@ -279,6 +294,7 @@ fn a_purged_symbol_leaves_no_trace_at_any_code_view_and_its_bytes_return_once_pi
         let kept = answers(&store, i, &keep);
         assert!(names(&kept, &doomed), "c{i}: keep reaches doomed: {kept:?}");
     }
+    assert!(meta(&store, 1).contains("doomed"), "c1 reports doomed new");
     catalog_testing::checkpoint_tick(&store).unwrap();
     let before = container_bytes(&db);
 
@@ -313,6 +329,8 @@ fn a_purged_symbol_leaves_no_trace_at_any_code_view_and_its_bytes_return_once_pi
             !names(&kept, &doomed),
             "c{i}: keep still names doomed: {kept:?}"
         );
+        let report = meta(&store, i);
+        assert!(!report.contains("doomed"), "c{i} still reports doomed: {report}");
     }
     // read beside the store once its queries are done
     let side =
@@ -328,6 +346,117 @@ fn a_purged_symbol_leaves_no_trace_at_any_code_view_and_its_bytes_return_once_pi
         Vec::<i64>::new(),
         "no live code extent names doomed"
     );
+    // the bytes return where reclamation punches holes; elsewhere (Darwin) it zero-fills
     let after = container_bytes(&db);
-    assert!(after < before, "container: {before} -> {after}");
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert!(after < before, "container: {before} -> {after}");
+    } else {
+        assert!(
+            catalog_testing::degraded_reclamation(&store),
+            "reclamation punches holes off Linux"
+        );
+    }
+}
+
+/// The public id of the file that defines `id` at `code@<sha(i)>` (`code_node`'s file).
+fn defining_file(store: &SqliteStore, i: u8, id: &str) -> String {
+    let statement = Statement {
+        view: ViewName::Code(sha(i)),
+        sql: "SELECT * FROM code_node(?1)".into(),
+        params: vec![SqlValue::Text(id.to_owned())],
+    };
+    let rows = store.query(&statement, &QueryLimits::default()).unwrap().rows;
+    match rows.first().and_then(|r| r.get(1)) {
+        Some(SqlValue::Text(file)) => file.clone(),
+        other => panic!("no file for {id} at c{i}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_purged_file_leaves_its_symbols_answering_without_it_before_and_after_compaction() {
+    // Arrange: c1 <- c2, both symbols of a.go in each
+    let s = Scratch::new("kaban-t16-code-purge", "purge-file");
+    let store = open(&s);
+    import(&store, commit(1, None, &[]));
+    import(&store, commit(2, Some(1), &["two"]));
+    let [_, keep] = <[String; 2]>::try_from(file_nodes(&store, 1)).unwrap();
+    let file = defining_file(&store, 1, &keep);
+
+    // Act: purge the file
+    store.forget(&nid(&file), ForgetMode::Purge, &ctx()).unwrap();
+
+    // Assert: keep answers and names no file, at once and once compaction ran
+    let check = |when: &str| {
+        for i in 1..=2 {
+            let kept = answers(&store, i, &keep);
+            assert!(!kept.is_empty(), "{when}: c{i} lost keep");
+            assert!(
+                !names(&kept, &file),
+                "{when}: c{i}: keep still names its file: {kept:?}"
+            );
+        }
+    };
+    check("purged");
+    compact_to_completion(&store);
+    check("compacted");
+}
+
+#[test]
+fn a_view_imported_while_a_purge_runs_holds_no_extent_naming_the_purged_symbol() {
+    // Arrange: c1 <- c2 <- c3; c4 over c3 (without doomed) is imported by another writer once
+    // the purge has pinned the views it rewrites
+    let s = Scratch::new("kaban-t16-code-purge", "purge-late-child");
+    let db = s.db();
+    let store = open(&s);
+    import(&store, commit(1, None, &[]));
+    import(&store, commit(2, Some(1), &["two"]));
+    import(&store, commit(3, Some(2), &["two", "three"]));
+    let [doomed, _] = <[String; 2]>::try_from(file_nodes(&store, 1)).unwrap();
+    let mut late = commit(4, Some(3), &["two"]);
+    late.nodes.retain(|n| n.key != "doomed");
+    late.edges.retain(|e| e.dst != "doomed");
+    for n in &mut late.nodes {
+        for o in &mut n.occurrences {
+            o.enclosing = None;
+        }
+    }
+    let pending = Arc::new(Mutex::new(Some((open(&s), late))));
+    catalog_testing::set_failpoint(
+        &store,
+        Window::CompactClaimed,
+        Some(Arc::new(move || {
+            if let Some((writer, input)) = pending.lock().unwrap().take() {
+                import(&writer, input);
+            }
+        })),
+    );
+
+    // Act
+    store
+        .forget(&nid(&doomed), ForgetMode::Purge, &ctx())
+        .unwrap();
+    catalog_testing::set_failpoint(&store, Window::CompactClaimed, None);
+    catalog_testing::advance_graph_cache_clock(Duration::from_secs(3600));
+    compact_to_completion(&store);
+    catalog_testing::checkpoint_tick(&store).unwrap();
+    catalog_testing::reclaim_retired(&store).unwrap();
+
+    // Assert: no view answers for doomed and no live extent names it, c4's included
+    for i in 1..=4 {
+        let rows = answers(&store, i, &doomed);
+        assert!(rows.is_empty(), "c{i} still answers for doomed: {rows:?}");
+    }
+    let side =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let rid: i64 = side
+        .query_row("SELECT rid FROM node WHERE id = ?1", [&doomed], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        extents_naming(&side, &db, rid),
+        Vec::<i64>::new(),
+        "no live code extent names doomed"
+    );
 }

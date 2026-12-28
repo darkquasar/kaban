@@ -40,6 +40,8 @@ impl SqliteStore {
         now: &str,
     ) -> Result<i64> {
         crate::jobs::revoke_document(tx, id, workspace_id)?;
+        // a code row's stable key leaves every view's import report with it
+        crate::catalog::code_class::scrub_reports(tx, rid)?;
         tx.execute(
             "UPDATE node SET lifecycle='purged', text='', summary=NULL, tags='[]', props='{}',
                  content_hash='', dup_key=NULL, valid_to=?1, updated_at=?1, rev=rev+1
