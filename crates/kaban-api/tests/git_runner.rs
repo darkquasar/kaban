@@ -11,10 +11,13 @@
 mod common;
 
 use kaban_api::{
-    ApiConfig, CatalogMaintenance, CatalogStatus, CatalogVerify, CompactReport, GitError,
-    GitRunner, KabanApi,
+    ApiConfig, CatalogMaintenance, CatalogStatus, CatalogVerify, CodeError, CompactReport,
+    GitError, GitRunner, KabanApi,
 };
-use kaban_core::{CommitSha, StoreError};
+use kaban_codegraph::ReadError;
+use kaban_core::{
+    Actor, CodeLayerInput, CommitSha, IngestStore, StoreError, WorkspaceId, WriteBatch, WriteCtx,
+};
 use kaban_index::identity_cli;
 use kaban_store_sqlite::SqliteStore;
 use std::path::Path;
@@ -288,4 +291,140 @@ fn compaction_keeps_the_refs_of_the_repository_its_code_came_from_only() {
         .compact(&scratch.keys())
         .unwrap();
     assert!(report.retention_skipped.is_some(), "{report:?}");
+}
+
+/// Import an empty code layer of `commit` over `parent` with the producer `meta` (spec 11 T16:
+/// `kaban-index index --db` ends in the same `apply_batch`).
+fn import_empty(store: &SqliteStore, commit: &str, parent: Option<&str>, meta: &[(&str, &str)]) {
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: "fixture".into(),
+        commit: commit.parse().unwrap(),
+        parent: parent.map(|p| p.parse().unwrap()),
+        committed_at_ms: 0,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        meta: meta
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    });
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
+}
+
+/// The service over `store` at `root`, bound to the repository whose code `catalog` holds
+/// (the key under `keys`).
+fn bound_service(
+    store: &Arc<SqliteStore>,
+    root: &Path,
+    catalog: Arc<Recorder>,
+    keys: &Path,
+) -> KabanApi {
+    let config = ApiConfig {
+        repo_root: Some(root.to_path_buf()),
+        ..ApiConfig::default()
+    };
+    KabanApi::with_config(
+        store.clone(),
+        kaban_policy::Policy::empty(),
+        store.signer(),
+        config,
+    )
+    .with_git(GitRunner {
+        timeout: Duration::from_secs(10),
+        ..GitRunner::default()
+    })
+    .with_catalog(catalog)
+    .with_code_binding(keys)
+}
+
+/// A repository with one commit and a clone of it at the same commit, in `scratch`.
+fn repository_and_clone(
+    scratch: &common::Scratch,
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let repo = scratch.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let clone = scratch.0.join("clone");
+    git(
+        &scratch.0,
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"]), head);
+    (repo, clone, head)
+}
+
+/// Spec 11 T17 (midpoint M1): the head's view answers only for the repository the store's
+/// code was imported from, probed directly: a live import with no rows resolves exactly, and
+/// another clone at the same commit (another repository id) has no snapshot.
+#[test]
+fn a_bound_head_resolves_its_own_repositorys_live_view_and_no_other_clones() {
+    let scratch = common::Scratch::new("kaban-git-bound", "clone");
+    let (repo, clone, head) = repository_and_clone(&scratch);
+    let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap());
+    import_empty(&store, &head, None, &[]);
+    let catalog = Recorder::of(repo_id(&scratch.0, &repo.join(".git")));
+
+    let own = bound_service(&store, &repo, Arc::clone(&catalog), &scratch.keys())
+        .resolve_current()
+        .unwrap();
+    assert_eq!(
+        (own.r#ref.commit.as_str(), own.r#ref.exact),
+        (head.as_str(), true)
+    );
+
+    let other = bound_service(&store, &clone, catalog, &scratch.keys()).resolve_current();
+    assert_eq!(other.unwrap_err(), CodeError::NoSnapshot);
+}
+
+/// Spec 11 T17 (midpoint M7, amendment 6): a live head view the reader cannot admit keeps its
+/// named failure instead of answering from an ancestor, and later reads name the two format
+/// refusals apart.
+#[test]
+fn a_live_head_view_that_cannot_be_admitted_keeps_its_failure() {
+    let scratch = common::Scratch::new("kaban-git-bound", "admit");
+    let (repo, _clone, _) = repository_and_clone(&scratch);
+    let parent = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap());
+    import_empty(&store, &parent, None, &[]);
+    import_empty(&store, &head, Some(&parent), &[("schema_version", "one")]);
+    let catalog = Recorder::of(repo_id(&scratch.0, &repo.join(".git")));
+
+    let resolved = bound_service(&store, &repo, catalog, &scratch.keys()).resolve_current();
+    assert_eq!(
+        resolved.unwrap_err().to_string(),
+        "code graph read failed (malformed)"
+    );
+
+    let class = |e: StoreError| CodeError::from(ReadError::Store(e)).to_string();
+    assert_eq!(
+        class(StoreError::CodeRefused("parent_needs_reimport")),
+        "code graph read failed (parent_needs_reimport)"
+    );
+    assert_eq!(
+        class(StoreError::CodeRefused("fact_format")),
+        "code graph read failed (fact_format)"
+    );
+    assert_eq!(
+        class(StoreError::QueryLimit {
+            limit: "value_bytes",
+            value: 1
+        }),
+        "code graph read failed (value_bytes)"
+    );
+    assert_eq!(
+        CodeError::from(ReadError::OutOfRange { argument: "rows" }).to_string(),
+        "out_of_range: the request exceeds the rows bound; narrow it"
+    );
 }
