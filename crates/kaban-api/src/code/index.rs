@@ -33,7 +33,7 @@ pub struct CodeIndexResponse {
     pub kaban_index_version: Option<String>,
     /// `meta.scip_version`.
     pub scip_version: Option<String>,
-    /// `meta.schema_version` as written (numeric; the admitted major is `snapshot.schema_version`).
+    /// The admitted major of `meta.schema_version` (`snapshot.schema_version`; `1.2` is 1).
     pub schema_version: Option<u32>,
     /// `meta.policy_version`: the denylist policy version the snapshot was gated under
     /// (`snapshot.policy` says whether it is the live one).
@@ -63,10 +63,8 @@ fn project(snapshot: SnapshotRefWire, meta: &Meta) -> CodeIndexResponse {
         })
     };
     let languages = list("languages");
-    // an absent key is the view's own version (the reader's default); a bad one is left out
-    let schema_version = meta
-        .get("schema_version")
-        .map_or(Some(snapshot.schema_version), |v| v.parse().ok());
+    // the major the reader admitted (an absent key is its default), never a second parse
+    let schema_version = Some(snapshot.schema_version);
     let indexers = meta
         .iter()
         .filter_map(|(k, v)| {
@@ -130,7 +128,7 @@ mod tests {
             ("indexer:go", "scip-go 0.1"),
             ("counts:symbols", "12"),
             ("counts:odd", "many"),
-            ("schema_version", "not-a-number"),
+            ("schema_version", "1.2"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -143,7 +141,7 @@ mod tests {
         );
         assert_eq!(r.counts.get("symbols"), Some(&12));
         assert!(!r.counts.contains_key("odd"));
-        assert_eq!(r.schema_version, None);
+        assert_eq!(r.schema_version, Some(1), "the admitted major");
         assert!(r.resources.is_empty(), "no resources row: no kinds");
         assert_eq!(r.coverage, None, "no coverage rows: no table");
         let empty = project(wire(), &Meta::new());
