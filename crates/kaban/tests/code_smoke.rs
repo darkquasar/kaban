@@ -464,7 +464,10 @@ fn coverage_in_every_answer_and_in_the_index_resource_fixture_derived() {
     let done = c.finish();
     assert!(done.status.success(), "{:?}", done.status);
 
-    // a Go snapshot without the rows: all-zero, no note, and the resource carries no table
+    // a Go snapshot without the rows: all-zero, no note, and the resource carries no table (a
+    // project of its own: a project database holds one repository's code)
+    let s = Scratch::new("kaban-code-smoke", "coverage-bare");
+    let key = write_codegraph_key(&s.home());
     let other = go_repo(&s.0, "other");
     let dir = snapshot_dir(&s.home(), &key, &other);
     let repo_id = dir.file_name().unwrap().to_str().unwrap().to_owned();

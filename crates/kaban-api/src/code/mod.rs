@@ -7,7 +7,7 @@
 //!   Code*Request
 //!     | gate every content string under the tool name (S1), flush the audit entries
 //!     v
-//!   KabanApi::resolve_current  (head.rs: rev-parse HEAD ==> HeadCache by sha ==> SnapshotProvider)
+//!   KabanApi::resolve_current  (head.rs: rev-parse HEAD ==> HeadCache by sha ==> live code view)
 //!     | NoSnapshot | SnapshotTooNew
 //!     v
 //!   selector::resolve(target, reader)  ==> One(row) | Many(rows)        (selector.rs)
@@ -95,7 +95,7 @@ pub struct CodeImplementersRequest {
     /// Include implementers defined outside the repository (default false).
     #[serde(default)]
     pub include_external: bool,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: results are ranked by path
@@ -115,7 +115,7 @@ pub struct CodeMembersRequest {
     /// Keep only members with these labels (SCIP kind names; empty keeps every member).
     #[serde(default)]
     pub labels: Vec<String>,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: results are ranked by path
@@ -148,7 +148,7 @@ pub struct CodeReferencesRequest {
     /// Include sites in test files (default false).
     #[serde(default)]
     pub include_tests: bool,
-    /// Max sites (default 50, max 200); `truncated: true` says more existed.
+    /// Max sites (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: groups are ranked by the path
@@ -166,7 +166,7 @@ pub struct CodeReferencesRequest {
 pub struct CodeTestsForRequest {
     /// The symbol under test, or the file (`path`) whose test file is wanted.
     pub target: SymbolSelector,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: links are ranked by the path
@@ -201,7 +201,7 @@ pub struct CodeNeighboursRequest {
     /// id); by default they are hidden and counted in `locals_hidden` (G4).
     #[serde(default)]
     pub include_locals: bool,
-    /// Max nodes after the start (default 50, max 200); an edge is kept when both of its ends
+    /// Max nodes after the start (default 50, max 1500); an edge is kept when both of its ends
     /// survive the cut, `truncated: true` says the cut or a traversal bound dropped something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
@@ -525,7 +525,7 @@ pub struct CodeNeighboursResponse {
     pub nodes: Vec<CodeNode>,
     /// Every edge between two returned nodes, once, in expansion order.
     pub edges: Vec<Edge>,
-    /// The limit or a traversal bound (200 per hub, 500 in total) dropped something.
+    /// The limit or a traversal bound (1500 per hub, 1500 in total) dropped something.
     pub truncated: bool,
     /// Edges to document-local symbols left out because `include_locals` was not set (G4);
     /// 0 when it was.
@@ -650,10 +650,10 @@ const HINT_WITHHELD: &str = "withheld (a row contains a value the denylist polic
 /// stands and is for the hint-free classes.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodeError {
-    /// No snapshot resolves for this repository: no provider, no repository, git failed, or
-    /// `NoSnapshot::{NoDirectory, NoFile, CorruptOnly}`.
+    /// No code view resolves for this repository: no repository, git failed, or no live view
+    /// at the head or an ancestor.
     NoSnapshot,
-    /// Every candidate snapshot was written by a newer `kaban-index` (`NoSnapshot::TooNewOnly`).
+    /// Every candidate view was written by a newer `kaban-index`.
     SnapshotTooNew,
     /// The selector sets no form, several forms, or a form the tool does not allow.
     SelectorInvalid,

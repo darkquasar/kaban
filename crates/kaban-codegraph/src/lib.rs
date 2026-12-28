@@ -10,15 +10,13 @@
 //! ```text
 //!   symbol.rs (grammar) <== ref.rs (discriminated parse)      error.rs (closed classes)
 //!   identity.rs (handle walk, (dev, ino, btime), root commits, repo_id HMAC; CG4.1, G1-S6)
-//!   reader.rs (trait, NodeRow, Policy)  limits.rs
+//!   reader.rs (trait, NodeRow, Policy, Resolved, SnapshotRef, HeadInput, HeadCache)  limits.rs
 //!   queries/ (SqliteCodeReader: the named statements at a code view over GraphStore::query)
-//!   provider.rs (SnapshotProvider, Resolved, HeadInput, SnapshotRef, NoSnapshot, HeadCache)
 //! ```
 
 pub mod error;
 pub mod identity;
 pub mod limits;
-pub mod provider;
 pub mod queries;
 pub mod reader;
 pub mod r#ref;
@@ -34,12 +32,10 @@ pub use kaban_core::{
     SCIP_KIND_NAMES,
 };
 pub use limits::{Depth, Limits};
-pub use provider::{
-    HeadCache, HeadInput, IsolationTier, NoSnapshot, Resolved, SnapshotProvider, SnapshotRef,
-};
 pub use queries::SqliteCodeReader;
 pub use reader::{
-    CodeGraphReader, FileId, How, Meta, NodeId, NodeRow, Policy, RowId, reader_policy_flag,
+    CodeGraphReader, FileId, HeadCache, HeadInput, How, IsolationTier, Meta, NodeId, NodeRow,
+    Policy, Resolved, RowId, SnapshotRef, reader_policy_flag,
 };
 pub use r#ref::{Ref, check_repo_relative_path, parse_ref};
 pub use symbol::{Descriptor, Symbol, format, name, normalise_version, parent, parse};

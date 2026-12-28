@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kaban_api::control::{
@@ -25,9 +24,7 @@ use kaban_api::{
     CodeTestsForRequest, CodeTestsForResponse, FollowUp, GitRunner, KabanApi, SymbolSelector,
     TargetNote, TestTier,
 };
-use kaban_codegraph::{
-    EdgeType, HeadInput, IsolationTier, NoSnapshot, NodeKind, Range, Resolved, SnapshotProvider,
-};
+use kaban_codegraph::{EdgeType, IsolationTier, NodeKind, Range};
 use kaban_core::{
     Actor, CodeEdge, CodeLayerInput, CodeNode, CodeOccurrence, WorkspaceId, WriteBatch, WriteCtx,
 };
@@ -1309,7 +1306,7 @@ fn external_trait_answers_by_name() {
 
 #[test]
 fn limits_defaults_and_maxima() {
-    let synth = implementers_snapshot(250);
+    let synth = implementers_snapshot(1500);
     let s = Scratch::new("limits");
     let api = synth_api(&s, &synth);
     let iface = by_label_name("Interface", "Iface");
@@ -1319,24 +1316,25 @@ fn limits_defaults_and_maxima() {
             limit,
             ..Default::default()
         })
-        .unwrap()
     };
     // no limit and limit 0 are the default 50
-    let r = call(None);
+    let r = call(None).unwrap();
     assert_eq!((r.count, r.results.len(), r.truncated), (50, 50, true));
-    let r = call(Some(0));
+    let r = call(Some(0)).unwrap();
     assert_eq!((r.count, r.results.len(), r.truncated), (50, 50, true));
-    // above the maximum is the maximum
-    let r = call(Some(201));
-    assert_eq!((r.count, r.results.len(), r.truncated), (200, 200, true));
-    let r = call(Some(10_000));
-    assert_eq!(r.count, 200);
-    // the maximum itself
-    let r = call(Some(200));
-    assert_eq!((r.count, r.truncated), (200, true));
-    // a limit equal to the set size is still above the maximum: 200 rows, truncated
-    let r = call(Some(250));
-    assert_eq!((r.count, r.truncated), (200, true));
+    // above the maximum is refused by name, never cut to it
+    for limit in [1501, 10_000] {
+        match call(Some(limit)).unwrap_err() {
+            ApiError::Invalid(text) => assert!(text.contains("limit"), "{text}"),
+            other => panic!("{limit}: expected Invalid, got {other:?}"),
+        }
+    }
+    // one below the set: cut and flagged
+    let r = call(Some(1499)).unwrap();
+    assert_eq!((r.count, r.results.len(), r.truncated), (1499, 1499, true));
+    // the maximum itself holds the whole set
+    let r = call(Some(1500)).unwrap();
+    assert_eq!((r.count, r.truncated), (1500, false));
     assert_eq!(r.ranking, "full");
     assert_eq!(r.follow_ups, Vec::<FollowUp>::new());
 }
@@ -1515,26 +1513,15 @@ fn resolve_current_sees_same_branch_commit() {
     );
 }
 
-/// A provider that records every `resolve` and finds nothing: proves the gate ran first.
-#[derive(Debug, Default)]
-struct Tripwire(AtomicUsize);
-
-impl SnapshotProvider for Tripwire {
-    fn resolve(&self, _repo: &str, _head: &HeadInput) -> Result<Resolved, NoSnapshot> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(NoSnapshot::NoFile)
-    }
-}
-
 /// [red] G1-S1 / G1-S4: a credential canary in a content selector field is rejected by the
 /// gate with the rule id before any grammar check and before the reader is consulted.
 #[test]
 fn selector_canary_rejected_before_parse() {
     let s = Scratch::new("canary");
     let root = s.repo();
-    let trip = Arc::new(Tripwire::default());
-    let provider: Arc<dyn SnapshotProvider> = trip.clone();
-    let api = api_without_provider(&s, &root).with_snapshot_provider(s.codegraph_dir(), provider);
+    // no code view: a lookup that ran would answer `no_snapshot`, so any other class shows the
+    // check came first
+    let api = api_without_provider(&s, &root);
     let canary = canary();
     let cases: Vec<(&str, SymbolSelector)> = vec![
         ("target.name", by_label_name("Method", &canary)),
@@ -1585,11 +1572,6 @@ fn selector_canary_rejected_before_parse() {
         })
         .unwrap_err();
     assert!(matches!(e, ApiError::Rejected { .. }), "{e}");
-    assert_eq!(
-        trip.0.load(Ordering::SeqCst),
-        0,
-        "the provider (and so the reader) was never consulted"
-    );
 }
 
 /// [red] G1-S8: every error class is a fixed text; the offending input never appears in it.
@@ -1896,8 +1878,7 @@ fn no_snapshot_hint() {
     // without a repository root the class is the same
     let s2 = Scratch::new("no-repo");
     let store = Arc::new(SqliteStore::open(&s2.0.join("k.db"), &s2.0.join("keys")).unwrap());
-    let api = KabanApi::new(store.clone(), Policy::empty(), store.signer())
-        .with_snapshot_provider(s2.codegraph_dir(), Arc::new(Tripwire::default()));
+    let api = KabanApi::new(store.clone(), Policy::empty(), store.signer());
     let no_repo = class_text(
         api.code_definition(definition(by_path("x.go")))
             .unwrap_err(),
@@ -2355,10 +2336,9 @@ fn error_classes_fixed() {
     let api_new = too_new_api(&s_new, &root_new);
     let s_trip = Scratch::new("classes-trip");
     let root_trip = s_trip.repo();
-    let trip = Arc::new(Tripwire::default());
-    let provider: Arc<dyn SnapshotProvider> = trip.clone();
-    let api_trip = api_without_provider(&s_trip, &root_trip)
-        .with_snapshot_provider(s_trip.codegraph_dir(), provider);
+    // no code view: a lookup that ran would answer `no_snapshot`, so any other class shows the
+    // check came first
+    let api_trip = api_without_provider(&s_trip, &root_trip);
     let handlers = handlers();
 
     // every offending input carries this marker; no error text may
@@ -2579,11 +2559,6 @@ fn error_classes_fixed() {
         .code_neighbours(neighbours(by_symbol(&valid_symbol), 1, &[canary.as_str()]))
         .unwrap_err();
     rejected(&e, "edge_types", &canary, "code_neighbours");
-    assert_eq!(
-        trip.0.load(Ordering::SeqCst),
-        0,
-        "the provider (and so the reader) was never consulted"
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3439,12 +3414,12 @@ fn tool_code_neighbours_golden_go_drivers() {
     );
 }
 
-/// G1-F12 traversal bounds: a hub with 201 implementers is cut at 200 edges per hub and flagged;
-/// the list limit then cuts the nodes after the start (default 50, max 200).
+/// G1-F12 traversal bounds: a hub with 1501 implementers is cut at 1500 edges per hub and
+/// flagged; the list limit then cuts the nodes after the start (default 50, max 1500).
 #[test]
 fn neighbours_bounded_per_hub_and_by_limit() {
     let s = Scratch::new("neighbours-bounded");
-    let synth = implementers_snapshot(201);
+    let synth = implementers_snapshot(1501);
     let api = synth_api(&s, &synth);
     let iface = "scip-go gomod example.com/synth . `example.com/synth/pkg`/Iface#";
     let r = api
@@ -3453,14 +3428,14 @@ fn neighbours_bounded_per_hub_and_by_limit() {
             depth: 1,
             edge_types: vec!["IMPLEMENTS".to_owned()],
             include_locals: false,
-            limit: Some(200),
+            limit: Some(1500),
             current_path: None,
             include_snippets: false,
         })
         .unwrap();
     assert_eq!(
         (r.nodes.len(), r.edges.len(), r.truncated),
-        (201, 200, true)
+        (1501, 1500, true)
     );
     assert_eq!(r.nodes[0].name, "Iface");
     assert!(
@@ -3472,7 +3447,7 @@ fn neighbours_bounded_per_hub_and_by_limit() {
         .code_neighbours(neighbours(by_symbol(iface), 1, &["IMPLEMENTS"]))
         .unwrap();
     assert_eq!((d.nodes.len(), d.edges.len(), d.truncated), (51, 50, true));
-    // a request above the maximum is the maximum
+    // a request within the maximum below the hub's degree
     let big = api
         .code_neighbours(CodeNeighboursRequest {
             target: by_symbol(iface),
@@ -3484,7 +3459,7 @@ fn neighbours_bounded_per_hub_and_by_limit() {
             include_snippets: false,
         })
         .unwrap();
-    assert_eq!(big.nodes.len(), 201);
+    assert_eq!((big.nodes.len(), big.truncated), (1001, true));
 }
 
 /// G1-F12: a depth outside `1..=3` is the selector class with no number in the text; an unknown
@@ -3762,7 +3737,7 @@ fn references_sorted_before_truncation() {
         (1, true, vec!["F059".to_owned()])
     );
     assert_eq!(one.by_enclosing[0].sites[0].site.start_line, 12);
-    // a limit above the maximum is the maximum, `0` is the default
+    // `0` is the default
     let zero = api
         .code_references(CodeReferencesRequest {
             target: by_symbol(sym),
@@ -3793,7 +3768,7 @@ fn tested_snapshot(n: usize) -> Synth {
 }
 
 /// RV-7 and G1-F12 on `code_tests_for`: links are ordered by `(path, ref)` before the cut; the
-/// default limit is 50, `0` is the default, a request above 200 is 200.
+/// default limit is 50, `0` is the default, a request within the maximum is honoured.
 #[test]
 fn tests_for_limits() {
     let s = Scratch::new("tests-for-limits");
@@ -4456,15 +4431,15 @@ fn ranking_top_result_beyond_first_page() {
 
 /// [red] G1-F16 / RS-12: `current_path` is checked by the repository-relative path rule before
 /// any lookup: a parent component, an absolute path or an empty path is `selector_invalid` (the
-/// fixed sentence, no echo) from every handler and the provider is never consulted; a canary is
-/// `Rejected` by the gate, as before; a valid path proceeds to the provider.
+/// fixed sentence, no echo) from every handler before the code view is read; a canary is
+/// `Rejected` by the gate, as before; a valid path proceeds to the lookup.
 #[test]
 fn current_path_validated_before_lookup() {
     let s = Scratch::new("current-path");
     let root = s.repo();
-    let trip = Arc::new(Tripwire::default());
-    let provider: Arc<dyn SnapshotProvider> = trip.clone();
-    let api = api_without_provider(&s, &root).with_snapshot_provider(s.codegraph_dir(), provider);
+    // no code view: a lookup that ran would answer `no_snapshot`, so any other class shows the
+    // check came first
+    let api = api_without_provider(&s, &root);
     let m = "Zq8v";
     let bad = [
         format!("../{m}.go"),
@@ -4493,21 +4468,15 @@ fn current_path_validated_before_lookup() {
         rejected(&err, "current_path", &canary, h.name);
     }
     assert_eq!(texts.len(), 1, "one fixed sentence: {texts:?}");
-    assert_eq!(
-        trip.0.load(Ordering::SeqCst),
-        0,
-        "the provider (and so the reader) was never consulted"
-    );
-    // a valid path passes the rule: the lookup proceeds to the provider (which has nothing)
-    for (i, h) in handlers.iter().enumerate() {
+    // a valid path passes the rule: the lookup proceeds to the code view (there is none)
+    for h in &handlers {
         let err = (h.call)(
             &api,
             by_symbol(&valid_symbol),
             Some("drivers/postgres.go".to_owned()),
         )
-        .expect_err("no snapshot behind the tripwire");
+        .expect_err("no code view");
         class_text(err, "no_snapshot");
-        assert_eq!(trip.0.load(Ordering::SeqCst), i + 1, "{}", h.name);
     }
 }
 

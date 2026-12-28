@@ -20,13 +20,12 @@ use crate::types::{
     CatalogStatus, CatalogVerify, CompactReport, ReceiptIdentities, ReindexReport, ReindexTarget,
     WriteReceipt,
 };
-use kaban_codegraph::SnapshotProvider;
 use kaban_core::config::EngineConfig;
 use kaban_core::{
     Actor, CommitSha, Durability, GraphStore, NodeId, RuleSet, StoreError, WorkspaceId, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 const MAX_PROPS_BYTES: usize = 16 * 1024;
@@ -117,14 +116,6 @@ pub struct KabanApi {
     /// shipped files only until the binary hands over the one it loads at startup
     /// ([`Self::with_registry`]); shared by every clone of the service.
     pub(crate) registry: Arc<OntologyRegistry>,
-    /// `<KABAN_HOME>/codegraph/<repo-id>`, the one directory the code side reads snapshots
-    /// from (stage1-spec G1-F8, G1-S7; stage1-plan CG5.2): set by `kaban serve` together with
-    /// the provider, `None` in every other process (hooks, tests without a code graph).
-    pub(crate) codegraph_dir: Option<PathBuf>,
-    /// The snapshot resolver the engine's adapter (`snapshot.rs`, E2.6) calls with
-    /// `ApiConfig.repo` as the join identity (cg-join-v1 §4, SD-5); `None` means every
-    /// `code_*` call reports `no_snapshot`. Shared by every clone of the service.
-    pub(crate) snapshot_provider: Option<Arc<dyn SnapshotProvider>>,
     /// The per-process head state of the code side (`code/head.rs`, CG7.1): the cached
     /// `HeadInput` (the ancestors of the last seen sha; `rev-parse HEAD` runs every call).
     /// Shared by every clone of the service.
@@ -186,8 +177,6 @@ impl KabanApi {
             git: crate::git::GitRunner::default(),
             enrichers: Vec::new(),
             registry: Arc::new(OntologyRegistry::shipped_default()),
-            codegraph_dir: None,
-            snapshot_provider: None,
             head: Arc::new(crate::code::HeadSource::default()),
             catalog: None,
             durability: Durability::Normal,
@@ -289,20 +278,6 @@ impl KabanApi {
         })
     }
 
-    /// The same service resolving code-graph snapshots through `provider` over
-    /// `codegraph_dir` (`kaban serve` after it derived `<repo-id>`; tests inject their own
-    /// provider). Nothing is opened here.
-    #[must_use]
-    pub fn with_snapshot_provider(
-        mut self,
-        codegraph_dir: PathBuf,
-        provider: Arc<dyn SnapshotProvider>,
-    ) -> Self {
-        self.codegraph_dir = Some(codegraph_dir);
-        self.snapshot_provider = Some(provider);
-        self
-    }
-
     /// The same service with its code-side head pinned to `commit` (40 lowercase hex, no
     /// ancestors): `resolve_current` hands the provider this head and never runs git
     /// (stage1-plan CG7.3: a bench or test with no repository; `kaban serve` never pins).
@@ -383,16 +358,6 @@ impl KabanApi {
     /// The engine configuration this process runs under (engine-spec §15.1).
     pub fn engine(&self) -> &EngineConfig {
         &self.config.engine
-    }
-
-    /// The code-graph snapshot resolver, when `serve` wired one (cg-join-v1 §4).
-    pub fn snapshot_provider(&self) -> Option<&Arc<dyn SnapshotProvider>> {
-        self.snapshot_provider.as_ref()
-    }
-
-    /// `<KABAN_HOME>/codegraph/<repo-id>` of this process, when `serve` derived one.
-    pub fn codegraph_dir(&self) -> Option<&Path> {
-        self.codegraph_dir.as_deref()
     }
 
     /// Workspace filter for a read: the request's explicit workspace, `None` (no filter) for

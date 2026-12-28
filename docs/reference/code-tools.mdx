@@ -44,7 +44,7 @@ Each candidate row carries `label`, `name`, `path` (`null` for an external node)
 | Field | Tools | Meaning |
 | --- | --- | --- |
 | `target` | all | the selector above |
-| `limit` | the list tools, `code_neighbours` | default 50, max 200; `truncated: true` says more existed. `code_references` counts sites, `code_neighbours` nodes after the start |
+| `limit` | the list tools, `code_neighbours` | default 50, max 1500, a larger limit is refused; `truncated: true` says more existed. `code_references` counts sites, `code_neighbours` nodes after the start |
 | `current_path` | all | the caller's current file, repository-relative; results are ranked by path distance from it (`distance` on every card) |
 | `include_snippets` | the list tools, `code_neighbours` | include each card's source snippet (`code_definition` and `code_context` always carry it) |
 | `include_external` | `code_implementers` | also list implementers defined outside the repository |
@@ -72,7 +72,7 @@ Then, per tool:
 | `code_members`, `code_implementers` | `count`, `results` (cards), `truncated`, `ranking` (`full` or `partial`), `follow_ups` |
 | `code_references` | `count` (sites over every group), `by_enclosing[]` of `{enclosing: card, sites[]: {site: range, path, roles[]}}` grouped by the enclosing symbol (or the file node when a site has none), `truncated`, `follow_ups` |
 | `code_tests_for` | `tests[]` of `{test: card, how: "direct" \| "via" \| "textual", via, matched_by: "reference" \| "naming", heuristic}`: `direct` tests reference the target; `via` tests reference a function that references the target (`via` names that function; at most 50 intermediates); `textual` tests only mention the target's name words in their path or signature and are consulted only when the graph has nothing (`heuristic: true`, may be wrong by construction). Added 2026-10-26 (TESTS-1). `truncated`, `follow_ups` |
-| `code_neighbours` | `nodes[]` (the start first, then by depth and ref), `edges[]` of `{from, type, to}` kept when both ends survive the cut, `truncated` (the limit, or the 200-per-hub and 500-total traversal bounds), `locals_hidden` (edges to document-local symbols left out; 0 with `include_locals`) |
+| `code_neighbours` | `nodes[]` (the start first, then by depth and ref), `edges[]` of `{from, type, to}` kept when both ends survive the cut, `truncated` (the limit, or the 1500-per-hub and 1500-total traversal bounds), `locals_hidden` (edges to document-local symbols left out; 0 with `include_locals`) |
 | `code_context` | `definition`, `callers` and `callees` (up to 3 each over `REFERENCES` edges, `approximate: true` because no call graph is derived), `tests` (up to 3 links), `last_change` (`commit`, `author_date`, `summary` of the last commit touching the file; `null` when git is slow or the file unknown), `follow_ups` |
 
 `follow_ups` is empty in this release. A card (`CodeNode`) carries `kind`, `label`,

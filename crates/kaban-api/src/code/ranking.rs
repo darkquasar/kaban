@@ -8,6 +8,7 @@
 use kaban_codegraph::{Limits, check_repo_relative_path};
 
 use super::{CodeError, CodeNode, TestLink};
+use crate::error::ApiError;
 
 /// What the ranking reads: the caller's `current_path`, gated by the handler and checked here
 /// by the repository-relative path rule ([`RankInputs::checked`]) before any lookup.
@@ -107,8 +108,24 @@ impl Ranked for TestLink {
     }
 }
 
-/// The effective list limit: `None` or `0` is the default, anything above the maximum is the
-/// maximum (`Limits::DEFAULT`, G1-F12).
+/// The refusal of a list limit above the maximum.
+pub(crate) const LIMIT_INVALID: &str = "limit must be at most 1500";
+
+/// Refuse a list limit above the maximum (`Limits::DEFAULT`), by name: a request is answered
+/// at the limit it asked for or not at all.
+///
+/// # Errors
+/// [`ApiError::Invalid`].
+pub(crate) fn check_limit(limit: Option<usize>) -> Result<(), ApiError> {
+    if limit.is_some_and(|n| n > Limits::DEFAULT.max) {
+        return Err(ApiError::Invalid(LIMIT_INVALID.to_owned()));
+    }
+    Ok(())
+}
+
+/// The effective list limit: `None` or `0` is the default, else the limit itself (a limit
+/// above the maximum was refused by [`check_limit`]; it is held to the maximum here all the
+/// same).
 pub(crate) fn effective_limit(limit: Option<usize>) -> usize {
     let limits = Limits::DEFAULT;
     match limit {
