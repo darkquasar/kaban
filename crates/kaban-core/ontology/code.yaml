@@ -33,7 +33,8 @@ kinds:
     props_schema: {type: object}
     columns:
       - {name: key, ty: text, indexed: true}
-      - {name: name, ty: text}
+      - {name: name, ty: text, indexed: true}
+      - {name: label, ty: text}
       - {name: path, ty: text}
       - {name: first_seen, ty: text}
 rels:
