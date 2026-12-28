@@ -35,8 +35,8 @@ const REV_LIST_MAX: &str = "--max-count=200";
 pub(crate) struct HeadSource {
     cache: HeadCache,
     /// A head fixed when the service was built (`KabanApi::with_pinned_head`, stage1-plan
-    /// CG7.3: the bench harness over a `FixedSnapshot` with no repository and no git); returned
-    /// before git is consulted. `kaban serve` never pins.
+    /// CG7.3: a bench or test with no repository and no git); returned before git is
+    /// consulted. `kaban serve` never pins.
     pinned: Option<Arc<HeadInput>>,
 }
 

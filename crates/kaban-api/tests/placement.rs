@@ -8,7 +8,8 @@
 //!   `create table`, ...), a `rusqlite` path or the concrete store's name `SqliteStore`, and
 //!   none names the attached code-graph schema (`cg.symbols`, `cg.files`, `cg.edges`: the
 //!   gazetteer reads symbols through `GraphStore::snapshot_symbols`, SO-10). The composition
-//!   root (`crates/kaban`, the binary that opens the store and the bench) and the store crate
+//!   roots (`crates/kaban`, the binary that opens the store and the bench, and
+//!   `crates/kaban-index`, the indexer that opens it for `index --db`) and the store crate
 //!   itself are the named exceptions for `SqliteStore` ([`COMPOSITION_EXCEPTIONS`]); the scan
 //!   covers every other workspace crate's production sources for it.
 //! * Direct crate edges (`cargo metadata --no-deps`, the declared dependencies): no
@@ -68,10 +69,11 @@ const SQL_SHAPES: [(&str, &str); 9] = [
 const CONCRETE_STORE: [&str; 1] = ["SqliteStore"];
 
 /// The crates allowed to name [`CONCRETE_STORE`] in production code: the store crate that
-/// defines it and the composition root that opens it (the binary's `main`, its CLI commands,
-/// the MCP server, the lease keeper and the bench; the owner boundary item of the E2-end
-/// review, kept explicit here rather than silently outside the scan).
-const COMPOSITION_EXCEPTIONS: [&str; 2] = ["kaban-store-sqlite", "kaban"];
+/// defines it and the composition roots that open it (the binary's `main`, its CLI commands,
+/// the MCP server, the lease keeper and the bench; the indexer binary, which opens the
+/// project store for `index --db`; the owner boundary item of the E2-end review, kept
+/// explicit here rather than silently outside the scan).
+const COMPOSITION_EXCEPTIONS: [&str; 3] = ["kaban-store-sqlite", "kaban", "kaban-index"];
 
 /// The attached code-graph schema's qualified names (SO-10): the store's own SQL names them,
 /// nothing above the seam may.

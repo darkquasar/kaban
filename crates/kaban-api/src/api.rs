@@ -239,8 +239,8 @@ impl KabanApi {
     }
 
     /// The same service resolving code-graph snapshots through `provider` over
-    /// `codegraph_dir` (`kaban serve` after it derived `<repo-id>`; tests inject
-    /// `kaban_codegraph::testing::FixedSnapshot`). Nothing is opened here.
+    /// `codegraph_dir` (`kaban serve` after it derived `<repo-id>`; tests inject their own
+    /// provider). Nothing is opened here.
     #[must_use]
     pub fn with_snapshot_provider(
         mut self,
@@ -254,7 +254,7 @@ impl KabanApi {
 
     /// The same service with its code-side head pinned to `commit` (40 lowercase hex, no
     /// ancestors): `resolve_current` hands the provider this head and never runs git
-    /// (stage1-plan CG7.3: the bench harness over a `FixedSnapshot`; `kaban serve` never pins).
+    /// (stage1-plan CG7.3: a bench or test with no repository; `kaban serve` never pins).
     /// Set before the service is cloned, like the provider.
     #[must_use]
     pub fn with_pinned_head(mut self, commit: &str) -> Self {
