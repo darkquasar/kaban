@@ -28,7 +28,8 @@ use crate::error::ApiError;
 use crate::git::{self, GitError};
 use kaban_codegraph::reader::TestsTarget;
 use kaban_codegraph::{
-    CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, check_repo_relative_path,
+    CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, ReadError,
+    check_repo_relative_path,
 };
 use tracing::field::Empty;
 
@@ -182,8 +183,8 @@ fn git_class(e: &GitError) -> &'static str {
 
 /// The two `REFERENCES` legs of `row` from one depth-1 neighbourhood: callers are the nodes at
 /// `from` of an edge into the row, callees the nodes at `to` of an edge out of it; each leg is
-/// ranked by `inputs` and cut to [`LEG_LIMIT`]. The traversal's own `truncated` is not
-/// surfaced (the cut to 3 says less than the whole either way).
+/// ranked by `inputs` and cut to [`LEG_LIMIT`]. A neighbourhood a traversal bound cut is
+/// refused before ranking (RV-7): a closer caller could be among the edges left out.
 fn legs(
     reader: &dyn CodeGraphReader,
     row: &NodeRow,
@@ -193,6 +194,9 @@ fn legs(
     let graph = reader
         .neighbours_with(&row.id, depth, &[EdgeType::References], false)
         .map_err(CodeError::from)?;
+    if graph.truncated {
+        return Err(ReadError::OutOfRange { argument: "rows" }.into());
+    }
     let by_ref: BTreeMap<&str, &NodeRow> =
         graph.nodes.iter().map(|n| (n.r#ref.as_str(), n)).collect();
     let mut inbound = Vec::new();

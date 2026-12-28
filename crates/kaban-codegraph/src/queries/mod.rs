@@ -82,6 +82,10 @@ pub struct SqliteCodeReader {
     store: Arc<dyn GraphStore>,
     view: ViewName,
     meta: Meta,
+    /// The meta's schema major version, validated once at [`SqliteCodeReader::at`].
+    schema_version: u32,
+    /// The meta's isolation tier, validated once at [`SqliteCodeReader::at`].
+    isolation_tier: IsolationTier,
 }
 
 impl std::fmt::Debug for SqliteCodeReader {
@@ -97,19 +101,35 @@ impl SqliteCodeReader {
     ///
     /// # Errors
     /// [`ReadError::Unavailable`] when the view is not live; [`ReadError::TooNew`] when its
-    /// meta names a newer schema; [`ReadError::Malformed`] for an unreadable schema version;
-    /// [`ReadError::Store`] otherwise (an older fact format among them).
+    /// meta names a newer schema; [`ReadError::Malformed`] for a schema version that is not
+    /// dot-separated digits (`schema_version`) or an isolation tier outside its closed set
+    /// (`isolation`); [`ReadError::Store`] otherwise (an older fact format among them).
     pub fn at(store: Arc<dyn GraphStore>, view: ViewName) -> Result<Self, ReadError> {
         let mut reader = Self {
             store,
             view,
             meta: Meta::new(),
+            schema_version: SCHEMA_VERSION,
+            isolation_tier: IsolationTier::None,
         };
         let rows = reader.run(nodes::META, Vec::new())?;
         if let Some(SqlValue::Text(json)) = rows.rows.first().and_then(|row| row.first()) {
             reader.meta = parse_meta(json)?;
         }
-        if reader.schema_version()? > SCHEMA_VERSION {
+        if let Some(version) = reader.meta.get("schema_version") {
+            reader.schema_version = schema_major(version)?;
+        }
+        reader.isolation_tier = match reader.meta.get("isolation").map(String::as_str) {
+            None | Some("none") => IsolationTier::None,
+            Some("namespaces") => IsolationTier::Namespaces,
+            Some("container") => IsolationTier::Container,
+            Some(_) => {
+                return Err(ReadError::Malformed {
+                    column: "isolation",
+                });
+            }
+        };
+        if reader.schema_version > SCHEMA_VERSION {
             return Err(ReadError::TooNew);
         }
         Ok(reader)
@@ -125,38 +145,20 @@ impl SqliteCodeReader {
     }
 
     /// The view's identity for a response: its commit, `exact` as the caller says, and the
-    /// meta fields (an absent isolation reads as `none`).
+    /// validated meta fields (an absent isolation reads as `none`).
     #[must_use]
     pub fn snapshot_ref(&self, exact: bool) -> SnapshotRef {
         let commit = match &self.view {
             ViewName::Code(sha) => sha.to_string(),
             other => other.to_string(),
         };
-        let isolation_tier = match self.meta.get("isolation").map(String::as_str) {
-            Some("namespaces") => IsolationTier::Namespaces,
-            Some("container") => IsolationTier::Container,
-            _ => IsolationTier::None,
-        };
         SnapshotRef {
             commit,
             exact,
-            isolation_tier,
-            schema_version: self.schema_version().unwrap_or(SCHEMA_VERSION),
+            isolation_tier: self.isolation_tier,
+            schema_version: self.schema_version,
             policy_version: self.meta.get("policy_version").cloned().unwrap_or_default(),
         }
-    }
-
-    fn schema_version(&self) -> Result<u32, ReadError> {
-        self.meta
-            .get("schema_version")
-            .map_or(Ok(SCHEMA_VERSION), |v| {
-                v.split('.')
-                    .next()
-                    .and_then(|major| major.parse().ok())
-                    .ok_or(ReadError::Malformed {
-                        column: "schema_version",
-                    })
-            })
     }
 
     /// One statement at the view, at most [`PAGE_ROWS`] rows.
@@ -236,6 +238,25 @@ fn query(
         }
         other => ReadError::Store(other),
     })
+}
+
+/// The major of a schema version: dot-separated runs of ASCII digits (`1`, `1.2`), anything
+/// else (`1.bad`, `2.`, an overflowing major) [`ReadError::Malformed`] (`schema_version`).
+fn schema_major(version: &str) -> Result<u32, ReadError> {
+    let malformed = ReadError::Malformed {
+        column: "schema_version",
+    };
+    if !version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(malformed);
+    }
+    version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .ok_or(malformed)
 }
 
 /// The meta object's fields as text: a JSON string as itself, any other value as its JSON.
