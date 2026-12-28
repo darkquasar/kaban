@@ -1,5 +1,5 @@
-//! Goldens, the §8.2 row-level expectations through the CG2.3 queries, and the writer half of
-//! the canary sweep (stage1-spec §8.2, §8.3 step 7, G1-F1 verify; stage1-plan CG3.4,
+//! Goldens, the §8.2 expectations through the reader at an imported code view, and the writer
+//! half of the canary sweep (stage1-spec §8.2, §8.3 step 7, G1-F1 verify; stage1-plan CG3.4,
 //! `focused-postcheck` with the golden review rule: the goldens were written from the first run
 //! by `regen_goldens` and reviewed against §8.2 in the GM3 report; a mismatch with §8.2 is a
 //! spec correction request, never a golden edit).
@@ -10,10 +10,16 @@ mod common;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use kaban_codegraph::EdgeType;
+use kaban_codegraph::{CodeGraphReader, Depth, EdgeType, Limits, NodeRow, SqliteCodeReader};
+use kaban_core::{
+    Actor, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, IngestStore, ViewName,
+    WorkspaceId, WriteBatch, WriteCtx,
+};
 use kaban_index::admit_index;
 use kaban_index::writer::Rows;
+use kaban_store_sqlite::SqliteStore;
 
 const GO: &str = "scip:scip-go gomod example.com/drivers 730da842221a844e8c2c82891dda9094f6428858 `example.com/drivers/drivers`/";
 const GO_SQLITE: &str = "scip:scip-go gomod example.com/drivers 730da842221a844e8c2c82891dda9094f6428858 `example.com/drivers/sqlite`/";
@@ -208,51 +214,54 @@ fn regen_goldens() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// §8.2 at the row level, through the CG2.3 queries
+// §8.2 through the reader at an imported code view (spec 11 T17)
 
-/// The rows with a `ty` edge into the row whose ref is `r`, non-external ones only, ordered
-/// by path then ref.
-fn sources_into(rows: &Rows, r: &str, ty: EdgeType) -> Vec<String> {
-    let dst = common::node(rows, r).unwrap().id;
-    let path_of = |s: &kaban_index::writer::SymbolRow| {
-        let f = rows.files().iter().find(|f| Some(f.id) == s.file_id);
-        f.map(|f| f.path.clone())
-    };
-    let mut found: Vec<(Option<String>, String)> = rows
-        .edges()
-        .iter()
-        .filter(|e| e.dst == dst && e.r#type == ty)
-        .filter_map(|e| rows.symbols().iter().find(|s| s.id == e.src))
-        .filter(|s| !s.external)
-        .map(|s| (path_of(s), s.r#ref.clone()))
-        .collect();
-    found.sort();
-    found.into_iter().map(|(_, r)| r).collect()
+/// The reader at the code view of `input`, imported into a fresh project database in `s`.
+fn reader_at(s: &common::Scratch, input: CodeLayerInput) -> SqliteCodeReader {
+    let store = SqliteStore::open(&s.path().join("kaban.db"), &s.path().join("keys")).unwrap();
+    let view = ViewName::Code(input.commit.clone());
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(input);
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
+    SqliteCodeReader::at(Arc::new(store), view).unwrap()
 }
 
-/// The `CONTAINS` children of the row whose ref is `r`, with a label in `labels` (any when
-/// empty), sorted by ref.
-fn members<'r>(
-    rows: &'r Rows,
-    r: &str,
-    labels: &[&str],
-) -> Vec<&'r kaban_index::writer::SymbolRow> {
-    let src = common::node(rows, r).unwrap().id;
-    let mut found: Vec<_> = rows
-        .edges()
-        .iter()
-        .filter(|e| e.src == src && e.r#type == EdgeType::Contains)
-        .filter_map(|e| rows.symbols().iter().find(|s| s.id == e.dst))
-        .filter(|s| labels.is_empty() || labels.contains(&s.label.as_str()))
-        .collect();
-    found.sort_by(|x, y| x.r#ref.cmp(&y.r#ref));
-    found
+/// The reader at `fixture`'s commit with `rows` imported as a base layer.
+fn imported(s: &common::Scratch, rows: &Rows, fixture: &str) -> SqliteCodeReader {
+    let commit = CommitSha::parse(&commit_of(fixture)).unwrap();
+    let input = rows.code_layer("drivers", &commit, None, 1_700_000_000_000, Vec::new());
+    reader_at(s, input)
 }
 
-fn refs(rows: &[&kaban_index::writer::SymbolRow]) -> Vec<String> {
+/// The node whose ref is `r` at the reader's view.
+fn node(reader: &SqliteCodeReader, r: &str) -> NodeRow {
+    reader.node(r).unwrap().unwrap_or_else(|| panic!("{r}"))
+}
+
+fn refs(rows: &[NodeRow]) -> Vec<String> {
     rows.iter().map(|r| r.r#ref.clone()).collect()
 }
 
+/// The non-external sources of the `IMPLEMENTS_MEMBER` edges into the node whose ref is `r`
+/// (one step of `neighbours_with` over that type).
+fn implementing_members(reader: &SqliteCodeReader, r: &str) -> Vec<String> {
+    let start = node(reader, r);
+    let depth = Depth::new(1, &Limits::DEFAULT).unwrap();
+    let graph = reader
+        .neighbours_with(&start.id, depth, &[EdgeType::ImplementsMember], false)
+        .unwrap();
+    graph
+        .edges
+        .iter()
+        .filter(|e| e.to == r && e.r#type == EdgeType::ImplementsMember)
+        .filter(|e| graph.nodes.iter().any(|n| n.r#ref == e.from && !n.external))
+        .map(|e| e.from.clone())
+        .collect()
+}
+
+/// The producer rows labelled `label` and named `name` (the writer half, before an import).
 fn by_label_name<'r>(
     rows: &'r Rows,
     label: &str,
@@ -266,13 +275,15 @@ fn by_label_name<'r>(
 
 #[test]
 fn go_drivers_expected_rows_of_section_8_2() {
-    let snap = publish_go();
+    let s = common::Scratch::new();
+    let reader = imported(&s, &publish_go(), "go-drivers");
     // code_implementers({label: Interface, name: DatabaseDriver}), include_external: false
-    let iface = by_label_name(&snap, "Interface", "DatabaseDriver")
-        .pop()
-        .expect("one Interface named DatabaseDriver");
+    let ifaces = reader.by_label_name("Interface", "DatabaseDriver").unwrap();
+    let [iface] = ifaces.as_slice() else {
+        panic!("one Interface named DatabaseDriver: {ifaces:?}");
+    };
     assert_eq!(
-        sources_into(&snap, &iface.r#ref, EdgeType::Implements),
+        refs(&reader.implementers(&iface.id, false).unwrap()),
         vec![
             format!("{GO}MemDriver#"),
             format!("{GO}PostgresDriver#"),
@@ -282,20 +293,18 @@ fn go_drivers_expected_rows_of_section_8_2() {
         "4 rows ordered by path then ref; HttpDriver absent"
     );
     // code_members(PostgresDriver#, labels: [Method]): Open(). and Close(). (2 rows)
+    let pg = node(&reader, &format!("{GO}PostgresDriver#"));
     assert_eq!(
-        refs(&members(
-            &snap,
-            &format!("{GO}PostgresDriver#"),
-            &["Method"]
-        )),
+        refs(&reader.members(&pg.id, &["Method"]).unwrap()),
         vec![
             format!("{GO}PostgresDriver#Close()."),
             format!("{GO}PostgresDriver#Open().")
         ]
     );
     // code_members(Wrapped#): one row, the embedded field DatabaseDriver with label Field
-    let members = members(&snap, &format!("{GO}Wrapped#"), &[]);
-    assert_eq!(members.len(), 1);
+    let wrapped = node(&reader, &format!("{GO}Wrapped#"));
+    let members = reader.members(&wrapped.id, &[]).unwrap();
+    assert_eq!(members.len(), 1, "{members:?}");
     assert_eq!(members[0].label, "Field");
     assert_eq!(members[0].name, "DatabaseDriver");
     // IMPLEMENTS_MEMBER: Open and Close of PostgresDriver, MemDriver, sqlite.Driver towards the
@@ -303,7 +312,7 @@ fn go_drivers_expected_rows_of_section_8_2() {
     let mut member_edges = BTreeSet::new();
     for m in ["Open", "Close"] {
         let spec = format!("{GO}DatabaseDriver#{m}.");
-        member_edges.extend(sources_into(&snap, &spec, EdgeType::ImplementsMember));
+        member_edges.extend(implementing_members(&reader, &spec));
     }
     let expected: BTreeSet<String> = [
         format!("{GO}PostgresDriver#Open()."),
@@ -324,20 +333,27 @@ fn go_drivers_expected_rows_of_section_8_2() {
 
 #[test]
 fn ts_drivers_expected_rows_of_section_8_2() {
-    let snap = publish_ts();
+    let rows = publish_ts();
+    let s = common::Scratch::new();
+    let reader = imported(&s, &rows, "ts-drivers");
     // expected per §8.2: selection by {label: Interface, name: DatabaseDriver}; observed:
     // scip-typescript 0.4.0 emits UnspecifiedKind for every symbol, so the by-label lookup is
     // empty and the row is selected by key (spec correction requested)
-    assert_eq!(by_label_name(&snap, "Interface", "DatabaseDriver").len(), 0);
+    assert_eq!(
+        reader
+            .by_label_name("Interface", "DatabaseDriver")
+            .unwrap()
+            .len(),
+        0
+    );
     let key = "scip-typescript npm @example/drivers . src/`driver.ts`/DatabaseDriver#";
-    let iface = snap
-        .symbols()
-        .iter()
-        .find(|s| s.key.as_deref() == Some(key))
+    let iface = reader
+        .symbol_unique(key)
+        .unwrap()
         .expect("DatabaseDriver by key");
     assert_eq!(iface.label, "UnspecifiedKind");
     assert_eq!(
-        sources_into(&snap, &iface.r#ref, EdgeType::Implements),
+        refs(&reader.implementers(&iface.id, false).unwrap()),
         vec![
             format!("{TS}`mem.ts`/MemDriver#"),
             format!("{TS}`postgres.ts`/PostgresDriver#")
@@ -346,10 +362,10 @@ fn ts_drivers_expected_rows_of_section_8_2() {
     );
     // code_members(PostgresDriver#, labels: [Method]) expected open(). and close().; observed by
     // label: nothing (UnspecifiedKind); without the label filter: the two methods
-    let pg = format!("{TS}`postgres.ts`/PostgresDriver#");
-    assert_eq!(members(&snap, &pg, &["Method"]).len(), 0);
+    let pg = node(&reader, &format!("{TS}`postgres.ts`/PostgresDriver#"));
+    assert_eq!(reader.members(&pg.id, &["Method"]).unwrap().len(), 0);
     assert_eq!(
-        refs(&members(&snap, &pg, &[])),
+        refs(&reader.members(&pg.id, &[]).unwrap()),
         vec![
             format!("{TS}`postgres.ts`/PostgresDriver#close()."),
             format!("{TS}`postgres.ts`/PostgresDriver#open().")
@@ -360,11 +376,79 @@ fn ts_drivers_expected_rows_of_section_8_2() {
     let mut member_edges = BTreeSet::new();
     for m in ["open", "close"] {
         let spec = format!("{TS}`driver.ts`/DatabaseDriver#{m}().");
-        member_edges.extend(sources_into(&snap, &spec, EdgeType::ImplementsMember));
+        member_edges.extend(implementing_members(&reader, &spec));
     }
     assert_eq!(member_edges.len(), 4, "{member_edges:?}");
-    let meta = common::meta_map(&snap, &commit_of("ts-drivers"), &common::canary_policy());
+    let meta = common::meta_map(&rows, &commit_of("ts-drivers"), &common::canary_policy());
     assert!(meta["counts:label_from_descriptor"].parse::<u32>().unwrap() >= 10);
+}
+
+/// `nodes_in_enclosing_ranges` (T17 Q6) at an imported view: one statement per interval, the
+/// answers in input order. `m.go` holds `outer` (enclosing lines 0-20) around `inner` (5-10),
+/// `other` (30-40) and a local in `inner` (6-7).
+#[test]
+fn enclosing_ranges_answer_each_interval_in_input_order() {
+    let span = |sl: u32, el: u32| CodeRange {
+        sl,
+        sc: 0,
+        el,
+        ec: 1,
+    };
+    let node = |key: &str, kind: CodeKind, enclosing: Option<(u32, u32)>| CodeNode {
+        key: key.into(),
+        kind,
+        name: key.into(),
+        label: if kind == CodeKind::File {
+            "File"
+        } else {
+            "Function"
+        }
+        .into(),
+        path: Some("m.go".into()),
+        signature: None,
+        doc: None,
+        external: false,
+        file: (kind != CodeKind::File).then(|| "m.go".to_owned()),
+        def: enclosing.map(|(sl, _)| span(sl, sl)),
+        enclosing: enclosing.map(|(sl, el)| span(sl, el)),
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        raw: (kind != CodeKind::File).then(|| format!("raw {key}")),
+        language: None,
+        is_test: false,
+    };
+    let s = common::Scratch::new();
+    let reader = reader_at(
+        &s,
+        CodeLayerInput {
+            repo: "drivers".into(),
+            commit: CommitSha::parse(&common::commit(0x51)).unwrap(),
+            parent: None,
+            committed_at_ms: 1_700_000_000_000,
+            nodes: vec![
+                node("m.go", CodeKind::File, None),
+                node("outer", CodeKind::Symbol, Some((0, 20))),
+                node("inner", CodeKind::Symbol, Some((5, 10))),
+                node("other", CodeKind::Symbol, Some((30, 40))),
+                node("m.go:6:0", CodeKind::Local, Some((6, 7))),
+            ],
+            edges: Vec::new(),
+            meta: Vec::new(),
+        },
+    );
+    let file = reader.node("file:m.go").unwrap().expect("the file row");
+    let names = |ranges: &[(u32, u32)]| -> Vec<String> {
+        let rows = reader.nodes_in_enclosing_ranges(&file.id, ranges).unwrap();
+        rows.into_iter().map(|n| n.name).collect()
+    };
+    // a nested overlap drops its parent, no local; a node enclosing two intervals is listed
+    // for each; an inverted interval adds nothing
+    assert_eq!(
+        names(&[(8, 32), (0, 1), (7, 5), (6, 6)]),
+        ["inner", "other", "outer", "inner"]
+    );
+    assert_eq!(names(&[(50, 60)]), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -299,6 +299,20 @@ pub trait CodeGraphReader {
         ranges: &[(u32, u32)],
     ) -> Result<Vec<NodeRow>, ReadError>;
 
+    /// The innermost non-local nodes of `file` whose enclosing range touches each `(from, to)`
+    /// line interval (inclusive, 0-based; `from > to` matches nothing), under the same
+    /// half-open rule: per interval a node whose enclosing range holds another candidate's is
+    /// its parent and dropped (GIT-04). The intervals' answers are concatenated in input order,
+    /// each by `(path, ref)`, so a node enclosing two intervals appears once per interval.
+    ///
+    /// # Errors
+    /// [`ReadError`].
+    fn nodes_in_enclosing_ranges(
+        &self,
+        file: &RowId,
+        ranges: &[(u32, u32)],
+    ) -> Result<Vec<NodeRow>, ReadError>;
+
     /// `IMPLEMENTS` sources of `id`, external rows only when asked, by `(path, ref)`.
     ///
     /// # Errors
