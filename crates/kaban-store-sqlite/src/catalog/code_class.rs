@@ -377,7 +377,7 @@ impl CodeClass {
                 )?;
                 let chain = chain_ids(pin, tx, source)?;
                 let Some(graph) = graph else {
-                    let records = base_records(child);
+                    let records = base_records(child, &mut charged)?;
                     let report = report(input, &rids, None, |_, _| Ok(None), &budget)?;
                     return Ok((
                         ExtentClass::CodeBase,
@@ -386,7 +386,7 @@ impl CodeClass {
                         report,
                     ));
                 };
-                let records = diff(&graph, child, &budget)?;
+                let records = diff(&graph, child, &mut charged, &budget)?;
                 // a removed node's kind and key from its row (both fixed per row), a symbol's
                 // name and label from the parent view (a row holds only its latest ones)
                 let mut stmt = tx
@@ -1030,62 +1030,114 @@ fn resolve(
     Ok(Child { nodes, edges })
 }
 
-/// Every node, fact and edge of `child` added: a base's records (the facts moved, not copied).
-fn base_records(child: Child) -> Records {
+/// Every node, fact and edge of `child` added: a base's records (the facts moved, not copied),
+/// their vectors charged on `lease` as they grow.
+///
+/// # Errors
+/// The budget's refusal.
+fn base_records(child: Child, lease: &mut BudgetLease) -> Result<Records> {
     let mut r = Records::default();
     for n in child.nodes {
-        r.nodes.push(NodeOp {
-            node: n.node,
-            kind: OpKind::Add,
-        });
+        push(
+            &mut r.nodes,
+            NodeOp {
+                node: n.node,
+                kind: OpKind::Add,
+            },
+            lease,
+        )?;
         for (key, fact) in FACT_KEYS.iter().zip(n.facts) {
             if let Some(payload) = fact {
-                r.facts.push(FactOp {
-                    node: n.node,
-                    key: *key,
-                    kind: OpKind::Add,
-                    payload,
-                });
+                push(
+                    &mut r.facts,
+                    FactOp {
+                        node: n.node,
+                        key: *key,
+                        kind: OpKind::Add,
+                        payload,
+                    },
+                    lease,
+                )?;
             }
         }
     }
     for (&(src, rel, dst), &weight) in &child.edges {
-        r.edges.push(EdgeOp {
-            src,
-            rel,
-            dst,
-            kind: OpKind::Add,
-            attr: Attr { weight, ts: 0 },
-        });
+        push(
+            &mut r.edges,
+            EdgeOp {
+                src,
+                rel,
+                dst,
+                kind: OpKind::Add,
+                attr: Attr { weight, ts: 0 },
+            },
+            lease,
+        )?;
     }
-    r
+    Ok(r)
+}
+
+/// Push `item` onto `v`, first charging on `lease` the capacity a full `v` doubles by.
+///
+/// # Errors
+/// The budget's refusal.
+fn push<T>(v: &mut Vec<T>, item: T, lease: &mut BudgetLease) -> Result<()> {
+    if v.len() == v.capacity() {
+        let more = v.capacity().max(8);
+        charge(lease, (more * size_of::<T>()) as u64)?;
+        v.reserve_exact(more);
+    }
+    v.push(item);
+    Ok(())
 }
 
 /// The records that turn the parent's view into `child` (Wave 2 7.8, explicit removals): a
 /// vanished node is removed (its edges and facts go with it), a cleared fact and a vanished
 /// edge between surviving nodes are removed, a new or changed one is added; an edge whose
 /// weight is unchanged keeps the parent's attributes. A fact is moved out of `child`, not
-/// copied.
-fn diff(parent: &View<'_>, child: Child, budget: &QueryBudget) -> Result<Records> {
+/// copied. The records' vectors and the lookup tables are charged on `lease` first.
+///
+/// # Errors
+/// The budget's refusal; the parent view's errors.
+fn diff(
+    parent: &View<'_>,
+    child: Child,
+    lease: &mut BudgetLease,
+    budget: &QueryBudget,
+) -> Result<Records> {
     let mut r = Records::default();
+    charge(lease, table::<LocalId>(child.nodes.len()))?;
     let present: HashSet<LocalId> = child.nodes.iter().map(|n| n.node).collect();
     for n in parent.nodes(budget) {
         let n = n.map_err(graph_error)?;
         if !present.contains(&n) {
-            r.nodes.push(NodeOp {
-                node: n,
-                kind: OpKind::Remove,
-            });
+            push(
+                &mut r.nodes,
+                NodeOp {
+                    node: n,
+                    kind: OpKind::Remove,
+                },
+                lease,
+            )?;
         }
     }
+    // at most every child edge is kept
+    charge(
+        lease,
+        table::<((LocalId, RelId, LocalId), i64)>(child.edges.len()),
+    )?;
     let mut kept: HashMap<(LocalId, RelId, LocalId), i64> = HashMap::new();
     for n in child.nodes {
         let had = parent.contains(n.node);
         if !had {
-            r.nodes.push(NodeOp {
-                node: n.node,
-                kind: OpKind::Add,
-            });
+            push(
+                &mut r.nodes,
+                NodeOp {
+                    node: n.node,
+                    kind: OpKind::Add,
+                },
+                lease,
+            )?;
         }
         for (key, fact) in FACT_KEYS.iter().zip(n.facts) {
             let old = if had { parent.fact(n.node, *key) } else { None };
@@ -1095,12 +1147,16 @@ fn diff(parent: &View<'_>, child: Child, budget: &QueryBudget) -> Result<Records
                 (Some(_), None) => OpKind::Remove,
                 (None, None) => continue,
             };
-            r.facts.push(FactOp {
-                node: n.node,
-                key: *key,
-                kind,
-                payload: fact.unwrap_or_default(),
-            });
+            push(
+                &mut r.facts,
+                FactOp {
+                    node: n.node,
+                    key: *key,
+                    kind,
+                    payload: fact.unwrap_or_default(),
+                },
+                lease,
+            )?;
         }
         if !had {
             continue;
@@ -1114,25 +1170,33 @@ fn diff(parent: &View<'_>, child: Child, budget: &QueryBudget) -> Result<Records
             if child.edges.contains_key(&edge) {
                 kept.insert(edge, attr.weight);
             } else {
-                r.edges.push(EdgeOp {
-                    src: n.node,
-                    rel,
-                    dst,
-                    kind: OpKind::Remove,
-                    attr: Attr::default(),
-                });
+                push(
+                    &mut r.edges,
+                    EdgeOp {
+                        src: n.node,
+                        rel,
+                        dst,
+                        kind: OpKind::Remove,
+                        attr: Attr::default(),
+                    },
+                    lease,
+                )?;
             }
         }
     }
     for (&(src, rel, dst), &weight) in &child.edges {
         if kept.get(&(src, rel, dst)) != Some(&weight) {
-            r.edges.push(EdgeOp {
-                src,
-                rel,
-                dst,
-                kind: OpKind::Add,
-                attr: Attr { weight, ts: 0 },
-            });
+            push(
+                &mut r.edges,
+                EdgeOp {
+                    src,
+                    rel,
+                    dst,
+                    kind: OpKind::Add,
+                    attr: Attr { weight, ts: 0 },
+                },
+                lease,
+            )?;
         }
     }
     Ok(r)
