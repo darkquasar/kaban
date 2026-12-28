@@ -63,6 +63,7 @@ use kaban_core::{Result, StoreError};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::LazyLock;
 use zstd::bulk::{Compressor, Decompressor};
@@ -194,9 +195,25 @@ fn unframe_plain(payload: &[u8]) -> std::result::Result<Vec<u8>, CodecError> {
 }
 
 fn compress(plain: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut compressor = Compressor::with_prepared_dictionary(&ENCODER)?;
-    compressor.set_parameter(CParameter::ChecksumFlag(true))?;
-    compressor.compress(plain)
+    thread_local! {
+        // one compressor per thread: a fresh one per body allocates a whole zstd context
+        static COMPRESSOR: RefCell<Option<Compressor<'static>>> = const { RefCell::new(None) };
+    }
+    COMPRESSOR.with_borrow_mut(|slot| {
+        let compressor = if let Some(compressor) = slot {
+            compressor
+        } else {
+            let mut compressor = Compressor::with_prepared_dictionary(&ENCODER)?;
+            compressor.set_parameter(CParameter::ChecksumFlag(true))?;
+            slot.insert(compressor)
+        };
+        let frame = compressor.compress(plain);
+        // a failed compression drops its context rather than reuse it
+        if frame.is_err() {
+            *slot = None;
+        }
+        frame
+    })
 }
 
 /// The exact original bytes of a stored `BLOB` body, decoded as its tag says. A `BLOB` is
@@ -295,11 +312,12 @@ pub(crate) fn record(conn: &Connection) -> Result<()> {
 pub(crate) fn verify(conn: &Connection) -> Result<u32> {
     let version = recorded_version(conn)?;
     let meta = |key: &str| -> Result<Option<String>> {
-        conn.query_row("SELECT value FROM index_meta WHERE key = ?1", [key], |r| {
-            r.get(0)
-        })
-        .optional()
-        .sql()
+        // cached: every body writer reads both bindings, row after row of a batch
+        conn.prepare_cached("SELECT value FROM index_meta WHERE key = ?1")
+            .sql()?
+            .query_row([key], |r| r.get(0))
+            .optional()
+            .sql()
     };
     let codec = meta(CODEC_KEY)?.unwrap_or_default();
     let dictionary = meta(DICTIONARY_KEY)?.unwrap_or_default();

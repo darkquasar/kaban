@@ -229,9 +229,13 @@ impl SqliteStore {
             crate::catalog::code_class::json(budget, |out| serde_json::to_writer(out, props))?;
         let path_scope = serde_json::to_string(&n.path_scope)?;
         let hash = batch_content_hash(ws, id.as_str(), n, &props);
+        // prepared once per connection: a batch probes and inserts row after row
         let stored: Option<StoredNode> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT rid, content_hash, kind, lifecycle, workspace_id, dup_key, repo, store_scope FROM node WHERE id=?",
+            )
+            .sql()?
+            .query_row(
                 [id.as_str()],
                 |r| {
                     Ok(StoredNode {
@@ -284,9 +288,10 @@ impl SqliteStore {
                 let bodies = crate::body_codec::Writer::for_connection(conn)?;
                 // EN-E3: `store_scope`, `path_scope`, `dup_key` and `repo` are persisted on
                 // insert and update (before E2.2 the batch path dropped them)
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO node(id,kind,text,summary,tags,confidence,importance,lifecycle,store_scope,path_scope,dup_key,repo,created_at,updated_at,valid_from,session_id,agent_id,workspace_id,props,content_hash)
                      VALUES (?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?)",
+                ).sql()?.execute(
                     params![id.as_str(), stored_kind, bodies.stored(&n.text), n.summary, tags, n.confidence, n.importance, n.store_scope.as_str(), path_scope, n.dup_key, n.repo, now, now, n.valid_from, n.session_id, n.agent_id, ws, props, hash],
                 ).sql()?;
                 let rid = addressable_rid(conn)?;

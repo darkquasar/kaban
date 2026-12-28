@@ -145,12 +145,11 @@ pub const LATEST_SCHEMA_VERSION: u32 = 14;
 /// The `index_meta.schema_version` as recorded, 0 when the key is absent (a fresh or spike
 /// database): the cheap read of code that behaves by version on a live connection.
 pub(crate) fn recorded_version(conn: &Connection) -> Result<u32> {
+    // cached: every body writer reads it, row after row of a batch
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM index_meta WHERE key='schema_version'",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value FROM index_meta WHERE key='schema_version'")
+        .sql()?
+        .query_row([], |r| r.get(0))
         .optional()
         .sql()?;
     Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
