@@ -2,7 +2,7 @@
 //! the hub's incident edges of the asked relations with each far node's row.
 //!
 //! ```text
-//!   frontier hub ==> TOUCHING (expand both, 1 step) ==> locals hidden, (far ref, type) order,
+//!   frontier hub ==> TOUCHING (code_edges) ==> locals hidden, (far ref, type) order,
 //!                    per-hub bound ==> distinct (src, type, dst) edges, total bound ==> next hub
 //! ```
 
@@ -17,12 +17,12 @@ use crate::error::ReadError;
 use crate::limits::{Depth, Limits};
 use crate::reader::{NeighbourEdge, NeighbourGraph, NodeRow, RowId};
 
-/// Every edge of the relations `?3` (comma-separated stored names) with the node `?2` at one end:
-/// the far node's row, then the edge's source and relation.
+/// Every edge of the relations `?3` (comma-separated stored names) with the node `?2` at one end,
+/// complete (`code_edges` has no cap, Q5): the far node's row, then the edge's source and
+/// relation.
 pub const TOUCHING: &str = node_rows!(
-    "SELECT CASE WHEN e.from_id = ?2 THEN e.id ELSE e.from_id END AS id, \
-     e.from_id AS from_id, e.rel AS rel FROM expand(?2, ?3, 1, 1500, 'both') AS e \
-     WHERE e.kind = 'edge' AND (e.from_id = ?2 OR e.id = ?2)",
+    "SELECT CASE WHEN e.from_id = ?2 THEN e.to_id ELSE e.from_id END AS id, \
+     e.from_id AS from_id, e.rel AS rel FROM code_edges(?2, ?3) AS e",
     "TRUE",
     ", src.from_id, src.rel"
 );
@@ -34,7 +34,7 @@ struct Touch {
     outgoing: bool,
 }
 
-/// The edges touching `hub` and whether `expand`'s cap cut them.
+/// The edges touching `hub`, all of them (the flag is the paging's own: never set by a cap).
 fn touching(
     reader: &SqliteCodeReader,
     hub: &RowId,

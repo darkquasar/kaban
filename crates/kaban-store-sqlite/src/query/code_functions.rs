@@ -18,8 +18,14 @@
 //!   code_occurrences_in_file(path)
 //!                            => each occurrence in the file: node, range, roles, enclosing node
 //!   code_snippet(id)         => one row: the node's snippet, none without one
-//!   code_meta()              => one row: the view's meta as a JSON object (Q4), none if absent
+//!   code_meta()              => one row: the view's meta as a JSON object (Q4) and the view's
+//!                               generation (its newest extent's id), none if absent
+//!   code_edges(n, rels)      => every edge of `rels` with `n` at one end: from, rel, to; the
+//!                               complete incident edges a hub's walk ranks (T17 Q5), no cap
 //! ```
+//!
+//! `code_edges` runs on the graph engine beside `expand` (its relations are checked there);
+//! its rows come from [`incident`].
 //!
 //! A path names the file row of the workspace that imported the view (`view_info`), and every
 //! row's allocation is charged on the statement's budget before it grows. Lines are 0-based as stored and
@@ -28,7 +34,7 @@
 
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{CodeKind, CodeRange, Result, ViewName};
-use kaban_index_graph::{LocalId, View};
+use kaban_index_graph::{Direction, LocalId, RelSelection, View};
 use kaban_vtab::{Arg, ColumnDef, ColumnKind, Value};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -125,8 +131,23 @@ pub(super) const OCCURRENCE_WIDTH: usize = 7;
 pub(super) const CODE_SNIPPET: &[ColumnDef] =
     &[column("snippet", Text, false), column("n", Text, true)];
 
-/// `code_meta()`.
-pub(super) const CODE_META: &[ColumnDef] = &[column("meta", Text, false)];
+/// `code_meta()`: the meta, then the view's generation (a purge or a fold replaces the view's
+/// extents, so the id changes; an extent id is never reused).
+pub(super) const CODE_META: &[ColumnDef] = &[
+    column("meta", Text, false),
+    column("generation", Integer, false),
+];
+
+/// `code_edges(n, rels)`: an edge's source, relation and target, then the arguments.
+pub(super) const CODE_EDGES: &[ColumnDef] = &[
+    column("from_id", Text, false),
+    column("rel", Text, false),
+    column("to_id", Text, false),
+    column("n", Text, true),
+    column("rels", Text, true),
+];
+/// The cells of one edge row.
+pub(super) const EDGE_WIDTH: usize = 3;
 
 /// Whether `name` is a code function.
 pub(super) fn is_code(name: &str) -> bool {
@@ -287,6 +308,39 @@ pub(super) fn rows<'v>(
         }
         _ => Err(refused("arguments", "invalid table function arguments")),
     }
+}
+
+/// The rows of `code_edges`: every edge of `rels` with the present node `n` at one end in
+/// `graph`, its outgoing edges then its incoming ones (a self-loop once), each charged on the
+/// lease. Nothing is capped: the statement's row ceiling and budget bound the read.
+///
+/// # Errors
+/// The graph's and the budget's errors.
+pub(super) fn incident(
+    graph: &View<'_>,
+    n: LocalId,
+    rels: &RelSelection,
+    budget: &QueryBudget,
+) -> Result<(Vec<[Out; EDGE_WIDTH]>, BudgetLease)> {
+    let mut lease = budget.reserve(0)?;
+    let mut out = Vec::new();
+    for outgoing in [true, false] {
+        let dir = if outgoing {
+            Direction::Out
+        } else {
+            Direction::In
+        };
+        for edge in graph.neighbours(n, rels, dir, budget) {
+            let (far, rel, _) = edge.map_err(graph_error)?;
+            let row = match (outgoing, far == n) {
+                (true, _) => [Out::Node(n), Out::Rel(rel), Out::Node(far)],
+                (false, false) => [Out::Node(far), Out::Rel(rel), Out::Node(n)],
+                (false, true) => continue,
+            };
+            push(&mut out, row, &mut lease)?;
+        }
+    }
+    Ok((out, lease))
 }
 
 /// The local id of the first file row of `path` that the workspace importing `view` holds and

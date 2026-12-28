@@ -474,6 +474,7 @@ fn the_model_names_the_declared_model_the_fixed_views_and_every_function() {
                 "body",
                 "closure",
                 "clustering",
+                "code_edges",
                 "code_meta",
                 "code_node",
                 "code_nodes_enclosing",

@@ -683,6 +683,31 @@ fn code_context_refuses_a_cut_neighbourhood() {
     assert_out_of_range(&err);
 }
 
+/// Q5, amendment 4: the ranking reads the hub's complete incident edges. 1500 locals touch
+/// the hub before its four callers (hidden, never counted against a bound); the ranked
+/// winner, the caller in `a.go`, is imported last, beyond row 1500 of the edges read.
+#[test]
+fn code_context_ranks_a_winner_beyond_row_1500() {
+    let s = Scratch::new("kaban-api-code-context", "beyond");
+    let mut layer = Layer::default();
+    layer.file("hub.go");
+    let hub = layer.symbol("Hub().", "Function", "hub.go");
+    for n in 0..1500 {
+        let local = layer.local("hub.go", n);
+        layer.edge(&local, EdgeType::References, &hub);
+    }
+    for path in ["z.go", "y.go", "x.go", "a.go"] {
+        layer.file(path);
+        let stem = path.trim_end_matches(".go").to_ascii_uppercase();
+        let caller = layer.symbol(&format!("Caller{stem}()."), "Function", path);
+        layer.edge(&caller, EdgeType::References, &hub);
+    }
+    let api = layer.serve(&s);
+    let r = api.code_context(context(by_symbol(&hub))).unwrap();
+    let paths: Vec<String> = r.callers.iter().filter_map(|c| c.path.clone()).collect();
+    assert_eq!(paths, ["a.go", "x.go", "y.go"]);
+}
+
 /// G3, RV-7 (M3): a parent without an enclosing range holding 1501 members of the file cuts
 /// the file's `CONTAINS` walk; the file's member list refuses it instead of reporting an
 /// omitted child as top-level.

@@ -8,12 +8,16 @@
 //! ```
 //!
 //! A list is the complete candidate set (RV-7): a statement cut by the row ceiling is paged
-//! with its offset until a page is not cut.
+//! with its offset until a page is not cut. One reader is one request (M5): its pages share
+//! one deadline and one memory allowance (the rows already read are charged against it), and
+//! a read of more than one page runs against the view generation the reader opened
+//! (`code_meta().generation`, compared after its last page) or is refused.
 
 /// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
-/// `(path, ref)` order from the page offset `?1`; `$filter` narrows the projected rows further
-/// (`c` is the node's `code_node` row, `TRUE` for none); `$extra`, when given, appends
-/// columns of the source after the projection (`, src.<column>, ..`).
+/// `(path, ref, id, $extra..)` order (total, so pages never overlap or skip a tie) from the
+/// page offset `?1`; `$filter` narrows the projected rows further (`c` is the node's
+/// `code_node` row, `TRUE` for none); `$extra`, when given, appends columns of the source
+/// after the projection (`, src.<column>, ..`).
 macro_rules! node_rows {
     ($source:literal, $filter:literal) => {
         node_rows!($source, $filter, "")
@@ -27,7 +31,8 @@ macro_rules! node_rows {
             "CASE WHEN s.id IS NOT NULL THEN s.label WHEN l.id IS NOT NULL THEN l.label ",
             "ELSE 'File' END AS label, ",
             "coalesce(s.name, l.name, f.name) AS name, s.signature, s.doc, ",
-            "coalesce(s.external, 0) AS external, f.id AS file_id, f.path AS path, ",
+            "CASE WHEN s.id IS NOT NULL AND c.file IS NULL THEN 1 ELSE 0 END AS external, ",
+            "f.id AS file_id, f.path AS path, ",
             "c.def_start_line, c.def_start_col, c.def_end_line, c.def_end_col, ",
             "c.enc_start_line, c.enc_start_col, c.enc_end_line, c.enc_end_col, ",
             "c.raw, fc.language, c.is_test, sn.snippet, ",
@@ -47,7 +52,9 @@ macro_rules! node_rows {
             "LEFT JOIN code_snippet(src.id) AS sn ",
             "WHERE c.present = 1 AND (",
             $filter,
-            ") ORDER BY path, ref LIMIT -1 OFFSET ?1"
+            ") ORDER BY path, ref, src.id",
+            $extra,
+            " LIMIT -1 OFFSET ?1"
         )
     };
 }
@@ -58,6 +65,8 @@ pub mod nodes;
 pub mod references;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use kaban_core::{GraphStore, QueryLimits, RowSet, SqlValue, Statement, StoreError, ViewName};
 
@@ -73,6 +82,10 @@ use crate::{EdgeType, NodeKind, Range};
 /// The rows one statement page holds: `query`'s ceiling (owner 2026-11-17).
 const PAGE_ROWS: u32 = 1500;
 
+/// The time one request (one reader) has for all its statements: five of the store's default
+/// statement times, so a hub read in several pages fits while the whole request stays bounded.
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+
 /// The code-layer meta schema this reader reads (`kaban-index` writes `schema_version` 1); a
 /// view without the key is read as this one.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -86,6 +99,12 @@ pub struct SqliteCodeReader {
     schema_version: u32,
     /// The meta's isolation tier, validated once at [`SqliteCodeReader::at`].
     isolation_tier: IsolationTier,
+    /// The request's deadline: [`REQUEST_TIME`] from [`SqliteCodeReader::at`].
+    deadline: Instant,
+    /// The bytes of the rows this request has read, charged against its memory allowance.
+    retained: AtomicU64,
+    /// The view's generation when the reader opened it: every page of the request reads it.
+    generation: Option<i64>,
 }
 
 impl std::fmt::Debug for SqliteCodeReader {
@@ -111,6 +130,9 @@ impl SqliteCodeReader {
             meta: Meta::new(),
             schema_version: SCHEMA_VERSION,
             isolation_tier: IsolationTier::None,
+            deadline: Instant::now() + REQUEST_TIME,
+            retained: AtomicU64::new(0),
+            generation: None,
         };
         let rows = reader.run(nodes::META, Vec::new())?;
         if let Some(SqlValue::Text(json)) = rows.rows.first().and_then(|row| row.first()) {
@@ -132,6 +154,7 @@ impl SqliteCodeReader {
         if reader.schema_version > SCHEMA_VERSION {
             return Err(ReadError::TooNew);
         }
+        reader.generation = reader.current_generation()?;
         Ok(reader)
     }
 
@@ -140,7 +163,11 @@ impl SqliteCodeReader {
     /// # Errors
     /// [`ReadError::Store`].
     pub fn any_code(store: &dyn GraphStore) -> Result<bool, ReadError> {
-        let rows = query(store, nodes::ANY_CODE, Vec::new(), ViewName::Main, 1)?;
+        let limits = QueryLimits {
+            rows: 1,
+            ..QueryLimits::default()
+        };
+        let rows = query(store, nodes::ANY_CODE, Vec::new(), ViewName::Main, limits)?;
         Ok(!rows.rows.is_empty())
     }
 
@@ -161,20 +188,31 @@ impl SqliteCodeReader {
         }
     }
 
-    /// One statement at the view, at most [`PAGE_ROWS`] rows.
+    /// One statement at the view, at most [`PAGE_ROWS`] rows, under what is left of the
+    /// request's deadline and memory allowance (none left: the store's own budget refusal).
     fn run(&self, sql: &str, params: Vec<SqlValue>) -> Result<RowSet, ReadError> {
-        query(
-            self.store.as_ref(),
-            sql,
-            params,
-            self.view.clone(),
-            PAGE_ROWS,
-        )
+        let limits = QueryLimits {
+            rows: PAGE_ROWS,
+            time: self.deadline.saturating_duration_since(Instant::now()),
+            memory_bytes: QueryLimits::default()
+                .memory_bytes
+                .saturating_sub(self.retained.load(Ordering::Relaxed)),
+            ..QueryLimits::default()
+        };
+        query(self.store.as_ref(), sql, params, self.view.clone(), limits)
+    }
+
+    /// The view's generation now (`None` for a view without meta).
+    fn current_generation(&self) -> Result<Option<i64>, ReadError> {
+        let rows = self.run(GENERATION, Vec::new())?;
+        Ok(rows.rows.first().and_then(|row| row.first()).and_then(int))
     }
 
     /// Every row of a statement with `args` from `?2`, paged by its `?1` offset, each read by
-    /// `read`; the flag says a bound inside the statement (an `expand` cap) cut it, a cut the
-    /// paging cannot recover.
+    /// `read` and charged to the request; the flag says a bound inside the statement (an
+    /// `expand` cap) cut it, a cut the paging cannot recover. After the last page of a read of
+    /// more than one, the view's generation is compared with the one the reader opened: the
+    /// pages read one generation (a generation never comes back), or the read is refused.
     fn page<T>(
         &self,
         sql: &str,
@@ -182,16 +220,27 @@ impl SqliteCodeReader {
         read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
     ) -> Result<(Vec<T>, bool), ReadError> {
         let mut out = Vec::new();
+        let mut pages = 0_usize;
         loop {
+            pages += 1;
             let offset = i64::try_from(out.len()).unwrap_or(i64::MAX);
             let mut params = vec![SqlValue::Integer(offset)];
             params.extend_from_slice(args);
             let page = self.run(sql, params)?;
+            let last = !page.truncated || page.rows.len() < PAGE_ROWS as usize;
+            let bytes: usize = page.rows.iter().flatten().map(cell_bytes).sum();
+            self.retained
+                .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
             for row in &page.rows {
                 out.push(read(row)?);
             }
-            let full = page.rows.len() >= PAGE_ROWS as usize;
-            if !page.truncated || !full {
+            if last {
+                if pages > 1 && self.current_generation()? != self.generation {
+                    return Err(ReadError::Store(StoreError::QueryRefused {
+                        construct: "generation".to_owned(),
+                        reason: "the code view changed while it was read".to_owned(),
+                    }));
+                }
                 return Ok((out, page.truncated));
             }
         }
@@ -214,23 +263,31 @@ impl SqliteCodeReader {
     }
 }
 
-/// `statement` at `view` under the default bounds and `rows` final rows; a view that is not live
-/// is [`ReadError::Unavailable`].
+/// The view's generation (`code_meta`'s second column).
+const GENERATION: &str = "SELECT generation FROM code_meta()";
+
+/// What a read cell holds in memory: the value and its text or bytes.
+fn cell_bytes(cell: &SqlValue) -> usize {
+    size_of::<SqlValue>()
+        + match cell {
+            SqlValue::Text(s) => s.len(),
+            SqlValue::Blob(b) => b.len(),
+            _ => 0,
+        }
+}
+
+/// `statement` at `view` under `limits`; a view that is not live is [`ReadError::Unavailable`].
 fn query(
     store: &dyn GraphStore,
     sql: &str,
     params: Vec<SqlValue>,
     view: ViewName,
-    rows: u32,
+    limits: QueryLimits,
 ) -> Result<RowSet, ReadError> {
     let statement = Statement {
         sql: sql.to_owned(),
         params,
         view,
-    };
-    let limits = QueryLimits {
-        rows,
-        ..QueryLimits::default()
     };
     store.query(&statement, &limits).map_err(|e| match e {
         StoreError::QueryRefused { ref construct, .. } if construct == "view" => {
@@ -519,13 +576,37 @@ impl CodeGraphReader for SqliteCodeReader {
     }
 
     fn tests_via(&self, id: &RowId, intermediates: usize) -> Result<Vec<TestLink>, ReadError> {
-        let callers = self.rows(edges::CALLERS, &[text_arg(id.as_str())])?;
+        let mut callers = self.rows(edges::CALLERS, &[text_arg(id.as_str())])?;
+        callers.truncate(intermediates);
+        if callers.is_empty() {
+            return Ok(Vec::new());
+        }
+        // every caller's tests in one statement, each row naming the caller it came from
+        let sources: Vec<&str> = callers.iter().map(|c| c.id.as_str()).collect();
+        let (tests, cut) = self.page(
+            edges::TESTED_BY_EACH,
+            &[text_arg(&sources.join(","))],
+            |row| {
+                let via = row.get(NODE_CELLS).and_then(text);
+                Ok((
+                    node_row(row)?,
+                    via.ok_or(ReadError::Malformed { column: "via" })?,
+                ))
+            },
+        )?;
+        if cut {
+            return Err(ReadError::OutOfRange { argument: "rows" });
+        }
         let mut links = Vec::new();
-        for caller in callers.into_iter().take(intermediates) {
-            for mut link in self.tests_for(&TestsTarget::Symbol(caller.id.clone()))? {
-                link.how = How::Via;
-                link.via = Some(caller.clone());
-                links.push(link);
+        for caller in callers {
+            for (test, _) in tests.iter().filter(|(_, via)| via == caller.id.as_str()) {
+                links.push(TestLink {
+                    test: test.clone(),
+                    matched_by: MatchedBy::Reference,
+                    heuristic: false,
+                    how: How::Via,
+                    via: Some(caller.clone()),
+                });
             }
         }
         Ok(links)
