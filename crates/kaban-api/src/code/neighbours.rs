@@ -1,6 +1,6 @@
 //! `code_neighbours` (stage1-spec G1-F12, §6): a bounded walk from exactly one node over the
-//! requested edge types in both directions, under `Limits::DEFAULT` (depth `1..=3`, 200 edges
-//! per hub, 500 in total). `edge_types[]` is a control path (the closed edge-type names, §6.1):
+//! requested edge types in both directions, under `Limits::DEFAULT` (depth `1..=3`, 1500 edges
+//! per hub, 1500 in total). `edge_types[]` is a control path (the closed edge-type names, §6.1):
 //! a value outside the set is `Invalid`, never echoed. The list limit cuts the nodes after the
 //! start (the start is the target, not a result row); an edge survives when both of its ends do.
 //! Document-local symbols are hidden and counted (`locals_hidden`) unless `include_locals` (G4).

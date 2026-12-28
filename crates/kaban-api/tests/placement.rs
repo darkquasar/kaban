@@ -587,12 +587,13 @@ fn the_crate_graph_has_no_forbidden_edge_and_no_direct_rusqlite_above_the_store(
     ] {
         assert!(edges.contains_key(member), "{member} is a workspace member");
     }
-    // the SO-5 grant is real: the store and the code-graph reader are the two rusqlite owners
+    // the code-graph reader reads through the store (spec 11 T17): the store is the one
+    // rusqlite owner, the SO-5 grant unused
     assert!(
-        edges["kaban-codegraph"]
+        !edges["kaban-codegraph"]
             .iter()
-            .any(|(name, kind)| name == "rusqlite" && kind == "normal"),
-        "kaban-codegraph depends on rusqlite (the SO-5 grant)"
+            .any(|(name, _)| name == "rusqlite"),
+        "kaban-codegraph does not depend on rusqlite"
     );
     assert!(
         edges["kaban-api"]
@@ -646,8 +647,8 @@ fn kaban_codegraph_is_the_only_resolved_normal_route_from_the_api_to_rusqlite() 
 
     let resolved = resolved_normal_edges();
     assert!(
-        reaches(&resolved, "kaban-api", "rusqlite", None),
-        "kaban-api reaches rusqlite through normal edges (the SO-5 grant is real)"
+        !reaches(&resolved, "kaban-api", "rusqlite", None),
+        "kaban-api reaches rusqlite through no normal edge (the reader reads through the store)"
     );
     let found = transitive_violations(&resolved);
     assert!(

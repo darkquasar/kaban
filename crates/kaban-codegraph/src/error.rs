@@ -2,13 +2,9 @@
 //!
 //! Every variant is a class, never a carrier of input bytes: `Display` prints the class name
 //! and nothing else, so a value that failed the grammar, a refused path or a snapshot file name
-//! can never leak through an error message (G1-S4 "no echo", G1-S8). A driver failure
-//! (`ReadError::Sql`) keeps the `rusqlite::Error` behind the core
-//! [`BackendSource`] holder (M4 MT-8a, `GM2a` RG2-1): SQLite's own message may quote a function
-//! or object name from the snapshot, so `Display`, `Debug` and the `source()` chain all stop at
-//! the holder's fixed text; a test or an operator downcasts through [`BackendSource::driver`].
+//! can never leak through an error message (G1-S4 "no echo", G1-S8). The reader reads through
+//! the store (`ReadError::Store`), whose errors carry classes, never statement text.
 
-use kaban_core::BackendSource;
 use thiserror::Error;
 
 /// Why a string is not a SCIP symbol under the grammar of G1-S4 (`symbol::parse`).
@@ -93,9 +89,6 @@ pub enum ReadError {
         /// The argument's name.
         argument: &'static str,
     },
-    /// SQLite failed; the driver error is behind the redacting holder.
-    #[error("sqlite failed")]
-    Sql(#[source] BackendSource),
     /// The code view is not live in the project database (never imported, or dropped).
     #[error("code view unavailable")]
     Unavailable,
@@ -105,10 +98,4 @@ pub enum ReadError {
     /// The store refused or failed a named statement.
     #[error("store refused the statement")]
     Store(#[source] kaban_core::StoreError),
-}
-
-impl From<rusqlite::Error> for ReadError {
-    fn from(e: rusqlite::Error) -> Self {
-        Self::Sql(BackendSource::new(e))
-    }
 }
