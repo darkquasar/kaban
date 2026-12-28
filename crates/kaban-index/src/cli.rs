@@ -1,5 +1,5 @@
 //! Command-line definitions of the `kaban-index` binary (stage1-spec G1-F7; stage1-plan CG4.4,
-//! CG4.6): the user-facing verbs `index`, `gc`, `status`, `purge-derived`, `doctor`, `trust`,
+//! CG4.6): the user-facing verbs `index`, `status`, `purge-derived`, `doctor`, `trust`,
 //! `untrust`, and the hidden `ns-helper` subcommand that kaban builds itself and parses back
 //! (its arguments are the [`View`] the parent built and the parent's namespace inodes; the
 //! parent spells them with [`View::helper_args`] and the helper reads them back here, so
@@ -37,10 +37,8 @@ pub struct Cli {
 /// The verbs of G1-F7.
 #[derive(Debug, Subcommand)]
 pub enum Verb {
-    /// Index the checked-out commit into `<commit40>.cg.db` and print the JSON report.
+    /// Import the checked-out commit's code graph into `--db` and print the JSON report.
     Index(IndexArgs),
-    /// Keep the snapshot of HEAD plus the N most recent; collect the rest.
-    Gc(GcArgs),
     /// Trust state, live repository path, identity validation, provenance of every snapshot.
     Status {
         /// Repository path (default: the working directory).
@@ -126,6 +124,9 @@ pub struct IndexArgs {
     /// Repository path (default: the working directory).
     #[arg(long)]
     pub repo: Option<PathBuf>,
+    /// The project database the commit imports into.
+    #[arg(long)]
+    pub db: PathBuf,
     /// The commit to index; must equal the checked-out HEAD (default `HEAD`).
     #[arg(long, default_value = "HEAD")]
     pub commit: String,
@@ -139,36 +140,12 @@ pub struct IndexArgs {
     /// `<lang>=<absolute path>`: use this indexer for the language.
     #[arg(long = "indexer")]
     pub indexer: Vec<String>,
-    /// Write the snapshot from the languages that succeeded when another failed.
+    /// Import from the languages that succeeded when another failed.
     #[arg(long)]
     pub partial: bool,
     /// Override `index.isolation` for this run.
     #[arg(long, value_enum)]
     pub isolation: Option<IsolationArg>,
-}
-
-/// The `gc --keep` default: snapshots kept besides HEAD's. `index` applies the same retention
-/// after a successful write.
-pub const GC_KEEP_DEFAULT: usize = 5;
-
-/// `kaban-index gc [--repo P] [--keep N] [--dry-run] [--prune-corrupt] [--stale-policy]`.
-#[derive(Debug, Args)]
-pub struct GcArgs {
-    /// Repository path (default: the working directory).
-    #[arg(long)]
-    pub repo: Option<PathBuf>,
-    /// Snapshots kept besides HEAD's, most recent by commit date first (default 5).
-    #[arg(long, default_value_t = GC_KEEP_DEFAULT)]
-    pub keep: usize,
-    /// Print the plan, delete nothing.
-    #[arg(long)]
-    pub dry_run: bool,
-    /// Also delete snapshots that fail `PRAGMA quick_check` or have no readable `meta`.
-    #[arg(long)]
-    pub prune_corrupt: bool,
-    /// Also delete snapshots whose `policy_version` is not the current policy's.
-    #[arg(long)]
-    pub stale_policy: bool,
 }
 
 /// `go`, `typescript` or its short form `ts`.

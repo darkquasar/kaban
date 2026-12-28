@@ -902,6 +902,16 @@ pub enum CodeKind {
 }
 
 impl CodeKind {
+    /// The short kind name (`symbol`, `file`, `local`), as serialised.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::File => "file",
+            Self::Local => "local",
+        }
+    }
+
     /// The stored kind name of the row.
     #[must_use]
     pub const fn stored(self) -> &'static str {
@@ -912,6 +922,107 @@ impl CodeKind {
         }
     }
 }
+
+/// The closed code-node `label` vocabulary (stage1-spec §6.1 `label`, G1-S2): every
+/// `SymbolInformation.Kind` name of the pinned `scip.proto` 0.10.0, in declaration order. `File`
+/// (a file's label) is one of them. `kaban-api` never links `scip`, so the list is pinned
+/// here and `kaban-index/tests/labels.rs` asserts it against `Kind::enum_descriptor()`.
+pub const SCIP_KIND_NAMES: &[&str] = &[
+    "UnspecifiedKind",
+    "AbstractMethod",
+    "Accessor",
+    "Array",
+    "Assertion",
+    "AssociatedType",
+    "Attribute",
+    "Axiom",
+    "Boolean",
+    "Class",
+    "Concept",
+    "Constant",
+    "Constructor",
+    "Contract",
+    "DataFamily",
+    "Delegate",
+    "Enum",
+    "EnumMember",
+    "Error",
+    "Event",
+    "Extension",
+    "Fact",
+    "Field",
+    "File",
+    "Function",
+    "Getter",
+    "Grammar",
+    "Instance",
+    "Interface",
+    "Key",
+    "Lang",
+    "Lemma",
+    "Library",
+    "Macro",
+    "Method",
+    "MethodAlias",
+    "MethodReceiver",
+    "MethodSpecification",
+    "Message",
+    "Mixin",
+    "Modifier",
+    "Module",
+    "Namespace",
+    "Null",
+    "Number",
+    "Object",
+    "Operator",
+    "Package",
+    "PackageObject",
+    "Parameter",
+    "ParameterLabel",
+    "Pattern",
+    "Predicate",
+    "Property",
+    "Protocol",
+    "ProtocolMethod",
+    "PureVirtualMethod",
+    "Quasiquoter",
+    "SelfParameter",
+    "Setter",
+    "Signature",
+    "SingletonClass",
+    "SingletonMethod",
+    "StaticDataMember",
+    "StaticEvent",
+    "StaticField",
+    "StaticMethod",
+    "StaticProperty",
+    "StaticVariable",
+    "String",
+    "Struct",
+    "Subscript",
+    "Tactic",
+    "Theorem",
+    "ThisParameter",
+    "Trait",
+    "TraitMethod",
+    "Type",
+    "TypeAlias",
+    "TypeClass",
+    "TypeClassMethod",
+    "TypeFamily",
+    "TypeParameter",
+    "Union",
+    "Value",
+    "Variable",
+];
+
+/// The SCIP occurrence role bit for a definition (`SymbolRole.Definition`); a site with this
+/// bit set is not a reference (`REFERENCES`).
+pub const ROLE_DEFINITION: u32 = 1;
+
+/// The standard SCIP `SymbolRole.Test` occurrence bit. A test-only site need not have
+/// its own definition or test enclosing symbol; test exclusion also checks this bit.
+pub const ROLE_TEST: u32 = 32;
 
 /// A source range: 0-based lines and columns, end exclusive (SCIP coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

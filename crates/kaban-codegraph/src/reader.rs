@@ -1,14 +1,73 @@
 //! The reader contract (stage1-spec §6 method set plus `nodes_in_file` and `symbol_unique` for
 //! the join; cg-join-v1 §6, §9; stage1-plan CG2.2). Every list method returns the **complete**
 //! candidate set ordered by `(path, ref)` with no `LIMIT` inside the reader (RV-7): the list
-//! limit, `truncated` and the ranking of G1-F16 are the caller's step. The one implementation is
-//! `SqliteSnapshot` (`queries/`, CG2.3).
+//! limit, `truncated` and the ranking of G1-F16 are the caller's step. The implementation over
+//! the project database's code view is spec 11 T17's.
 
 use std::collections::BTreeMap;
 
 use crate::error::ReadError;
 use crate::limits::Depth;
-use crate::schema::{EdgeType, FileId, NodeId, NodeKind, Range};
+use crate::{EdgeType, NodeKind, Range};
+
+/// A graph-local node id: every edge endpoint, occurrence symbol and enclosing node (RS-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub i64);
+
+/// A graph-local file id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileId(pub i64);
+
+/// Whether the snapshot was built under the live policy (G1-F8 `policy: current | stale | off`;
+/// RV-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Policy {
+    /// `meta.policy_version` equals the live policy version.
+    Current,
+    /// It differs or is absent: the snapshot's gate verdicts predate the live policy.
+    Stale,
+    /// The content scan was off when the snapshot was built (`meta.policy_version` is
+    /// [`Policy::OFF`], DF-3): nothing was gated, so nothing is current or stale.
+    Off,
+}
+
+impl Policy {
+    /// The `policy_version` a snapshot carries when the content scan was disabled (the live
+    /// policy's effective hash under the same setting).
+    pub const OFF: &'static str = "off";
+
+    /// The wire value (`ctl Enum`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Stale => "stale",
+            Self::Off => "off",
+        }
+    }
+
+    /// The contract §4 projection rule in one place: `Off` when the snapshot's version says
+    /// the scan was off, `Current` when it equals `live_policy_version`, else `Stale` (an
+    /// absent version included).
+    #[must_use]
+    pub fn of(snapshot_policy_version: Option<&str>, live_policy_version: &str) -> Self {
+        match snapshot_policy_version {
+            Some(v) if v == Self::OFF => Self::Off,
+            Some(v) if v == live_policy_version => Self::Current,
+            _ => Self::Stale,
+        }
+    }
+}
+
+/// [`Policy::of`] over `meta.policy_version` (cg-join-v1 §4: the caller compares the
+/// snapshot's version with the live one).
+#[must_use]
+pub fn reader_policy_flag(meta: &Meta, live_policy_version: &str) -> Policy {
+    Policy::of(
+        meta.get("policy_version").map(String::as_str),
+        live_policy_version,
+    )
+}
 
 /// The `meta` table as a map; the keys of stage1-spec §4.1.
 pub type Meta = BTreeMap<String, String>;

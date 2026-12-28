@@ -18,7 +18,7 @@
 //!   union::implements(A, B?) ==> derive::nodes / structural_edges ==> writer::Rows
 //!   (G1-F3)                        (rows, CONTAINS, DEFINED_IN, IMPLEMENTS*, TYPE_OF)
 //!                                   |
-//!   writer::publish(dir, &rows, &meta) ==> <commit40>.cg.db   (§4.1 file protocol, G1-N5)
+//!   writer::Rows::code_layer ==> apply_batch (the project database, spec 11 T16)
 //!   ranges: typed over legacy SCIP ranges, folded into meta.scip_range_form
 //!
 //!   identity_cli (git through the runner, key, gate, repo_id, admitted <repo-id> dir)
@@ -28,7 +28,7 @@
 //!   runner (run_indexer: the none tier end to end, gated log)                    (CG4.3)
 //!   isolate::namespaces (the view, ns-helper, the probe), cli (the helper's argv)  (CG4.4)
 //!   language (the fixed drivers: admit, caches, prepare; Rust-only logic in language::rust)
-//!   cli (the user-facing verbs), gc (keep/collect plan, corrupt and stale checks, sweep),
+//!   cli (the user-facing verbs),
 //!   status (trust state, snapshot provenance, unsynced re-verification, purge); the
 //!   `index` pipeline itself is the binary's (`main.rs`)                            (CG4.6)
 //! ```
@@ -75,7 +75,6 @@ pub mod detect;
 pub mod doctor;
 pub mod error;
 pub mod gate;
-pub mod gc;
 pub mod identity_cli;
 pub mod isolate;
 pub mod language;

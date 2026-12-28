@@ -21,12 +21,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use kaban_codegraph::check_repo_relative_path;
-use kaban_codegraph::schema::{
-    EdgeType, FileId, NodeId, NodeKind, ROLE_DEFINITION, ROLE_TEST, Range,
-};
 use kaban_codegraph::symbol::{self, Descriptor, Symbol};
-use kaban_codegraph::write::{EdgeRow, FileRow, OccurrenceRow, SymbolRow};
+use kaban_codegraph::{
+    EdgeType, FileId, NodeId, NodeKind, ROLE_DEFINITION, ROLE_TEST, Range, check_repo_relative_path,
+};
 use kaban_policy::Policy;
 use protobuf::EnumFull;
 use scip::types::symbol_information::Kind;
@@ -35,6 +33,7 @@ use crate::gate::{self, Admitted, AdmittedFile, AdmittedOccurrence, AdmittedSymb
 use crate::ranges::{self, RangeForms};
 use crate::scip_read::RelationshipFlags;
 use crate::union::ImplementsSet;
+use crate::writer::{EdgeRow, FileRow, OccurrenceRow, SymbolRow};
 
 /// `signature` bound in bytes (G1-F2).
 pub const MAX_SIGNATURE_BYTES: usize = 1024;
@@ -1132,7 +1131,12 @@ pub struct Dangling {
 
 impl fmt::Display for Dangling {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dangling {} endpoint id {}", self.r#type, self.id.0)
+        write!(
+            f,
+            "dangling {} endpoint id {}",
+            self.r#type.as_str(),
+            self.id.0
+        )
     }
 }
 

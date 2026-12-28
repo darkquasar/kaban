@@ -7,7 +7,6 @@
 //! Nodes keep the §6 `(depth, ref)` order; `distance` is measured from `current_path` (G1-F16).
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 
 use crate::api::KabanApi;
 use crate::control::ControlPath;
@@ -56,8 +55,10 @@ impl KabanApi {
         let mut edge_types = Vec::with_capacity(names.len());
         for name in &names {
             edge_types.push(
-                EdgeType::from_str(name)
-                    .map_err(|_| ApiError::Invalid(EDGE_TYPES_INVALID.to_owned()))?,
+                EdgeType::ALL
+                    .into_iter()
+                    .find(|t| t.as_str() == name)
+                    .ok_or_else(|| ApiError::Invalid(EDGE_TYPES_INVALID.to_owned()))?,
             );
         }
         let depth = Depth::new(req.depth, &Limits::DEFAULT).ok_or(CodeError::SelectorInvalid)?;

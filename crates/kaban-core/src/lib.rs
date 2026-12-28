@@ -50,10 +50,10 @@ pub use model::{
     BatchReport, BodyLocation, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence,
     CodeRange, CodeRef, CodeRefFilter, CodeRel, ConventionProps, DecisionProps, Edge, EdgeDiff,
     EdgeFilter, EdgeRescanAction, Evidence, FailureProps, ForgetMode, ForgetOutcome, Hit,
-    IndexMeta, LinkReq, Location, NewNode, Node, Op, OpOutcome, OutcomeKind, RecallMode,
-    RecallQuery, RedactedStrings, RememberOutcome, RescanAction, RescanCursor, RescanJudge,
-    RescanReport, SqlValue, TraverseDirection, TraverseQuery, TraverseResult, TypeDeclaration,
-    TypeDef, WorkspaceFilter, WriteBatch,
+    IndexMeta, LinkReq, Location, NewNode, Node, Op, OpOutcome, OutcomeKind, ROLE_DEFINITION,
+    ROLE_TEST, RecallMode, RecallQuery, RedactedStrings, RememberOutcome, RescanAction,
+    RescanCursor, RescanJudge, RescanReport, SCIP_KIND_NAMES, SqlValue, TraverseDirection,
+    TraverseQuery, TraverseResult, TypeDeclaration, TypeDef, WorkspaceFilter, WriteBatch,
 };
 // view names and commit ids (spec 11 T5)
 pub use validator::{

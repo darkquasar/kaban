@@ -504,7 +504,7 @@ fn rows_keep_their_id_and_first_seen_and_a_replay_writes_no_row() {
     let mut seen = Vec::new();
     for input in &commits {
         let report = import_report(&p, input.clone()).unwrap();
-        // the code rows' changes are the batch's outbox range
+        // the code rows' changes are the batch's `changes` seq range
         assert!(report.outbox_first_seq.is_some() && report.outbox_last_seq.is_some());
         seen.push(rows(&p));
     }

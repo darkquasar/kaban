@@ -306,7 +306,9 @@ pub fn resolve_with(
     })
 }
 
-/// `$KABAN_HOME` or `~/.kaban`.
+/// `$KABAN_HOME` or `~/.kaban`: the config, the keys and the per-repository data directories
+/// (trust mark, run scratch). A commit's code graph is imported into the project database
+/// (`index --db`, spec 11 T16), never stored here.
 ///
 /// # Errors
 /// [`IdentityCliError::NoHome`].

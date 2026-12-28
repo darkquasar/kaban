@@ -26,7 +26,7 @@ pub const ISOLATION_VALUES: &[&str] = &["namespaces", "container", "none"];
 pub const KIND_VALUES: &[&str] = &["symbol", "local", "file"];
 
 /// `label` of a `CodeNode` and of a selector (stage1-spec §6.1): the SCIP kind names plus
-/// `File`, pinned in `kaban_codegraph::schema` (CG7.1 default 5).
+/// `File`, pinned in `kaban_core` (CG7.1 default 5).
 pub const LABEL_VALUES: &[&str] = SCIP_KIND_NAMES;
 
 /// `language` of a `CodeNode` and `languages[]` of the `kaban://code-index` body (stage1-spec

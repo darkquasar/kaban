@@ -17,13 +17,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use kaban_codegraph::write::SnippetRow;
 use kaban_codegraph::{NodeId, NodeKind, Range};
 use kaban_core::process::InheritedFds;
 use kaban_policy::{Hit, Policy};
 
 use crate::derive::TRUNCATION_MARKER;
-use crate::writer::Rows;
+use crate::writer::{Rows, SnippetRow};
 use crate::{derive, identity_cli};
 
 /// Lines of one snippet: `def.sl ..= min(def.el, def.sl + 7)` (G1-F17).
@@ -35,7 +34,7 @@ pub const MAX_SNIPPET_BYTES: usize = 1024;
 /// What one collection produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Collected {
-    /// The rows, sorted by `symbol_id` (`write::insert_snippets` refuses another order).
+    /// The rows, sorted by `symbol_id` (`Rows::code_layer` attaches them by id).
     pub rows: Vec<SnippetRow>,
     /// Symbols that got no snippet: the file's `git show` timed out, exited non-zero or
     /// exceeded the cap, the blob held a NUL byte, the slice was not UTF-8 or started past the

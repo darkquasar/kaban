@@ -203,7 +203,7 @@ impl SqliteStore {
         let ws = ctx.workspace_id.as_str();
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
-            // the outbox head before the batch, read only when code rows follow its body
+            // the last `changes` seq before the batch, read only when code rows follow its body
             let before: i64 = match &code {
                 Some(_) => txn
                     .conn()
@@ -231,7 +231,7 @@ impl SqliteStore {
                         },
                         hold,
                     )?;
-                    // the code rows' changes join the batch's outbox range
+                    // the code rows' changes join the batch's `changes` seq range
                     let (first, last): (Option<i64>, Option<i64>) = txn
                         .conn()
                         .query_row(
