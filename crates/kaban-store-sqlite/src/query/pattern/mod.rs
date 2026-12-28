@@ -14,7 +14,8 @@ use kaban_core::{Result, ViewName};
 use std::borrow::Cow;
 use std::ops::Range;
 
-/// The deepest bracket nesting a clause may hold: the lowering recurses on it (PC-17).
+/// The deepest bracket nesting a clause may hold, its own `(` included: the lowering recurses
+/// on it (PC-17).
 const MAX_DEPTH: u64 = 64;
 /// The most Cypher tokens one clause may hold: binary chains nest without brackets.
 const MAX_TOKENS: u64 = 4096;
@@ -119,7 +120,8 @@ impl Clause {
     /// bracket depth and token count before anything is parsed.
     fn scan(sql: &str, open: usize) -> Result<Self> {
         let b = sql.as_bytes();
-        let mut depth = 1_u64;
+        // The open brackets inside the clause's own `(`, innermost last.
+        let mut open_brackets = Vec::new();
         let mut tokens = 0_u64;
         let mut body = None;
         let mut columns = None;
@@ -167,27 +169,35 @@ impl Clause {
             }
             match c {
                 b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    if depth > MAX_DEPTH {
+                    if open_brackets.len() as u64 + 1 >= MAX_DEPTH {
                         return Err(limit("pattern_depth", MAX_DEPTH + 1));
                     }
+                    open_brackets.push(c);
                     if columns.is_some() && items.is_none() {
                         items = Some(at);
                     }
                 }
                 b')' | b']' | b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Err(refused(
-                            "COLUMNS",
-                            "a GRAPH_TABLE clause needs COLUMNS (<expression> AS <alias>, ...)",
-                        ));
+                    let opener = match c {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    match open_brackets.pop() {
+                        Some(o) if o == opener => {}
+                        None if c == b')' => {
+                            return Err(refused(
+                                "COLUMNS",
+                                "a GRAPH_TABLE clause needs COLUMNS (<expression> AS <alias>, ...)",
+                            ));
+                        }
+                        _ => return Err(refused("GRAPH_TABLE", "mismatched brackets")),
                     }
-                    if depth == 1 && items.is_some() {
+                    if open_brackets.is_empty() && items.is_some() {
                         items_end = Some(start);
                     }
                 }
-                _ if depth == 1
+                _ if open_brackets.is_empty()
                     && columns.is_none()
                     && b[start..at].eq_ignore_ascii_case(b"columns")
                     && next_significant(b, at)? == Some(b'(') =>
@@ -205,37 +215,47 @@ fn comment(token: &[u8]) -> bool {
 }
 
 /// The end of the Cypher token at `at`: a word, a string, an escaped name, a comment, or one
-/// byte. Cypher strings escape with a backslash and names double their backtick.
+/// byte, as the pinned parser's lexer reads them. Strings and names escape with a backslash or
+/// a doubled delimiter, a `//` comment ends at CR or LF, and block comments nest.
 fn cypher_token(b: &[u8], at: usize) -> Result<usize> {
     let unterminated = || refused("GRAPH_TABLE", "unterminated string, name or comment");
     let mut i = at + 1;
     Ok(match b[at] {
         c if word_byte(c) => at + b[at..].iter().take_while(|c| word_byte(**c)).count(),
-        q @ (b'\'' | b'"') => loop {
-            match b.get(i) {
-                None => return Err(unterminated()),
-                Some(b'\\') => i += 2,
-                Some(c) if *c == q => break i + 1,
-                Some(_) => i += 1,
-            }
-        },
-        b'`' => loop {
+        q @ (b'\'' | b'"' | b'`') => loop {
             match (b.get(i), b.get(i + 1)) {
                 (None, _) => return Err(unterminated()),
-                (Some(b'`'), Some(b'`')) => i += 2,
-                (Some(b'`'), _) => break i + 1,
+                (Some(b'\\'), _) => i += 2,
+                (Some(c), Some(next)) if *c == q && *next == q => i += 2,
+                (Some(c), _) if *c == q => break i + 1,
                 _ => i += 1,
             }
         },
         b'/' if b.get(i) == Some(&b'/') => b[i..]
             .iter()
-            .position(|c| *c == b'\n')
+            .position(|c| matches!(c, b'\r' | b'\n'))
             .map_or(b.len(), |n| i + n),
-        b'/' if b.get(i) == Some(&b'*') => b[i + 1..]
-            .windows(2)
-            .position(|w| w == b"*/")
-            .map(|n| i + 1 + n + 2)
-            .ok_or_else(unterminated)?,
+        b'/' if b.get(i) == Some(&b'*') => {
+            let mut depth = 1_u32;
+            i += 1;
+            loop {
+                match (b.get(i), b.get(i + 1)) {
+                    (None, _) | (_, None) => return Err(unterminated()),
+                    (Some(b'/'), Some(b'*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    (Some(b'*'), Some(b'/')) => {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break i;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
         _ => i,
     })
 }

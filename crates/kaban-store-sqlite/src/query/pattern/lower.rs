@@ -3,9 +3,9 @@
 //! node, including the parser's `#[non_exhaustive]` fallthroughs, is refused by its name, so a
 //! valid prefix is never lowered with the rest dropped.
 use super::super::model::Model;
-use super::super::{ROW_CEILING, limit, refused};
+use super::super::{ROW_CEILING, charge, limit, refused};
 use crate::rollup::{identifier, literal};
-use kaban_core::query_budget::QueryBudget;
+use kaban_core::query_budget::{BudgetLease, QueryBudget};
 use kaban_core::{Result, ViewName};
 use kaban_vtab::Value;
 use open_cypher::ast::{
@@ -57,6 +57,7 @@ pub(super) fn lower(
         model,
         view,
         budget,
+        lease: budget.reserve(0)?,
         vars: BTreeMap::new(),
         sources: Vec::new(),
         filters: Vec::new(),
@@ -150,6 +151,9 @@ struct Lowering<'a> {
     model: &'a Model,
     view: &'a ViewName,
     budget: &'a QueryBudget,
+    /// The SQL text built so far, charged before it grows: edge uniqueness alone grows with
+    /// the square of the chain length.
+    lease: BudgetLease,
     vars: BTreeMap<String, usize>,
     sources: Vec<Source>,
     filters: Vec<String>,
@@ -211,7 +215,9 @@ impl Lowering<'_> {
         self.sources.push(Source {
             role,
             alias: identifier(&format!("g{n}")),
-            view: identifier(view),
+            // The public views are temporary: qualified, no outer CTE of the same name shadows
+            // them.
+            view: format!("temp.{}", identifier(view)),
             object,
             on: Vec::new(),
             core: None,
@@ -308,22 +314,38 @@ impl Lowering<'_> {
                 Some(PathFactorKind::Node(node)) => self.node(node, Some((edge, left, rel)))?,
                 other => return Err(refused(factor_name(other), "outside the pattern language")),
             };
-            if self.sources[edge].role == Role::Edge {
+            // One-step edges, stored or per-commit; a variable-length hop has no single edge.
+            if !self.sources[edge].rel.is_empty() {
                 edges.push(edge);
             }
             left = right;
         }
-        // Cypher binds each relationship at most once per MATCH.
+        // Cypher binds each relationship at most once per MATCH: an edge is its stored
+        // (src, rel, dst), read from a per-commit edge row as (from_id, rel, id).
+        let ends = |s: &Source| match s.role {
+            Role::Path => (
+                format!("{}.\"from_id\"", s.alias),
+                format!("{}.\"id\"", s.alias),
+            ),
+            Role::Node | Role::Edge => (
+                format!("{}.\"src\"", s.alias),
+                format!("{}.\"dst\"", s.alias),
+            ),
+        };
         for (i, &x) in edges.iter().enumerate() {
             for &y in &edges[i + 1..] {
+                self.budget.check()?;
                 let (a, b) = (&self.sources[x], &self.sources[y]);
                 if a.rel.starts_with('\'') && b.rel.starts_with('\'') && a.rel != b.rel {
                     continue;
                 }
-                self.filters.push(format!(
-                    "NOT ({0}.\"src\" = {1}.\"src\" AND {0}.\"dst\" = {1}.\"dst\" AND {2} = {3})",
-                    a.alias, b.alias, a.rel, b.rel
-                ));
+                let ((a_src, a_dst), (b_src, b_dst)) = (ends(a), ends(b));
+                let filter = format!(
+                    "NOT ({a_src} = {b_src} AND {a_dst} = {b_dst} AND {} = {})",
+                    a.rel, b.rel
+                );
+                charge(&mut self.lease, filter.len() as u64)?;
+                self.filters.push(filter);
             }
         }
         if let Some(w) = &m.where_clause {
@@ -438,18 +460,21 @@ impl Lowering<'_> {
                 None => return Err(refused(t, "unknown relationship type")),
             }
         }
+        // Checked before the stream is chosen: no hop form mixes the two graphs.
+        if let Some(t) = per_commit
+            && !stored.is_empty()
+        {
+            return Err(refused(
+                t,
+                "a per-commit relationship alternates only with per-commit ones",
+            ));
+        }
         let stream = match (bounds, per_commit) {
             (Some((lower, _)), _) if shortest && lower != 1 => {
                 return Err(refused("shortestPath", "the lower bound is 1"));
             }
             (_, _) if shortest => Some(Stream::Pairs),
             (Some((lower, _)), _) => Some(Stream::Hop { lower }),
-            (None, Some(t)) if !stored.is_empty() => {
-                return Err(refused(
-                    t,
-                    "a per-commit relationship alternates only with per-commit ones",
-                ));
-            }
             (None, Some(_)) => Some(Stream::Edge),
             (None, None) => None,
         };
@@ -539,6 +564,7 @@ impl Lowering<'_> {
             Stream::Pairs => source.on.push(format!("{e}.\"kind\" = 'node'")),
             Stream::Edge => {
                 source.on.push(format!("{e}.\"kind\" = 'edge'"));
+                source.rel = format!("{e}.\"rel\"");
                 // Edge rows run from `from_id` to `id` in the edge's own direction.
                 source.endpoint = match dir {
                     "out" => format!("{e}.\"id\""),
@@ -759,13 +785,30 @@ impl Lowering<'_> {
                 return Err(refused("COLUMNS", "each item is <expression> AS <alias>"));
             };
             let alias = name(alias)?;
-            if !seen.insert(alias.to_owned()) {
+            // SQLite folds ASCII case in names: `x` and `X` are one column.
+            if !seen.insert(alias.to_ascii_lowercase()) {
                 return Err(refused("COLUMNS", "each alias names one column"));
             }
             let value = self.expr(expression, 0)?;
             items.push(format!("{value} AS {}", identifier(alias)));
         }
-        let mut sql = format!("(SELECT {}", items.join(", "));
+        // Each source adds its view, alias, joins and keywords; the filters are joined once.
+        let size = items.iter().map(String::len).sum::<usize>()
+            + self
+                .sources
+                .iter()
+                .map(|s| {
+                    s.view.len()
+                        + 2 * s.alias.len()
+                        + s.on.iter().map(|o| o.len() + 5).sum::<usize>()
+                        + 160
+                })
+                .sum::<usize>()
+            + self.filters.iter().map(|f| f.len() + 5).sum::<usize>()
+            + 32;
+        charge(&mut self.lease, size as u64)?;
+        let mut sql = String::with_capacity(size);
+        let _ = write!(sql, "(SELECT {}", items.join(", "));
         for (i, s) in self.sources.iter().enumerate() {
             if i == 0 {
                 let _ = write!(sql, " FROM {} AS {}", s.view, s.alias);
@@ -793,7 +836,7 @@ impl Lowering<'_> {
                     Role::Node => "nodes",
                     Role::Edge | Role::Path => "edges",
                 };
-                let _ = write!(sql, " JOIN {} AS {core} ON {on}", identifier(view));
+                let _ = write!(sql, " JOIN temp.{} AS {core} ON {on}", identifier(view));
             }
         }
         if !self.filters.is_empty() {

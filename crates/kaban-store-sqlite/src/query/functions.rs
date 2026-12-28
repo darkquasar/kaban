@@ -385,9 +385,10 @@ pub(super) struct Payload<'a, 'conn> {
     /// Each `search(q, k)` ranking this statement computed, kept for its point lookups.
     ranked: RefCell<Vec<(String, usize, Rc<Ranked>)>>,
     pub(super) truncated: Cell<bool>,
-    /// The cap of a traversal (`expand`, `closure`, `reverse_closure`, `time_window_expand`)
-    /// that cut its reached nodes, kept apart from search top-k and whole-graph ranking cuts: a
-    /// pattern statement refuses it rather than read it as complete (QRY-03).
+    /// The largest cap of a traversal (`expand`, `closure`, `reverse_closure`,
+    /// `time_window_expand`) that cut its reached nodes, kept apart from search top-k and
+    /// whole-graph ranking cuts: a pattern statement refuses a cut at the lowered cap rather
+    /// than read it as complete (QRY-03).
     pub(super) traversal_cut: Cell<Option<u32>>,
     pub(super) error: RefCell<Option<StoreError>>,
 }
@@ -794,8 +795,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 ("rels", Value::Text(names)) => rels = Some(names),
                 // NodeId arguments, looked up when the function reads them; `expand` called
                 // without its optional `dir` follows outgoing edges.
-                ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_))
-                | ("dir", Value::Null) => {}
+                ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_)) => {}
+                ("dir", Value::Null) if name == "expand" => {}
                 (argument, _) => return Err(refused(argument, "wrong argument type")),
             }
         }
@@ -839,7 +840,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 let (r, hold) = reached.into_parts();
                 self.truncated.set(self.truncated.get() || r.truncated);
                 if r.truncated {
-                    self.traversal_cut.set(Some(caps.rows));
+                    let cut = self.traversal_cut.get().max(Some(caps.rows));
+                    self.traversal_cut.set(cut);
                 }
                 let nodes = r.nodes.iter().map(|&(n, depth)| {
                     [

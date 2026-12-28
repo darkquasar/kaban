@@ -207,10 +207,12 @@ fn execute(
                         .map_err(error)?;
                 }
                 let (mut result, storage) = materialize(&mut stmt, limits, budget, &error)?;
-                // A pattern's traversal never reads as complete once its cap cut (QRY-03).
-                if let (std::borrow::Cow::Owned(_), Some(cap)) = (&sql, payload.traversal_cut.get())
+                // A pattern's traversal never reads as complete once its cap cut (QRY-03). Lowered
+                // traversals run at ROW_CEILING; an outer SQL one below it only truncates.
+                if let (std::borrow::Cow::Owned(_), Some(ROW_CEILING)) =
+                    (&sql, payload.traversal_cut.get())
                 {
-                    return Err(limit("cap", u64::from(cap)));
+                    return Err(limit("cap", u64::from(ROW_CEILING)));
                 }
                 result.truncated |= payload.truncated.get();
                 Ok((result, storage))

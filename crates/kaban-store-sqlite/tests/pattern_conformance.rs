@@ -56,6 +56,17 @@ const PATHS: &[Case] = &[
         expected: &[&["log"], &["parse"]],
     },
     Case {
+        name: "an outer CTE named like a public view does not shadow the pattern's source",
+        pattern_sql: "WITH nodes AS (SELECT 'x' AS id, 'fake' AS summary), \
+                      Entity AS (SELECT 'x' AS id) \
+                      SELECT x FROM GRAPH_TABLE(kaban MATCH (a:Entity) COLUMNS (a.summary AS x)) \
+                      UNION ALL SELECT y FROM GRAPH_TABLE(kaban MATCH (b {summary: 'harbor'}) \
+                      COLUMNS (b.summary AS y))",
+        hand_sql: "SELECT summary FROM nodes WHERE label = 'Entity' OR summary = 'harbor'",
+        params: &[],
+        expected: &[&["harbor"], &["log"], &["parse"]],
+    },
+    Case {
         name: "an unlabelled node reads every node",
         pattern_sql: "SELECT * FROM graph_table ( kaban MATCH (a) COLUMNS (a.summary AS x, a.label AS l) )",
         hand_sql: "SELECT summary, label FROM nodes",
@@ -231,7 +242,8 @@ fn class_a_path_patterns_return_the_rows_of_hand_written_sql() {
 
 /// The GRA-08 fixture: `Entity` nodes `main`, `parse`, `log` and `tail`; edges
 /// `main-RELATES_TO->parse`, `parse-RELATES_TO->log`, `log-RELATES_TO->parse` and
-/// `tail-MENTIONS->main`.
+/// `tail-MENTIONS->main`; and the diamond `top-RELATES_TO->left`, `top-RELATES_TO->right`,
+/// `left-RELATES_TO->bottom`, `right-RELATES_TO->bottom` (two equally short routes).
 fn traversal_store(scratch: &Scratch) -> kaban_store_sqlite::SqliteStore {
     use kaban_core::{IngestStore, NewNode, Op, WorkspaceId, WriteBatch};
     let store = kaban_store_sqlite::SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
@@ -250,11 +262,16 @@ fn traversal_store(scratch: &Scratch) -> kaban_store_sqlite::SqliteStore {
         id
     };
     let (main, parse, log, tail) = (id("main"), id("parse"), id("log"), id("tail"));
+    let (top, left, right, bottom) = (id("top"), id("left"), id("right"), id("bottom"));
     for (src, dst, rel) in [
         (&main, &parse, "RELATES_TO"),
         (&parse, &log, "RELATES_TO"),
         (&log, &parse, "RELATES_TO"),
         (&tail, &main, "MENTIONS"),
+        (&top, &left, "RELATES_TO"),
+        (&top, &right, "RELATES_TO"),
+        (&left, &bottom, "RELATES_TO"),
+        (&right, &bottom, "RELATES_TO"),
     ] {
         ops.push(Op::UpsertEdge {
             src: src.clone(),
@@ -393,6 +410,28 @@ const TRAVERSAL: &[Case] = &[
         params: &[],
         expected: &[&["tail"]],
     },
+    // A shortestPath follows its quantifier: from 1 hop, a node is never paired with itself,
+    // not even through a cycle, while `shortest_path(a, a, ...)` answers a zero-length path.
+    Case {
+        name: "shortestPath from one hop never pairs a node with itself",
+        pattern_sql: "SELECT b FROM GRAPH_TABLE(kaban MATCH shortestPath((a {summary: 'parse'})\
+                      -[:RELATES_TO*..3]->(b)) COLUMNS (b.summary AS b))",
+        hand_sql: "SELECT b.summary FROM nodes a JOIN nodes b ON b.id <> a.id \
+                   WHERE a.summary = 'parse' AND EXISTS \
+                   (SELECT 1 FROM shortest_path(a.id, b.id, 'RELATES_TO', 3, 1500))",
+        params: &[],
+        expected: &[&["log"]],
+    },
+    Case {
+        name: "shortestPath binds a pair once when two routes tie",
+        pattern_sql: "SELECT b FROM GRAPH_TABLE(kaban MATCH shortestPath((a {summary: 'top'})\
+                      -[:RELATES_TO*..3]->(b)) COLUMNS (b.summary AS b))",
+        hand_sql: "SELECT b.summary FROM nodes a JOIN nodes b ON b.id <> a.id \
+                   WHERE a.summary = 'top' AND EXISTS \
+                   (SELECT 1 FROM shortest_path(a.id, b.id, 'RELATES_TO', 3, 1500))",
+        params: &[],
+        expected: &[&["bottom"], &["left"], &["right"]],
+    },
 ];
 
 #[test]
@@ -460,6 +499,32 @@ fn per_commit_one_step_hops_read_the_code_view_graph() {
             params: &[],
             expected: &[&["log", "parse"], &["parse", "log"]],
         },
+        Case {
+            name: "two undirected per-commit hops never walk one edge out and back",
+            pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:HISTORY]-(b)-[:HISTORY]-(c) \
+                          COLUMNS (a.summary AS a, c.summary AS c))",
+            hand_sql: "SELECT a.summary, c.summary FROM nodes a \
+                       JOIN expand(a.id, 'HISTORY', 1, 1500, 'both') e1 JOIN nodes b ON b.id = \
+                       CASE WHEN e1.from_id = a.id THEN e1.id ELSE e1.from_id END \
+                       JOIN expand(b.id, 'HISTORY', 1, 1500, 'both') e2 JOIN nodes c ON c.id = \
+                       CASE WHEN e2.from_id = b.id THEN e2.id ELSE e2.from_id END \
+                       WHERE e1.kind = 'edge' AND e2.kind = 'edge' \
+                       AND NOT (e1.from_id = e2.from_id AND e1.id = e2.id AND e1.rel = e2.rel)",
+            params: &[],
+            expected: &[],
+        },
     ];
     check(&store, &view, &cases);
+    // A per-commit type alternates only with per-commit ones, whatever the hop's form.
+    for mixed in [
+        "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:HISTORY|RELATES_TO*1..2]->(b) \
+         COLUMNS (b.id AS x))",
+        "SELECT * FROM GRAPH_TABLE(kaban MATCH shortestPath((a)-[:HISTORY|RELATES_TO*..2]->(b)) \
+         COLUMNS (b.id AS x))",
+    ] {
+        match rows(&store, &view, mixed, &[]) {
+            Err(StoreError::QueryRefused { construct, .. }) if construct == "HISTORY" => {}
+            other => panic!("{mixed}: {other:?}"),
+        }
+    }
 }

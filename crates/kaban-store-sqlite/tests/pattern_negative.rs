@@ -85,6 +85,18 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
          COLUMNS (a.summary AS x))",
         vec!["'log'"; 5000].join(",")
     );
+    // The parser ends a `//` comment at CR: the brackets after it count toward the depth.
+    let cr_nested = format!(
+        "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE // depth\r{}a.summary = 'log'{}\n\
+         COLUMNS (a.summary AS x))",
+        "(".repeat(70),
+        ")".repeat(70)
+    );
+    // Edge uniqueness compares every pair of hops: a long chain is charged as it grows.
+    let chain = format!(
+        "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH (a){} COLUMNS (a.id AS x))",
+        "-[:RELATES_TO]->()".repeat(400)
+    );
     let long = |n: usize| {
         format!(
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) WHERE a.summary <> '{}' \
@@ -120,6 +132,39 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "SELECT x FROM GRAPH_TABLE(kaban MATCH (a {summary: ')COLUMNS('}) \
              COLUMNS (a.summary AS x)) UNION ALL SELECT 'none'",
             Rows(&["none"]),
+        ),
+        // The scanner reads comments, strings and names as the pinned parser does: a `//`
+        // comment ends at CR, block comments nest, a backslash escapes inside a name.
+        case(&cr_nested, Limit("pattern_depth")),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a) /* outer /* inner */ ( */ \
+             WHERE a.summary = 'log' COLUMNS (a.summary AS x))",
+            Rows(&["log"]),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) \
+             COLUMNS (a.summary AS `x\\`(`))",
+            Rows(&["log"]),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a {summary: 'log'}) \
+             COLUMNS (a.summary AS x]) WHERE x = 'log'",
+            Refused("GRAPH_TABLE"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) COLUMNS (a.id AS x, a.label AS X))",
+            Refused("COLUMNS"),
+        ),
+        // `dir` defaults to out for `expand` only; the other traversals still require it.
+        case(
+            "SELECT degree FROM degree((SELECT id FROM nodes WHERE summary = 'parse'), \
+             'RELATES_TO', NULL)",
+            Refused("dir"),
+        ),
+        case(
+            "SELECT count(*) FROM common_neighbours((SELECT id FROM nodes WHERE summary = 'parse'), \
+             (SELECT id FROM nodes WHERE summary = 'log'), 'RELATES_TO', NULL)",
+            Refused("dir"),
         ),
         // Names resolve through the declared model.
         case(
@@ -236,6 +281,11 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             memory_bytes: Some(4 << 20),
             outcome: Rows(&["log"]),
         },
+        Case {
+            statement: chain,
+            memory_bytes: Some(4 << 20),
+            outcome: Limit("memory_bytes"),
+        },
     ];
     let wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -292,6 +342,17 @@ fn a_traversal_cut_by_its_cap_is_refused_and_a_complete_one_at_the_cap_answers()
         case(
             "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH shortestPath((h {summary: 'wide'})\
              -[:RELATES_TO*..1]->(x)) COLUMNS (x.id AS x))",
+            Limit("cap"),
+        ),
+        // An outer SQL traversal's own cap still truncates; only a lowered one refuses.
+        case(
+            "SELECT count(DISTINCT g.h) FROM GRAPH_TABLE(kaban MATCH (h {summary: 'full'}) \
+             COLUMNS (h.id AS h)) g JOIN expand(g.h, 'RELATES_TO', 1, 1) e",
+            Rows(&["1"]),
+        ),
+        case(
+            "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH (h {summary: 'wide'})-[*1..1]->(x) \
+             COLUMNS (h.id AS h)) g JOIN expand(g.h, 'RELATES_TO', 1, 1) e",
             Limit("cap"),
         ),
     ];
