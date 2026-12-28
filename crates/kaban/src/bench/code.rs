@@ -23,12 +23,33 @@
 //!   ==> one stderr line per phase; one JSONL line per depth, then the summary line (also
 //!       printed); exit 1 when a gate fails
 //! ```
+//!
+//! `--case exact-lookup` (T17 Step 5, REC-04) imports the checkout's HEAD alone and records the
+//! warm `code_definition` exact-name lookup (its by-name statement, `name = ?`) per `--name`
+//! against 2x of 2.9 µs (informational), beside the same call boundary's near-fixed cost (the
+//! view's meta read), with the statement's `EXPLAIN QUERY PLAN`; it exits 1 when the plan does
+//! not search a `name` index or materializes a label.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// What `bench code` measures.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum Case {
+    /// The chained imports of `--commits` commits against each commit imported alone
+    Chain,
+    /// The warm exact-name lookup at the checkout's HEAD and its query plan
+    ExactLookup,
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
+    /// What to measure
+    #[arg(long, value_enum, default_value_t = Case::Chain)]
+    case: Case,
+    /// `--case exact-lookup`: a symbol name to look up (repeatable)
+    #[arg(long = "name")]
+    names: Vec<String>,
     /// The git checkout whose history is imported (cloned first, never modified)
     #[arg(long)]
     repo: PathBuf,
@@ -59,6 +80,8 @@ pub(crate) struct Args {
 #[cfg(not(feature = "bench"))]
 pub(crate) fn run(args: &Args) -> ExitCode {
     let _ = (
+        args.case,
+        &args.names,
         &args.repo,
         args.commits,
         &args.out,
@@ -81,7 +104,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
 
 #[cfg(feature = "bench")]
 mod imp {
-    use super::Args;
+    use super::{Args, Case};
     use crate::bench::report::{machine_profile, raw_series};
     use crate::cli::output::print_error;
     use anyhow::{Context, Result, bail, ensure};
@@ -129,7 +152,10 @@ mod imp {
         };
         let dir = std::env::temp_dir().join(format!("kaban-code-{}", NodeId::new()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let result = measure(args, &tool, &dir);
+        let result = match args.case {
+            Case::Chain => measure(args, &tool, &dir),
+            Case::ExactLookup => lookup(args, &tool, &dir),
+        };
         fs::remove_dir_all(&dir)?;
         let (lines, valid) = result?;
         let mut out = fs::File::create(&args.out)?;
@@ -141,7 +167,10 @@ mod imp {
         }
         ensure!(
             valid,
-            "a chained code view disagrees with its commit imported alone"
+            match args.case {
+                Case::Chain => "a chained code view disagrees with its commit imported alone",
+                Case::ExactLookup => "the exact-name lookup is not an index lookup",
+            }
         );
         Ok(ExitCode::SUCCESS)
     }
@@ -381,6 +410,92 @@ mod imp {
             "producer_runs":2 * commits.len(),"wall_s":started.elapsed().as_secs_f64(),
             "machine":machine_profile(),"results_valid":valid}));
         Ok((lines, valid))
+    }
+
+    /// `--case exact-lookup`: the checkout's HEAD imported alone; per `--name` one warm
+    /// `code_definition` by-name statement (`name = ?` over the code labels) and one view meta
+    /// read (the call boundary's near-fixed cost), after one warm-up pass, with the by-name
+    /// statement's plan. Valid when the plan searches a `name` index and materializes no label.
+    fn lookup(args: &Args, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
+        use kaban_codegraph::queries::nodes::BY_NAME;
+        ensure!(!args.names.is_empty(), "--case exact-lookup needs --name");
+        let home = dir.join("home");
+        fs::DirBuilder::new().mode(0o700).create(&home)?;
+        let children = Children {
+            tool,
+            home,
+            checkout: dir.join("checkout"),
+            args,
+        };
+        let repo = args.repo.as_os_str().to_string_lossy();
+        let checkout = children.checkout.to_string_lossy();
+        children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
+        let head: CommitSha = children
+            .git(&children.checkout, &["rev-parse", "HEAD"])?
+            .trim()
+            .parse()?;
+        children.kaban_index(&[
+            "trust".into(),
+            "--repo".into(),
+            children.checkout.clone().into(),
+        ])?;
+        let project = dir.join("lookup");
+        let import = children.index(&project)?;
+        let store = SqliteStore::open(&project.join("kaban.db"), &children.home.join("keys"))?;
+        let view = ViewName::Code(head.clone());
+        let run = |sql: &str, params: Vec<SqlValue>| {
+            let statement = Statement {
+                view: view.clone(),
+                sql: sql.into(),
+                params,
+            };
+            store
+                .query(&statement, &limits())
+                .with_context(|| format!("{sql} at {view}"))
+        };
+        let by_name = |name: &str| vec![SqlValue::Integer(0), SqlValue::Text(name.into())];
+        let plan: Vec<String> = run(&format!("EXPLAIN QUERY PLAN {BY_NAME}"), by_name(""))?
+            .rows
+            .into_iter()
+            .filter_map(|row| match row.into_iter().last() {
+                Some(SqlValue::Text(detail)) => Some(detail),
+                _ => None,
+            })
+            .collect();
+        let valid = plan
+            .iter()
+            .any(|d| d.contains("INDEX") && d.contains("(name=?"))
+            && !plan.iter().any(|d| d.starts_with("MATERIALIZE"));
+
+        let time = |sql: &str, params: Vec<SqlValue>| -> Result<(f64, usize)> {
+            let start = Instant::now();
+            let rows = run(sql, params)?.rows.len();
+            Ok((start.elapsed().as_secs_f64() * 1e6, rows))
+        };
+        for name in &args.names {
+            time(BY_NAME, by_name(name))?;
+            time(CODE_META, Vec::new())?;
+        }
+        let (mut lookup_us, mut fixed_us, mut rows) = (Vec::new(), Vec::new(), BTreeMap::new());
+        for name in &args.names {
+            let (us, n) = time(BY_NAME, by_name(name))?;
+            lookup_us.push(us);
+            rows.insert(name.clone(), n);
+            fixed_us.push(time(CODE_META, Vec::new())?.0);
+        }
+        let (lookup, fixed) = (raw_series(&lookup_us), raw_series(&fixed_us));
+        let p50 = lookup["p50_us"].as_f64().unwrap_or(f64::NAN);
+        let target = 2.0 * 2.9;
+        let line = json!({"op":"code_exact_lookup","commit":head.as_str(),"import":import,
+            "names":args.names,"rows_per_name":rows,"lookup":lookup,"fixed":fixed,
+            "lookup_minus_fixed_p50_us":p50 - fixed["p50_us"].as_f64().unwrap_or(f64::NAN),
+            "target_p50_us_at_most":target,"within_target":p50 <= target,"informational":true,
+            "by_name_plan":plan,"uses_name_index":valid,
+            "call_boundary":"one SqliteStore::query per call at code@HEAD of code_definition's \
+                by-name statement (first page), warm, after one warm-up pass; fixed = the \
+                view's meta read (code_meta) at the same boundary",
+            "machine":machine_profile(),"results_valid":valid});
+        Ok((vec![line], valid))
     }
 
     /// The bytes under each top-level entry of `dir` (file lengths, recursively).
