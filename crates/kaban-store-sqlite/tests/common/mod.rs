@@ -64,7 +64,8 @@ pub(crate) fn created(store: &SqliteStore, kind: &str, text: &str) -> Node {
 }
 
 /// The small graph both pattern suites read (QRY-03): a declared label `ToolCall` (columns
-/// `tool`, `ms`) and a declared rel `INVOKES` (property `weight`); five nodes named by their
+/// `tool`, `ms`), a declared rel `INVOKES` (property `weight`), a per-commit rel `HISTORY` (no
+/// edges at `main`); five nodes named by their
 /// summary (`harbor` a `Fact`, `parse` and `log` each an `Entity`, `grep call` and `sed call`
 /// each a `ToolCall`) and the edges `harbor-RELATES_TO->parse`, `parse-RELATES_TO->log`,
 /// `harbor-MENTIONS->log`, `grep call-INVOKES{weight 2}->parse` and
@@ -79,6 +80,8 @@ pub(crate) fn pattern_store(scratch: &Scratch) -> SqliteStore {
                            {"name": "ms", "ty": "integer", "indexed": false}]}),
         json!({"kind": "rel", "name": "INVOKES", "description": "A call reaches an entity",
                "props_schema": {"type": "object", "properties": {"weight": {"type": "integer"}}}}),
+        json!({"kind": "rel", "name": "HISTORY", "description": "A commit's parent",
+               "per_commit": true}),
     ] {
         store
             .schema_extend(serde_json::from_value::<TypeDef>(definition).unwrap())

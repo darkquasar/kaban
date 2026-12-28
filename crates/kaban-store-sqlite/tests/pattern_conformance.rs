@@ -18,11 +18,12 @@ struct Case {
 /// Rows as text (NULL as `-`), sorted: every case here is order-free.
 fn rows(
     store: &kaban_store_sqlite::SqliteStore,
+    view: &ViewName,
     sql: &str,
     params: &[&str],
 ) -> Result<Vec<Vec<String>>, StoreError> {
     let statement = Statement {
-        view: ViewName::Main,
+        view: view.clone(),
         sql: sql.into(),
         params: params.iter().map(|p| SqlValue::Text((*p).into())).collect(),
     };
@@ -201,24 +202,264 @@ const PATHS: &[Case] = &[
     },
 ];
 
-#[test]
-fn class_a_path_patterns_return_the_rows_of_hand_written_sql() {
-    let scratch = Scratch::new("pattern", "paths");
-    let store = pattern_store(&scratch);
+/// Every case's pattern rows equal its hand-written rows, and both equal the expected rows.
+fn check(store: &kaban_store_sqlite::SqliteStore, view: &ViewName, cases: &[Case]) {
     let mut wrong = Vec::new();
-    for case in PATHS {
+    for case in cases {
         let expected: Vec<Vec<String>> = case
             .expected
             .iter()
             .map(|row| row.iter().map(|v| (*v).to_owned()).collect())
             .collect();
-        let hand = rows(&store, case.hand_sql, case.params)
-            .unwrap_or_else(|e| panic!("oracle {}: {e:?}", case.name));
-        assert_eq!(hand, expected, "oracle: {}", case.name);
-        match rows(&store, case.pattern_sql, case.params) {
+        match rows(store, view, case.hand_sql, case.params) {
+            Ok(hand) if hand == expected => {}
+            other => wrong.push(format!("oracle {}: {other:?}", case.name)),
+        }
+        match rows(store, view, case.pattern_sql, case.params) {
             Ok(got) if got == expected => {}
             other => wrong.push(format!("{}: {other:?}", case.name)),
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn class_a_path_patterns_return_the_rows_of_hand_written_sql() {
+    let scratch = Scratch::new("pattern", "paths");
+    check(&pattern_store(&scratch), &ViewName::Main, PATHS);
+}
+
+/// The GRA-08 fixture: `Entity` nodes `main`, `parse`, `log` and `tail`; edges
+/// `main-RELATES_TO->parse`, `parse-RELATES_TO->log`, `log-RELATES_TO->parse` and
+/// `tail-MENTIONS->main`.
+fn traversal_store(scratch: &Scratch) -> kaban_store_sqlite::SqliteStore {
+    use kaban_core::{IngestStore, NewNode, Op, WorkspaceId, WriteBatch};
+    let store = kaban_store_sqlite::SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let mut ops = Vec::new();
+    let mut id = |summary: &str| {
+        let id = kaban_core::NodeId::new();
+        ops.push(Op::UpsertNode {
+            id: id.clone(),
+            node: NewNode {
+                kind: "Entity".into(),
+                text: format!("the {summary} node"),
+                summary: Some(summary.into()),
+                ..Default::default()
+            },
+        });
+        id
+    };
+    let (main, parse, log, tail) = (id("main"), id("parse"), id("log"), id("tail"));
+    for (src, dst, rel) in [
+        (&main, &parse, "RELATES_TO"),
+        (&parse, &log, "RELATES_TO"),
+        (&log, &parse, "RELATES_TO"),
+        (&tail, &main, "MENTIONS"),
+    ] {
+        ops.push(Op::UpsertEdge {
+            src: src.clone(),
+            dst: dst.clone(),
+            rel: rel.into(),
+            props: None,
+        });
+    }
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &common::ctx())
+        .unwrap();
+    store
+}
+
+/// Variable-length hops read one `expand` stream (GRA-08): each reached node once at its first
+/// depth, each edge met once, the endpoint bound to the row's `id`.
+const TRAVERSAL: &[Case] = &[
+    Case {
+        name: "GRA-08: an anonymous *1..3 returns both nodes and all three edges once each",
+        pattern_sql: "SELECT x FROM GRAPH_TABLE(kaban MATCH (m {summary: 'main'})-[*1..3]->(x) \
+                      COLUMNS (x.summary AS x))",
+        hand_sql: "SELECT n.summary FROM nodes m JOIN expand(m.id, 'RELATES_TO,MENTIONS', 3, 1500) e \
+                   JOIN nodes n ON n.id = e.id WHERE m.summary = 'main'",
+        params: &[],
+        expected: &[&["log"], &["log"], &["parse"], &["parse"], &["parse"]],
+    },
+    Case {
+        name: "GRA-08: a named *1..3 reads first-reach depths and every edge, back-edge included",
+        pattern_sql: "SELECT g.kind, g.depth, f.summary, g.rel, g.x FROM GRAPH_TABLE(kaban \
+                      MATCH (m {summary: 'main'})-[r*1..3]->(x) COLUMNS (r.kind AS kind, \
+                      r.depth AS depth, r.from_id AS f, r.rel AS rel, x.summary AS x)) g \
+                      LEFT JOIN nodes f ON f.id = g.f",
+        hand_sql: "SELECT e.kind, e.depth, f.summary, e.rel, n.summary FROM nodes m \
+                   JOIN expand(m.id, 'RELATES_TO,MENTIONS', 3, 1500) e JOIN nodes n ON n.id = e.id \
+                   LEFT JOIN nodes f ON f.id = e.from_id WHERE m.summary = 'main'",
+        params: &[],
+        expected: &[
+            &["edge", "-", "log", "RELATES_TO", "parse"],
+            &["edge", "-", "main", "RELATES_TO", "parse"],
+            &["edge", "-", "parse", "RELATES_TO", "log"],
+            &["node", "1", "-", "-", "parse"],
+            &["node", "2", "-", "-", "log"],
+        ],
+    },
+    Case {
+        name: "a typed *..2 stops at its depth bound",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (m {summary: 'main'})-[r:RELATES_TO*..2]->(x) \
+                      COLUMNS (r.kind AS k, x.summary AS x))",
+        hand_sql: "SELECT e.kind, n.summary FROM nodes m JOIN expand(m.id, 'RELATES_TO', 2, 1500) e \
+                   JOIN nodes n ON n.id = e.id WHERE m.summary = 'main'",
+        params: &[],
+        expected: &[
+            &["edge", "log"],
+            &["edge", "parse"],
+            &["node", "log"],
+            &["node", "parse"],
+        ],
+    },
+    Case {
+        name: "a fixed *2 keeps nodes at depth 2 and every edge met",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (m {summary: 'main'})-[r:RELATES_TO*2]->(x) \
+                      COLUMNS (r.kind AS k, x.summary AS x))",
+        hand_sql: "SELECT e.kind, n.summary FROM nodes m JOIN expand(m.id, 'RELATES_TO', 2, 1500) e \
+                   JOIN nodes n ON n.id = e.id WHERE m.summary = 'main' \
+                   AND (e.kind = 'edge' OR e.depth >= 2)",
+        params: &[],
+        expected: &[&["edge", "log"], &["edge", "parse"], &["node", "log"]],
+    },
+    Case {
+        name: "an incoming variable-length hop follows edges backwards",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (p {summary: 'parse'})<-[r:RELATES_TO*1..2]-(x) \
+                      COLUMNS (r.kind AS k, r.depth AS d, x.summary AS x))",
+        hand_sql: "SELECT e.kind, e.depth, n.summary FROM nodes p \
+                   JOIN reverse_closure(p.id, 'RELATES_TO', 2, 1500) e JOIN nodes n ON n.id = e.id \
+                   WHERE p.summary = 'parse'",
+        params: &[],
+        expected: &[
+            &["edge", "-", "log"],
+            &["edge", "-", "parse"],
+            &["edge", "-", "parse"],
+            &["node", "1", "log"],
+            &["node", "1", "main"],
+        ],
+    },
+    Case {
+        name: "an untyped incoming variable-length hop follows every relationship",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (m {summary: 'main'})<-[r*1..2]-(x) \
+                      COLUMNS (r.kind AS k, r.rel AS rel, x.summary AS x))",
+        hand_sql: "SELECT e.kind, e.rel, n.summary FROM nodes m \
+                   JOIN reverse_closure(m.id, 'RELATES_TO,MENTIONS', 2, 1500) e \
+                   JOIN nodes n ON n.id = e.id WHERE m.summary = 'main'",
+        params: &[],
+        expected: &[&["edge", "MENTIONS", "main"], &["node", "-", "tail"]],
+    },
+    Case {
+        name: "an undirected bounded hop follows edges both ways, each once",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t {summary: 'tail'})-[r*1..2]-(x) \
+                      COLUMNS (r.kind AS k, r.depth AS d, x.summary AS x))",
+        hand_sql: "SELECT e.kind, e.depth, n.summary FROM nodes t \
+                   JOIN expand(t.id, 'RELATES_TO,MENTIONS', 2, 1500, 'both') e \
+                   JOIN nodes n ON n.id = e.id WHERE t.summary = 'tail'",
+        params: &[],
+        expected: &[
+            &["edge", "-", "main"],
+            &["edge", "-", "parse"],
+            &["node", "1", "main"],
+            &["node", "2", "parse"],
+        ],
+    },
+    Case {
+        name: "a variable-length hop starts from a node bound by an earlier edge",
+        pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (t)-[:MENTIONS]->(m)-[r:RELATES_TO*1..1]->(y) \
+                      COLUMNS (t.summary AS t, r.kind AS k, y.summary AS y))",
+        hand_sql: "SELECT t.summary, e.kind, y.summary FROM MENTIONS c JOIN nodes t ON t.id = c.src \
+                   JOIN expand(c.dst, 'RELATES_TO', 1, 1500) e JOIN nodes y ON y.id = e.id",
+        params: &[],
+        expected: &[&["tail", "edge", "parse"], &["tail", "node", "parse"]],
+    },
+    Case {
+        name: "shortestPath binds each connected pair once",
+        pattern_sql: "SELECT b FROM GRAPH_TABLE(kaban MATCH shortestPath((a {summary: 'main'})\
+                      -[:RELATES_TO*..3]->(b)) COLUMNS (b.summary AS b))",
+        hand_sql: "SELECT b.summary FROM nodes a JOIN nodes b ON b.id <> a.id \
+                   WHERE a.summary = 'main' AND EXISTS \
+                   (SELECT 1 FROM shortest_path(a.id, b.id, 'RELATES_TO', 3, 1500))",
+        params: &[],
+        expected: &[&["log"], &["parse"]],
+    },
+    Case {
+        name: "an incoming untyped shortestPath reads paths into its first node",
+        pattern_sql: "SELECT b FROM GRAPH_TABLE(kaban MATCH shortestPath((a {summary: 'main'})\
+                      <-[*..2]-(b)) COLUMNS (b.summary AS b))",
+        hand_sql: "SELECT b.summary FROM nodes a JOIN nodes b ON b.id <> a.id \
+                   WHERE a.summary = 'main' AND EXISTS \
+                   (SELECT 1 FROM shortest_path(b.id, a.id, 'RELATES_TO,MENTIONS', 2, 1500))",
+        params: &[],
+        expected: &[&["tail"]],
+    },
+];
+
+#[test]
+fn class_b_traversal_patterns_return_the_rows_of_hand_written_sql() {
+    let scratch = Scratch::new("pattern", "traversal");
+    check(&traversal_store(&scratch), &ViewName::Main, TRAVERSAL);
+}
+
+/// One-step hops over a per-commit relationship read the `code@` view's graph through `expand`.
+#[cfg(feature = "failpoints")]
+#[test]
+fn per_commit_one_step_hops_read_the_code_view_graph() {
+    use kaban_core::{WorkspaceId, WriteBatch};
+    let scratch = Scratch::new("pattern", "per-commit");
+    let store = pattern_store(&scratch);
+    let summary = |s: &str| {
+        let sql = format!("SELECT id FROM nodes WHERE summary = '{s}'");
+        let id = rows(&store, &ViewName::Main, &sql, &[]).unwrap();
+        common::nid(&id[0][0])
+    };
+    let (parse, log) = (summary("parse"), summary("log"));
+    let view: ViewName = "code@0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .unwrap();
+    kaban_store_sqlite::catalog_testing::publish_code_batch(
+        &store,
+        &scratch.db(),
+        &view,
+        WriteBatch::new(WorkspaceId::default(), vec![]),
+        &log,
+        &parse,
+        "HISTORY",
+    )
+    .unwrap();
+    let cases = [
+        Case {
+            name: "an outgoing per-commit hop",
+            pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[r:HISTORY]->(b) \
+                          COLUMNS (a.summary AS a, b.summary AS b, r.rel AS rel))",
+            hand_sql: "SELECT a.summary, b.summary, e.rel FROM nodes a \
+                       JOIN expand(a.id, 'HISTORY', 1, 1500) e JOIN nodes b ON b.id = e.id \
+                       WHERE e.kind = 'edge'",
+            params: &[],
+            expected: &[&["log", "parse", "HISTORY"]],
+        },
+        Case {
+            name: "an incoming per-commit hop",
+            pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (b:Entity)<-[:HISTORY]-(a) \
+                          COLUMNS (b.summary AS b, a.summary AS a))",
+            hand_sql: "SELECT b.summary, a.summary FROM nodes b \
+                       JOIN reverse_closure(b.id, 'HISTORY', 1, 1500) e \
+                       JOIN nodes a ON a.id = e.from_id WHERE e.kind = 'edge'",
+            params: &[],
+            expected: &[&["parse", "log"]],
+        },
+        Case {
+            name: "an undirected per-commit hop",
+            pattern_sql: "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:HISTORY]-(b) \
+                          COLUMNS (a.summary AS a, b.summary AS b))",
+            hand_sql: "SELECT a.summary, b.summary FROM nodes a \
+                       JOIN expand(a.id, 'HISTORY', 1, 1500) e JOIN nodes b ON b.id = e.id \
+                       WHERE e.kind = 'edge' UNION ALL SELECT b.summary, a.summary FROM nodes a \
+                       JOIN expand(a.id, 'HISTORY', 1, 1500) e JOIN nodes b ON b.id = e.id \
+                       WHERE e.kind = 'edge'",
+            params: &[],
+            expected: &[&["log", "parse"], &["parse", "log"]],
+        },
+    ];
+    check(&store, &view, &cases);
 }

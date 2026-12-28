@@ -160,6 +160,68 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             "SELECT * FROM GRAPH_TABLE(kaban MATCH (a) WHERE a.id = $0 COLUMNS (a.id AS x))",
             Refused("parameter $0"),
         ),
+        // Traversal: bounded hops only; a per-commit relationship is reached at a code@ view.
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[*]->(b) COLUMNS (b.id AS x))",
+            Refused("unbounded [*]"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:RELATES_TO*2..]->(b) COLUMNS (b.id AS x))",
+            Refused("unbounded [*]"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[*0..2]->(b) COLUMNS (b.id AS x))",
+            Refused("zero-length relationship"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[*3..1]->(b) COLUMNS (b.id AS x))",
+            Refused("variable-length bounds"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[*1..256]->(b) COLUMNS (b.id AS x))",
+            Refused("variable-length bounds"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:HISTORY]->(b) COLUMNS (b.id AS x))",
+            Refused("HISTORY"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[:HISTORY*1..2]->(b) COLUMNS (b.id AS x))",
+            Refused("HISTORY"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[r*1..2]->(b) COLUMNS (r AS x))",
+            Refused("r"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH (a)-[r*1..2]->(b) COLUMNS (r.weight AS x))",
+            Refused("weight"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH shortestPath((a)-[r:RELATES_TO*..2]->(b)) \
+             COLUMNS (b.id AS x))",
+            Refused("shortestPath"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH shortestPath((a)-[:RELATES_TO*2..3]->(b)) \
+             COLUMNS (b.id AS x))",
+            Refused("shortestPath"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH p = shortestPath((a)-[:RELATES_TO*..2]->(b)) \
+             COLUMNS (b.id AS x))",
+            Refused("path binding"),
+        ),
+        case(
+            "SELECT * FROM GRAPH_TABLE(kaban MATCH allShortestPaths((a)-[:RELATES_TO*..2]->(b)) \
+             COLUMNS (b.id AS x))",
+            Refused("allShortestPaths"),
+        ),
+        case(
+            "SELECT x FROM GRAPH_TABLE(kaban MATCH (a {summary: 'harbor'})-[*1..2]->(b:Entity) \
+             COLUMNS (b.summary AS x)) WHERE x = 'nothing'",
+            Rows(&[]),
+        ),
         // PC-17: bracket depth, token count and memory are bounded before parsing.
         case(&nested, Limit("pattern_depth")),
         case(&shallow, Rows(&["log"])),
@@ -174,6 +236,64 @@ fn unsupported_patterns_and_scanner_limits_are_refused_by_name_beside_plain_sql_
             memory_bytes: Some(4 << 20),
             outcome: Rows(&["log"]),
         },
+    ];
+    let wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// QRY-03 and wave 2 item 2.1.4: a traversal its cap of 1500 cut never reads as complete, while
+/// exactly 1500 reached nodes are a complete answer.
+#[test]
+fn a_traversal_cut_by_its_cap_is_refused_and_a_complete_one_at_the_cap_answers() {
+    use kaban_core::{IngestStore, NewNode, NodeId, Op, WorkspaceId, WriteBatch};
+    let scratch = Scratch::new("pattern", "cap");
+    let store = kaban_store_sqlite::SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let node = |summary: &str| {
+        let id = NodeId::new();
+        let op = Op::UpsertNode {
+            id: id.clone(),
+            node: NewNode {
+                kind: "Fact".into(),
+                text: format!("the {summary} node"),
+                summary: Some(summary.into()),
+                ..Default::default()
+            },
+        };
+        (id, op)
+    };
+    let (wide, wide_op) = node("wide");
+    let (full, full_op) = node("full");
+    let mut ops = vec![wide_op, full_op];
+    for i in 0..1501 {
+        let (leaf, op) = node(&format!("leaf {i}"));
+        ops.push(op);
+        let hubs: &[&NodeId] = if i < 1500 { &[&wide, &full] } else { &[&wide] };
+        for hub in hubs {
+            ops.push(Op::UpsertEdge {
+                src: (*hub).clone(),
+                dst: leaf.clone(),
+                rel: "RELATES_TO".into(),
+                props: None,
+            });
+        }
+    }
+    store
+        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &common::ctx())
+        .unwrap();
+    let count = |hub: &str| {
+        format!(
+            "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH (h {{summary: '{hub}'}})-[*1..2]->(x) \
+             COLUMNS (x.id AS x))"
+        )
+    };
+    let cases = [
+        case(&count("wide"), Limit("cap")),
+        case(&count("full"), Rows(&["3000"])),
+        case(
+            "SELECT count(*) FROM GRAPH_TABLE(kaban MATCH shortestPath((h {summary: 'wide'})\
+             -[:RELATES_TO*..1]->(x)) COLUMNS (x.id AS x))",
+            Limit("cap"),
+        ),
     ];
     let wrong: Vec<String> = cases.iter().filter_map(|c| verdict(&store, c)).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");

@@ -3,15 +3,15 @@
 //! node, including the parser's `#[non_exhaustive]` fallthroughs, is refused by its name, so a
 //! valid prefix is never lowered with the rest dropped.
 use super::super::model::Model;
-use super::super::{limit, refused};
+use super::super::{ROW_CEILING, limit, refused};
 use crate::rollup::{identifier, literal};
 use kaban_core::query_budget::QueryBudget;
 use kaban_core::{Result, ViewName};
 use kaban_vtab::Value;
 use open_cypher::ast::{
     BinaryOperator as B, ClauseKind, Expr, ExprKind, IntegerRadix, LabelExpression,
-    LabelExpressionKind, LiteralKind, MatchClause, Name, NodePattern, ParameterName,
-    PathFactorKind, PathMode, ProjectionClause, ProjectionItemKind, QueryKind,
+    LabelExpressionKind, LiteralKind, MatchClause, Name, NodePattern, ParameterName, PathFactor,
+    PathFactorKind, PathMode, ProjectionClause, ProjectionItemKind, QuantifierKind, QueryKind,
     RelationshipDirection, RelationshipPattern, StatementKind, UnaryOperator,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,13 +108,31 @@ fn clause_name(clause: &ClauseKind) -> &'static str {
 enum Role {
     Node,
     Edge,
+    /// One correlated `expand` stream: a variable-length hop, a `shortestPath` pair or a
+    /// per-commit one-step edge.
+    Path,
 }
 
-/// One aliased row source of the subquery: a node or edge view.
+/// The `expand` columns a [`Role::Path`] variable reads.
+const PATH_COLUMNS: [&str; 5] = ["id", "depth", "kind", "from_id", "rel"];
+
+/// Which rows of its `expand` stream a [`Role::Path`] source keeps.
+#[derive(Clone, Copy)]
+enum Stream {
+    /// `*m..n` (GRA-08): node rows from depth `m` on and every edge row, the endpoint bound to
+    /// the row's `id`.
+    Hop { lower: u8 },
+    /// A `shortestPath` pair: node rows only, one per reached endpoint.
+    Pairs,
+    /// A per-commit one-step edge: edge rows only.
+    Edge,
+}
+
+/// One aliased row source of the subquery: a node or edge view, or a correlated `expand`.
 struct Source {
     role: Role,
     alias: String,
-    /// The quoted public view the source reads.
+    /// The quoted public view or the table-function call the source reads.
     view: String,
     /// The model object whose columns the view publishes: (`kind`, declared name).
     object: (&'static str, String),
@@ -124,6 +142,8 @@ struct Source {
     core: Option<String>,
     /// SQL for the edge's stored relationship name, for uniqueness and the core join.
     rel: String,
+    /// For a [`Role::Path`] source: the SQL its right node's id equals.
+    endpoint: String,
 }
 
 struct Lowering<'a> {
@@ -196,6 +216,7 @@ impl Lowering<'_> {
             on: Vec::new(),
             core: None,
             rel: String::new(),
+            endpoint: String::new(),
         });
         n
     }
@@ -249,7 +270,26 @@ impl Lowering<'_> {
         if part.kind.selector.is_some() {
             return Err(refused("path selector", "outside the pattern language"));
         }
-        let mut factors = part.kind.path.kind.factors.iter();
+        let (factors, shortest) = match part.kind.path.kind.factors.as_slice() {
+            [
+                PathFactor {
+                    kind:
+                        PathFactorKind::LegacyShortest {
+                            all: false,
+                            pattern,
+                        },
+                    ..
+                },
+            ] => (pattern.kind.factors.as_slice(), true),
+            factors => (factors, false),
+        };
+        if shortest && factors.len() != 3 {
+            return Err(refused(
+                "shortestPath",
+                "one relationship between two node patterns",
+            ));
+        }
+        let mut factors = factors.iter();
         let mut left = match factors.next().map(|f| &f.kind) {
             Some(PathFactorKind::Node(node)) => self.node(node, None)?,
             other => return Err(refused(factor_name(other), "outside the pattern language")),
@@ -263,12 +303,14 @@ impl Lowering<'_> {
                     "outside the pattern language",
                 ));
             };
-            let edge = self.edge(rel, left)?;
+            let edge = self.edge(rel, left, shortest)?;
             let right = match factors.next().map(|f| &f.kind) {
                 Some(PathFactorKind::Node(node)) => self.node(node, Some((edge, left, rel)))?,
                 other => return Err(refused(factor_name(other), "outside the pattern language")),
             };
-            edges.push(edge);
+            if self.sources[edge].role == Role::Edge {
+                edges.push(edge);
+            }
             left = right;
         }
         // Cypher binds each relationship at most once per MATCH.
@@ -332,6 +374,9 @@ impl Lowering<'_> {
                 self.sources[edge].alias.clone(),
             );
             let condition = match rel.direction.kind {
+                _ if self.sources[edge].role == Role::Path => {
+                    format!("{} = {r}.\"id\"", self.sources[edge].endpoint)
+                }
                 RelationshipDirection::Right => format!("{e}.\"dst\" = {r}.\"id\""),
                 RelationshipDirection::Left => format!("{e}.\"src\" = {r}.\"id\""),
                 RelationshipDirection::Undirected | RelationshipDirection::Both => format!(
@@ -348,12 +393,28 @@ impl Lowering<'_> {
         Ok(n)
     }
 
-    fn edge(&mut self, rel: &RelationshipPattern, left: usize) -> Result<usize> {
-        if rel.legacy_quantifier.is_some() || rel.graph_quantifier.is_some() {
-            return Err(refused("variable-length relationship", "not lowered yet"));
+    /// Binds a relationship pattern leaving node source `left`; inside `shortestPath` when
+    /// `shortest`.
+    fn edge(&mut self, rel: &RelationshipPattern, left: usize, shortest: bool) -> Result<usize> {
+        if rel.graph_quantifier.is_some() {
+            return Err(refused(
+                "graph quantifier",
+                "write a bounded [*m..n] inside the brackets",
+            ));
         }
+        let bounds = rel
+            .legacy_quantifier
+            .as_ref()
+            .map(|q| bounds(&q.kind))
+            .transpose()?;
         if let Some(variable) = &rel.variable {
             let var = name(variable)?;
+            if shortest {
+                return Err(refused(
+                    "shortestPath",
+                    "a relationship variable; read the path through shortest_path",
+                ));
+            }
             if self.vars.contains_key(var) {
                 return Err(refused(var, "a variable bound twice"));
             }
@@ -363,23 +424,39 @@ impl Lowering<'_> {
             rel_types(labels, &mut types)?;
         }
         let mut stored = Vec::new();
+        let mut per_commit = None;
         for t in &types {
             match self.object("rel", t)? {
-                Some((_, true)) => {
+                Some((_, true)) if matches!(self.view, ViewName::Main) => {
                     return Err(refused(
                         t,
-                        if matches!(self.view, ViewName::Main) {
-                            "a per-commit relationship is reached at a code@ view"
-                        } else {
-                            "per-commit relationship hops are not lowered yet"
-                        },
+                        "a per-commit relationship is reached at a code@ view",
                     ));
                 }
+                Some((_, true)) => per_commit = per_commit.or(Some(*t)),
                 Some((sql, false)) => stored.push(sql),
                 None => return Err(refused(t, "unknown relationship type")),
             }
         }
-        let n = if let ([t], [sql]) = (types.as_slice(), stored.as_slice()) {
+        let stream = match (bounds, per_commit) {
+            (Some((lower, _)), _) if shortest && lower != 1 => {
+                return Err(refused("shortestPath", "the lower bound is 1"));
+            }
+            (_, _) if shortest => Some(Stream::Pairs),
+            (Some((lower, _)), _) => Some(Stream::Hop { lower }),
+            (None, Some(t)) if !stored.is_empty() => {
+                return Err(refused(
+                    t,
+                    "a per-commit relationship alternates only with per-commit ones",
+                ));
+            }
+            (None, Some(_)) => Some(Stream::Edge),
+            (None, None) => None,
+        };
+        let n = if let Some(stream) = stream {
+            let upper = bounds.map_or(1, |(_, upper)| upper);
+            self.stream(rel, left, &types, upper, stream)?
+        } else if let ([t], [sql]) = (types.as_slice(), stored.as_slice()) {
             let n = self.push(Role::Edge, sql, ("rel", (*t).to_owned()));
             self.sources[n].rel = literal(t);
             n
@@ -398,17 +475,81 @@ impl Lowering<'_> {
         if let Some(variable) = &rel.variable {
             self.vars.insert(name(variable)?.to_owned(), n);
         }
-        let (e, l) = (&self.sources[n].alias, &self.sources[left].alias);
-        let condition = match rel.direction.kind {
-            RelationshipDirection::Right => format!("{e}.\"src\" = {l}.\"id\""),
-            RelationshipDirection::Left => format!("{e}.\"dst\" = {l}.\"id\""),
-            RelationshipDirection::Undirected | RelationshipDirection::Both => {
-                format!("({e}.\"src\" = {l}.\"id\" OR {e}.\"dst\" = {l}.\"id\")")
-            }
+        if self.sources[n].role == Role::Edge {
+            let (e, l) = (&self.sources[n].alias, &self.sources[left].alias);
+            let condition = match rel.direction.kind {
+                RelationshipDirection::Right => format!("{e}.\"src\" = {l}.\"id\""),
+                RelationshipDirection::Left => format!("{e}.\"dst\" = {l}.\"id\""),
+                RelationshipDirection::Undirected | RelationshipDirection::Both => {
+                    format!("({e}.\"src\" = {l}.\"id\" OR {e}.\"dst\" = {l}.\"id\")")
+                }
+                _ => return Err(refused("relationship direction", "not supported")),
+            };
+            self.sources[n].on.push(condition);
+        }
+        self.properties(n, rel.properties.as_deref(), rel.where_clause.as_deref())?;
+        Ok(n)
+    }
+
+    /// A correlated `expand(left, rels, upper, 1500, dir)` source keeping the `stream` rows;
+    /// untyped, it follows every relationship visible at the view.
+    fn stream(
+        &mut self,
+        rel: &RelationshipPattern,
+        left: usize,
+        types: &[&str],
+        upper: u8,
+        stream: Stream,
+    ) -> Result<usize> {
+        let rels = if types.is_empty() {
+            let main = matches!(self.view, ViewName::Main);
+            let visible: BTreeSet<&str> = self
+                .model
+                .rows
+                .iter()
+                .filter(|row| row.first().and_then(text) == Some("rel"))
+                .filter(|row| !(main && matches!(row.get(7), Some(Value::Integer(1)))))
+                .filter_map(|row| row.get(2).and_then(text))
+                .collect();
+            visible.into_iter().collect::<Vec<_>>().join(",")
+        } else {
+            types.join(",")
+        };
+        let dir = match rel.direction.kind {
+            RelationshipDirection::Right => "out",
+            RelationshipDirection::Left => "in",
+            RelationshipDirection::Undirected | RelationshipDirection::Both => "both",
             _ => return Err(refused("relationship direction", "not supported")),
         };
-        self.sources[n].on.push(condition);
-        self.properties(n, rel.properties.as_deref(), rel.where_clause.as_deref())?;
+        let l = self.sources[left].alias.clone();
+        let call = format!(
+            "expand({l}.\"id\", {}, {upper}, {ROW_CEILING}, '{dir}')",
+            literal(&rels)
+        );
+        let n = self.push(Role::Path, "", ("view", "expand".to_owned()));
+        let e = self.sources[n].alias.clone();
+        let source = &mut self.sources[n];
+        source.view = call;
+        source.endpoint = format!("{e}.\"id\"");
+        match stream {
+            Stream::Hop { lower } if lower > 1 => source.on.push(format!(
+                "({e}.\"kind\" = 'edge' OR {e}.\"depth\" >= {lower})"
+            )),
+            Stream::Hop { .. } => {}
+            Stream::Pairs => source.on.push(format!("{e}.\"kind\" = 'node'")),
+            Stream::Edge => {
+                source.on.push(format!("{e}.\"kind\" = 'edge'"));
+                // Edge rows run from `from_id` to `id` in the edge's own direction.
+                source.endpoint = match dir {
+                    "out" => format!("{e}.\"id\""),
+                    "in" => format!("{e}.\"from_id\""),
+                    _ => format!(
+                        "CASE WHEN {e}.\"from_id\" = {l}.\"id\" THEN {e}.\"id\" \
+                         ELSE {e}.\"from_id\" END"
+                    ),
+                };
+            }
+        }
         Ok(n)
     }
 
@@ -441,13 +582,19 @@ impl Lowering<'_> {
     /// The SQL for property `key` of source `n`: a column of its own view, else a core field
     /// of its `nodes` or `edges` row.
     fn property(&mut self, n: usize, key: &str) -> Result<String> {
+        if self.sources[n].role == Role::Path {
+            if !PATH_COLUMNS.contains(&key) {
+                return Err(refused(key, "unknown property"));
+            }
+            return Ok(format!("{}.{}", self.sources[n].alias, identifier(key)));
+        }
         let (kind, declared) = &self.sources[n].object;
         if let Some(column) = self.column(kind, declared, key) {
             return Ok(format!("{}.{}", self.sources[n].alias, identifier(&column)));
         }
         let core = match self.sources[n].role {
             Role::Node => "nodes",
-            Role::Edge => "edges",
+            Role::Edge | Role::Path => "edges",
         };
         let Some(column) = self.column("view", core, key) else {
             return Err(refused(key, "unknown property"));
@@ -636,7 +783,7 @@ impl Lowering<'_> {
             if let Some(core) = &s.core {
                 let on = match s.role {
                     Role::Node => format!("{core}.\"id\" = {}.\"id\"", s.alias),
-                    Role::Edge => format!(
+                    Role::Edge | Role::Path => format!(
                         "{core}.\"src\" = {0}.\"src\" AND {core}.\"dst\" = {0}.\"dst\" \
                          AND {core}.\"rel\" = {1}",
                         s.alias, s.rel
@@ -644,7 +791,7 @@ impl Lowering<'_> {
                 };
                 let view = match s.role {
                     Role::Node => "nodes",
-                    Role::Edge => "edges",
+                    Role::Edge | Role::Path => "edges",
                 };
                 let _ = write!(sql, " JOIN {} AS {core} ON {on}", identifier(view));
             }
@@ -655,6 +802,43 @@ impl Lowering<'_> {
         sql.push(')');
         Ok(sql)
     }
+}
+
+/// The `(lower, upper)` hops of a `[*m..n]` quantifier: the upper bound is required, the lower
+/// one defaults to 1, and both lie in 1..=255 (the `expand` depth range).
+fn bounds(q: &QuantifierKind) -> Result<(u8, u8)> {
+    let (lower, upper) = match q {
+        QuantifierKind::Fixed(n) => (Some(n), n),
+        QuantifierKind::Range {
+            lower,
+            upper: Some(upper),
+        } => (lower.as_ref(), upper),
+        QuantifierKind::ZeroOrMore
+        | QuantifierKind::OneOrMore
+        | QuantifierKind::Range { upper: None, .. } => {
+            return Err(refused("unbounded [*]", "write an upper bound, [*m..n]"));
+        }
+        _ => return Err(refused("quantifier", "write a bounded [*m..n]")),
+    };
+    let hops = |n: &str| {
+        n.parse::<u8>()
+            .map_err(|_| refused("variable-length bounds", "at most 255 hops"))
+    };
+    let lower = lower.map_or(Ok(1), |n| hops(n))?;
+    let upper = hops(upper)?;
+    if lower == 0 {
+        return Err(refused(
+            "zero-length relationship",
+            "a variable-length hop starts at 1",
+        ));
+    }
+    if lower > upper {
+        return Err(refused(
+            "variable-length bounds",
+            "the lower bound exceeds the upper one",
+        ));
+    }
+    Ok((lower, upper))
 }
 
 /// The one label name of a node pattern.

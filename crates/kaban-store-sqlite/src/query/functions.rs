@@ -40,6 +40,15 @@ const fn column(name: &'static str, kind: ColumnKind, hidden: bool) -> ColumnDef
     }
 }
 
+/// An argument column a call may leave out.
+const fn optional(name: &'static str, kind: ColumnKind) -> ColumnDef {
+    ColumnDef {
+        name,
+        kind,
+        argument: Some(Arg { required: false }),
+    }
+}
+
 use ColumnKind::{Integer, Real, Text};
 /// `search(q, k)`: the top `k` (at most 1500) matches by score, ties by public `NodeId`, emitted
 /// in that order; a statement whose matches `k` cut reports `truncated`, as for its final row
@@ -50,12 +59,12 @@ const SEARCH: &[ColumnDef] = &[
     column("q", Text, true),
     column("k", Integer, true),
 ];
-/// `expand(src, rels, depth, cap)`: `src` is one or more comma-separated `NodeId`s, `rels` a
-/// comma-separated list of relation names and `cap` bounds the distinct nodes reached across
-/// all of them (GRA-01, GRA-04). Each reached node is one `kind = 'node'` row with its first
-/// depth; each edge met, back-edges included, is one `kind = 'edge'` row from `from_id` along
-/// `rel` to `id` (GRA-08). A cut reports `truncated`. `closure` follows outgoing edges and
-/// `reverse_closure` incoming ones, as `expand` does.
+/// `expand(src, rels, depth, cap[, dir])`: `src` is one or more comma-separated `NodeId`s, `rels`
+/// a comma-separated list of relation names and `cap` bounds the distinct nodes reached across
+/// all of them (GRA-01, GRA-04); the optional `dir` (`out`, the default, `in` or `both`) picks
+/// the edges followed. Each reached node is one `kind = 'node'` row with its first depth; each
+/// edge met, back-edges included, is one `kind = 'edge'` row from `from_id` along `rel` to `id`
+/// in the edge's own direction (GRA-08). A cut reports `truncated`.
 const EXPAND: &[ColumnDef] = &[
     column("id", Text, false),
     column("depth", Integer, false),
@@ -66,7 +75,11 @@ const EXPAND: &[ColumnDef] = &[
     column("rels", Text, true),
     column("max_depth", Integer, true),
     column("cap", Integer, true),
+    optional("dir", Text),
 ];
+/// `closure(src, rels, depth, cap)` follows outgoing edges and `reverse_closure` incoming ones:
+/// `expand` without its `dir`.
+const CLOSURE: &[ColumnDef] = EXPAND.split_at(EXPAND.len() - 1).0;
 /// `time_window_expand(src, rels, since, until, depth, cap)`: `closure` along edges created
 /// within the inclusive window of epoch milliseconds.
 const TIME_WINDOW: &[ColumnDef] = &[
@@ -212,8 +225,8 @@ pub(super) const FUNCTIONS: &[(&str, &[ColumnDef])] = &[
     ("model", MODEL),
     ("body", BODY),
     ("expand", EXPAND),
-    ("closure", EXPAND),
-    ("reverse_closure", EXPAND),
+    ("closure", CLOSURE),
+    ("reverse_closure", CLOSURE),
     ("time_window_expand", TIME_WINDOW),
     ("reachable", REACHABLE),
     ("shortest_path", PATH),
@@ -247,7 +260,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "expand",
-        "Every node reached from src along outgoing rels edges once (kind node, with its first depth), then every edge met, back-edges included (kind edge, from from_id along rel to id). cap bounds the distinct nodes reached from all sources; a cut sets truncated.",
+        "Every node reached from src along rels edges in dir (out, the default; in; both) once (kind node, with its first depth), then every edge met, back-edges included (kind edge, from from_id along rel to id). cap bounds the distinct nodes reached from all sources; a cut sets truncated.",
     ),
     (
         "closure",
@@ -372,6 +385,10 @@ pub(super) struct Payload<'a, 'conn> {
     /// Each `search(q, k)` ranking this statement computed, kept for its point lookups.
     ranked: RefCell<Vec<(String, usize, Rc<Ranked>)>>,
     pub(super) truncated: Cell<bool>,
+    /// The cap of a traversal (`expand`, `closure`, `reverse_closure`, `time_window_expand`)
+    /// that cut its reached nodes, kept apart from search top-k and whole-graph ranking cuts: a
+    /// pattern statement refuses it rather than read it as complete (QRY-03).
+    pub(super) traversal_cut: Cell<Option<u32>>,
     pub(super) error: RefCell<Option<StoreError>>,
 }
 
@@ -426,6 +443,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             uses_graph: Cell::new(false),
             ranked: RefCell::new(Vec::new()),
             truncated: Cell::new(false),
+            traversal_cut: Cell::new(None),
             error: RefCell::new(None),
         })
     }
@@ -774,8 +792,10 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                     };
                 }
                 ("rels", Value::Text(names)) => rels = Some(names),
-                // NodeId arguments, looked up when the function reads them.
-                ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_)) => {}
+                // NodeId arguments, looked up when the function reads them; `expand` called
+                // without its optional `dir` follows outgoing edges.
+                ("src" | "dst" | "a" | "b" | "n" | "nodes" | "seeds", Value::Text(_))
+                | ("dir", Value::Null) => {}
                 (argument, _) => return Err(refused(argument, "wrong argument type")),
             }
         }
@@ -818,6 +838,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 .map_err(fail)?;
                 let (r, hold) = reached.into_parts();
                 self.truncated.set(self.truncated.get() || r.truncated);
+                if r.truncated {
+                    self.traversal_cut.set(Some(caps.rows));
+                }
                 let nodes = r.nodes.iter().map(|&(n, depth)| {
                     [
                         Out::Node(n),
