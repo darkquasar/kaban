@@ -1,8 +1,596 @@
-//! `kaban bench code` (spec 11): registered by T6; its owning task fills it.
+//! `kaban bench code --repo <checkout> --commits N` (spec 11 T16 Step 7; COD-01 to COD-03): the
+//! last `N` first-parent commits of a git checkout, each imported by the real producer
+//! (`kaban-index index --db`) twice: over its parent into one chain project P, and alone into a
+//! fresh project `Q_k`. At every `code@C_k` the chain must answer as the commit imported alone
+//! (the S3 gate); the storage, read and rekey figures are measurements reported against their
+//! targets, a miss recorded with its raw numbers, never a failure.
+//!
+//! ```text
+//!   --repo R ==> git clone (scratch; R is never touched) ==> rev-list --first-parent -n N HEAD
+//!   per commit C_k, oldest first:  git checkout --detach C_k
+//!        kaban-index index --db P    (code@C_k over code@C_{k-1}; a base at k = 0)
+//!        kaban-index index --db Q_k  (a base)
+//!   dedup  : bytes of P / sum of bytes of Q_k (target <= 0.2)
+//!   per depth k, P and Q_k at code@C_k, every id read back as its stable key:
+//!     gate : present nodes, the code_node facts of each, the outgoing edges of each
+//!            (expand, depth 1: every node is a neighbour probe), occurrences per file,
+//!            snippets equal; the rows P holds and C_k does not are absent from Q_k
+//!     read : code_node + expand on up to 1,000 symbols, P / Q_k p50 (<= 2x, informational)
+//!     rekey: code_meta's `import:rekeyed_keys` / present non-local nodes (< 0.2%)
+//!   ==> one JSONL line per depth, then the summary line (also printed); exit 1 when a gate fails
+//! ```
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// Not delivered yet: refused with exit 4.
-pub(crate) fn run() -> ExitCode {
-    super::not_delivered("code")
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// The git checkout whose history is imported (cloned first, never modified)
+    #[arg(long)]
+    repo: PathBuf,
+    /// How many consecutive first-parent commits, ending at the checkout's HEAD
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(2..))]
+    commits: u32,
+    /// Where to write the measurement as JSONL
+    #[arg(long, default_value = "code.jsonl")]
+    out: PathBuf,
+    /// The `kaban-index` binary (default: the one beside this binary)
+    #[arg(long)]
+    kaban_index: Option<PathBuf>,
+    /// `<lang>=<absolute path>`, passed to every `kaban-index index`
+    #[arg(long)]
+    indexer: Vec<String>,
+    /// `--isolation` of every `kaban-index index` (default: its configuration)
+    #[arg(long)]
+    isolation: Option<String>,
+}
+
+/// Without the benchmark feature, refuse with the same exit as the other catalog benchmarks.
+#[cfg(not(feature = "bench"))]
+pub(crate) fn run(args: &Args) -> ExitCode {
+    let _ = (
+        &args.repo,
+        args.commits,
+        &args.out,
+        &args.kaban_index,
+        &args.indexer,
+        &args.isolation,
+    );
+    crate::cli::stubs::not_available("bench code", "feature bench")
+}
+
+#[cfg(feature = "bench")]
+pub(crate) fn run(args: &Args) -> ExitCode {
+    imp::run(args).unwrap_or_else(|err| {
+        crate::cli::output::print_failure(&format!("{err:#}"));
+        ExitCode::FAILURE
+    })
+}
+
+#[cfg(feature = "bench")]
+mod imp {
+    use super::Args;
+    use crate::bench::report::{machine_profile, raw_series};
+    use anyhow::{Context, Result, bail, ensure};
+    use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, Spec};
+    use kaban_core::{CommitSha, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, ViewName};
+    use kaban_store_sqlite::SqliteStore;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsString;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
+    use std::time::{Duration, Instant};
+
+    /// The store's row ceiling: one page of a listing.
+    const PAGE: usize = 1500;
+    /// Every code rel, for the edge probes.
+    const RELS: &str = "code:REFERENCES,code:CONTAINS,code:DEFINED_IN,code:IMPLEMENTS,\
+                        code:IMPLEMENTS_MEMBER,code:TESTED_BY,code:TYPE_OF";
+    /// The code row kinds (`code.yaml`), each keyed by its stable key.
+    const KINDS: [&str; 3] = ["Symbol", "CodeFile", "CodeLocal"];
+    const READ_PROBES: usize = 1000;
+    const STATEMENT_TIME: Duration = Duration::from_secs(60);
+    const PRODUCER_DEADLINE: Duration = Duration::from_hours(2);
+    const GIT_DEADLINE: Duration = Duration::from_mins(30);
+    const DEDUP_TARGET: f64 = 0.2;
+    const READ_TARGET: f64 = 2.0;
+    const REKEY_TARGET: f64 = 0.002;
+
+    pub(super) fn run(args: &Args) -> Result<ExitCode> {
+        let tool = match &args.kaban_index {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?.with_file_name("kaban-index"),
+        };
+        let dir = std::env::temp_dir().join(format!("kaban-code-{}", NodeId::new()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let result = measure(args, &tool, &dir);
+        fs::remove_dir_all(&dir)?;
+        let (lines, valid) = result?;
+        let mut out = fs::File::create(&args.out)?;
+        for line in &lines {
+            writeln!(out, "{line}")?;
+        }
+        if let Some(summary) = lines.last() {
+            crate::cli::output::print_json_pretty(summary)?;
+        }
+        ensure!(
+            valid,
+            "a chained code view disagrees with its commit imported alone"
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+
+    /// The child processes of one run: `git` and `kaban-index` under the run's `KABAN_HOME`.
+    struct Children<'a> {
+        tool: &'a Path,
+        home: PathBuf,
+        checkout: PathBuf,
+        args: &'a Args,
+    }
+
+    impl Children<'_> {
+        /// Run `exec args` in `cwd` through `/bin/sh`, which first closes the descriptors this
+        /// process holds without close-on-exec (a launcher's lock): `kaban-index` refuses to
+        /// start with one. Returns stdout; a failed or killed child is an error with its stderr.
+        fn spawn(
+            &self,
+            exec: &Path,
+            args: &[OsString],
+            cwd: &Path,
+            deadline: Duration,
+        ) -> Result<String> {
+            let mut env = EnvAllowlist::new();
+            for name in ["HOME", "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME"] {
+                env.carry(name)?;
+            }
+            env.insert("KABAN_HOME", &self.home)?;
+            let mut script = String::from("exec");
+            for fd in kaban_core::process::inheritable_fds()? {
+                let _ = write!(script, " {fd}>&-");
+            }
+            script.push_str("\nexec \"$0\" \"$@\"\n");
+            let mut command: Vec<OsString> = vec!["-c".into(), script.into(), exec.into()];
+            command.extend(args.iter().cloned());
+            let outcome = kaban_core::process::run(Spec {
+                exec: Exec::Path("/bin/sh".into()),
+                args: command,
+                cwd,
+                env,
+                deadline,
+                stdout_cap: 1 << 20,
+                stderr_cap: 64 << 10,
+                monitors: Vec::new(),
+                join_bound: Duration::from_secs(5),
+                inherited_fds: InheritedFds::Tolerate,
+            })?;
+            match outcome.status {
+                Some(status) if status.success() && outcome.killed.is_none() => {
+                    Ok(String::from_utf8(outcome.stdout)?)
+                }
+                status => bail!(
+                    "{} {:?} failed ({status:?}, killed {:?}): {}",
+                    exec.display(),
+                    args.first(),
+                    outcome.killed,
+                    String::from_utf8_lossy(&outcome.stderr).trim()
+                ),
+            }
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) -> Result<String> {
+            let args: Vec<OsString> = args.iter().map(Into::into).collect();
+            self.spawn(Path::new("git"), &args, cwd, GIT_DEADLINE)
+        }
+
+        /// `kaban-index <args>` from the checkout, its JSON report.
+        fn kaban_index(&self, args: &[OsString]) -> Result<Value> {
+            let out = self.spawn(self.tool, args, &self.checkout, PRODUCER_DEADLINE)?;
+            serde_json::from_str(&out).context("kaban-index printed no JSON report")
+        }
+
+        /// Import the checked-out commit into the project at `project/kaban.db`: its counts and
+        /// the producer's wall time.
+        fn index(&self, project: &Path) -> Result<Value> {
+            fs::create_dir_all(project)?;
+            let mut args: Vec<OsString> = vec![
+                "index".into(),
+                "--repo".into(),
+                self.checkout.clone().into(),
+                "--db".into(),
+                project.join("kaban.db").into(),
+            ];
+            for indexer in &self.args.indexer {
+                args.extend(["--indexer".into(), indexer.into()]);
+            }
+            if let Some(isolation) = &self.args.isolation {
+                args.extend(["--isolation".into(), isolation.into()]);
+            }
+            let start = Instant::now();
+            let report = self.kaban_index(&args)?;
+            Ok(
+                json!({"wall_ms": start.elapsed().as_millis(), "counts": report["counts"],
+                "isolation": report["isolation"]}),
+            )
+        }
+    }
+
+    fn measure(args: &Args, tool: &Path, dir: &Path) -> Result<(Vec<Value>, bool)> {
+        let started = Instant::now();
+        let home = dir.join("home");
+        fs::DirBuilder::new().mode(0o700).create(&home)?;
+        let children = Children {
+            tool,
+            home,
+            checkout: dir.join("checkout"),
+            args,
+        };
+        let repo = args.repo.as_os_str().to_string_lossy();
+        let checkout = children.checkout.to_string_lossy();
+        children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
+        let n = args.commits.to_string();
+        let listed = children.git(
+            &children.checkout,
+            &["rev-list", "--first-parent", "--max-count", &n, "HEAD"],
+        )?;
+        let mut commits = listed
+            .lines()
+            .map(str::parse)
+            .collect::<Result<Vec<CommitSha>, _>>()?;
+        commits.reverse();
+        ensure!(
+            commits.len() == usize::try_from(args.commits)?,
+            "the checkout's first-parent history holds {} commits",
+            commits.len()
+        );
+        children.kaban_index(&[
+            "trust".into(),
+            "--repo".into(),
+            children.checkout.clone().into(),
+        ])?;
+
+        let chain = dir.join("chain");
+        let alone = |k: usize| dir.join(format!("alone-{k}"));
+        let mut imports = Vec::new();
+        for (k, commit) in commits.iter().enumerate() {
+            children.git(
+                &children.checkout,
+                &["checkout", "-q", "--detach", commit.as_str()],
+            )?;
+            imports.push(
+                json!({"chain": children.index(&chain)?, "alone": children.index(&alone(k))?}),
+            );
+        }
+        // the bytes before a read opens a project
+        let chain_bytes = entry_bytes(&chain)?;
+        let mut alone_bytes: BTreeMap<String, u64> = BTreeMap::new();
+        for k in 0..commits.len() {
+            for (name, bytes) in entry_bytes(&alone(k))? {
+                *alone_bytes.entry(name).or_default() += bytes;
+            }
+        }
+
+        let keys = children.home.join("keys");
+        let p = SqliteStore::open(&chain.join("kaban.db"), &keys)?;
+        let mut lines = Vec::new();
+        let mut valid = true;
+        let (mut rekeyed, mut rekey_nodes, mut worst_read) = (0, 0, 0.0_f64);
+        for (k, commit) in commits.iter().enumerate() {
+            let q = SqliteStore::open(&alone(k).join("kaban.db"), &keys)?;
+            let view = ViewName::Code(commit.clone());
+            let layered = observe(&p, &view)?;
+            let flat = observe(&q, &view)?;
+            let (gate, pass) = gate(&layered, &flat);
+            valid &= pass;
+            let read = read_cost(&p, &q, &view, &layered, &flat)?;
+            worst_read = worst_read.max(read["ratio_p50"].as_f64().unwrap_or(f64::NAN));
+            let nodes = layered
+                .nodes
+                .keys()
+                .filter(|k| !k.starts_with("CodeLocal "))
+                .count();
+            let rekey = rekeyed_keys(&p, &view)?;
+            if k > 0 {
+                rekeyed += rekey;
+                rekey_nodes += nodes;
+            }
+            let rate = rekey as f64 / nodes.max(1) as f64;
+            lines.push(json!({"op":"code_depth","depth":k,"commit":commit.as_str(),
+                "import":imports[k],"gate":gate,"read":read,
+                "rekey":{"rekeyed":rekey,"nodes":nodes,"rate":rate,"target_below":REKEY_TARGET,
+                    "within_target":rate < REKEY_TARGET}}));
+        }
+        let (chain_total, alone_total) = (
+            chain_bytes.values().sum::<u64>(),
+            alone_bytes.values().sum::<u64>(),
+        );
+        let ratio = chain_total as f64 / alone_total.max(1) as f64;
+        let rekey_rate = rekeyed as f64 / rekey_nodes.max(1) as f64;
+        lines.push(json!({"op":"code_chain","commits":commits.len(),
+            "repo_commits":commits.iter().map(CommitSha::as_str).collect::<Vec<_>>(),
+            "gate_pass_every_depth":valid,
+            "dedup":{"chain_bytes":chain_total,"standalone_bytes_sum":alone_total,"ratio":ratio,
+                "target_at_most":DEDUP_TARGET,"within_target":ratio <= DEDUP_TARGET,
+                "chain_by_entry":chain_bytes,"standalone_by_entry":alone_bytes,
+                "measured":"file lengths under each project directory after every import"},
+            "read":{"worst_ratio_p50":worst_read,"target_at_most":READ_TARGET,
+                "within_target":worst_read <= READ_TARGET,"informational":true},
+            "rekey":{"rekeyed":rekeyed,"nodes":rekey_nodes,"rate":rekey_rate,
+                "target_below":REKEY_TARGET,"within_target":rekey_rate < REKEY_TARGET,
+                "measured":"depths 1.. (a base reports none)"},
+            "producer_runs":2 * commits.len(),"wall_s":started.elapsed().as_secs_f64(),
+            "machine":machine_profile(),"results_valid":valid}));
+        Ok((lines, valid))
+    }
+
+    /// The bytes under each top-level entry of `dir` (file lengths, recursively).
+    fn entry_bytes(dir: &Path) -> Result<BTreeMap<String, u64>> {
+        fn bytes(path: &Path) -> Result<u64> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() {
+                return Ok(meta.len());
+            }
+            fs::read_dir(path)?.try_fold(0, |sum, entry| Ok(sum + bytes(&entry?.path())?))
+        }
+        fs::read_dir(dir)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    bytes(&entry.path())?,
+                ))
+            })
+            .collect()
+    }
+
+    fn limits() -> QueryLimits {
+        QueryLimits {
+            time: STATEMENT_TIME,
+            rows: u32::try_from(PAGE).unwrap_or(u32::MAX),
+            memory_bytes: 256 << 20,
+            ..QueryLimits::default()
+        }
+    }
+
+    fn query(
+        store: &SqliteStore,
+        view: &ViewName,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<kaban_core::RowSet> {
+        let statement = Statement {
+            view: view.clone(),
+            sql: sql.into(),
+            params: params.iter().map(|p| SqlValue::Text((*p).into())).collect(),
+        };
+        store
+            .query(&statement, &limits())
+            .with_context(|| format!("{sql} at {view}"))
+    }
+
+    /// Every row of `sql`, a statement over a stable key `s.key` (its first cell) taking the
+    /// last key seen as `?1`, page by page.
+    fn by_key(store: &SqliteStore, view: &ViewName, sql: &str) -> Result<Vec<Vec<SqlValue>>> {
+        let mut out = Vec::new();
+        let mut last = String::new();
+        loop {
+            let page = query(
+                store,
+                view,
+                &format!("{sql} WHERE s.key > ?1 ORDER BY s.key LIMIT {PAGE}"),
+                &[&last],
+            )?
+            .rows;
+            let full = page.len() == PAGE;
+            if let Some(SqlValue::Text(key)) = page.last().and_then(|row| row.first()) {
+                last.clone_from(key);
+            }
+            out.extend(page);
+            if !full {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// What one project answers at one code view, every id read back as `<kind> <key>`.
+    #[derive(Default)]
+    struct Observed {
+        /// Each present node's `code_node` facts.
+        nodes: BTreeMap<String, String>,
+        /// Each present node's id.
+        ids: BTreeMap<String, String>,
+        /// The rows the view does not hold.
+        absent: BTreeSet<String>,
+        /// Each present node's outgoing edges (`rel target`, sorted).
+        edges: BTreeMap<String, Vec<String>>,
+        /// Each present file's occurrences, sorted.
+        occurrences: BTreeMap<String, Vec<String>>,
+        /// Each present symbol's snippet.
+        snippets: BTreeMap<String, String>,
+        /// Nodes whose edges reached the `expand` cap (compared as returned).
+        capped: usize,
+    }
+
+    fn observe(store: &SqliteStore, view: &ViewName) -> Result<Observed> {
+        let mut seen = Observed::default();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let mut facts = Vec::new();
+        for kind in KINDS {
+            let sql = format!(
+                "SELECT s.key, s.id, c.present, c.file, c.def_start_line, c.def_start_col, \
+                 c.def_end_line, c.def_end_col, c.enc_start_line, c.enc_start_col, c.enc_end_line, \
+                 c.enc_end_col, c.roles, c.raw, c.language, c.is_test \
+                 FROM \"code:{kind}\" s JOIN code_node(s.id) c"
+            );
+            for row in by_key(store, view, &sql)? {
+                let (SqlValue::Text(key), SqlValue::Text(id)) = (&row[0], &row[1]) else {
+                    bail!("a {kind} row without a key or an id");
+                };
+                let name = format!("{kind} {key}");
+                names.insert(id.clone(), name.clone());
+                if row[2] == SqlValue::Integer(1) {
+                    seen.ids.insert(name.clone(), id.clone());
+                    facts.push((name, row));
+                } else {
+                    seen.absent.insert(name);
+                }
+            }
+        }
+        let keyed = |v: &SqlValue| match v {
+            SqlValue::Text(text) => names.get(text).cloned().unwrap_or_else(|| text.clone()),
+            other => format!("{other:?}"),
+        };
+        for (name, row) in facts {
+            let cells: Vec<String> = row[3..].iter().map(keyed).collect();
+            seen.nodes.insert(name, cells.join(" "));
+        }
+        let expand = format!("SELECT kind, from_id, rel, id FROM expand(?1, '{RELS}', 1, {PAGE})");
+        for (name, id) in &seen.ids {
+            let set = query(store, view, &expand, &[id])?;
+            seen.capped += usize::from(set.truncated);
+            let mut edges: Vec<String> = set
+                .rows
+                .iter()
+                .filter(|r| r[0] == SqlValue::Text("edge".into()))
+                .map(|r| format!("{} {} {}", keyed(&r[1]), keyed(&r[2]), keyed(&r[3])))
+                .collect();
+            edges.sort();
+            seen.edges.insert(name.clone(), edges);
+        }
+        for name in seen.ids.keys().filter(|n| n.starts_with("CodeFile ")) {
+            let path = &name["CodeFile ".len()..];
+            let mut rows = Vec::new();
+            loop {
+                let sql = format!(
+                    "SELECT id, start_line, start_col, end_line, end_col, roles, enclosing \
+                     FROM code_occurrences_in_file(?1) ORDER BY id, start_line, start_col, \
+                     end_line, end_col, roles, enclosing LIMIT {PAGE} OFFSET {}",
+                    rows.len()
+                );
+                let page = query(store, view, &sql, &[path])?.rows;
+                let full = page.len() == PAGE;
+                rows.extend(
+                    page.iter()
+                        .map(|r| r.iter().map(keyed).collect::<Vec<_>>().join(" ")),
+                );
+                if !full {
+                    break;
+                }
+            }
+            rows.sort();
+            seen.occurrences.insert(name.clone(), rows);
+        }
+        let snippets = by_key(
+            store,
+            view,
+            "SELECT s.key, c.snippet FROM \"code:Symbol\" s JOIN code_snippet(s.id) c",
+        )?;
+        for row in snippets {
+            let name = format!("Symbol {}", keyed(&row[0]));
+            if seen.ids.contains_key(&name) {
+                seen.snippets.insert(name, keyed(&row[1]));
+            }
+        }
+        Ok(seen)
+    }
+
+    /// The S3 gate of the chain `p` against the commit alone `q`, and whether it passes.
+    fn gate(p: &Observed, q: &Observed) -> (Value, bool) {
+        let differ = |a: &BTreeMap<String, String>, b: &BTreeMap<String, String>| {
+            a.iter().filter(|(k, v)| b.get(*k) != Some(v)).count()
+        };
+        let nodes_equal = p.nodes.keys().eq(q.nodes.keys());
+        let removed_absent = p.absent.iter().all(|k| !q.nodes.contains_key(k));
+        let definition_mismatches = differ(&p.nodes, &q.nodes);
+        let neighbour_mismatches = p
+            .edges
+            .iter()
+            .filter(|(k, v)| q.edges.get(*k) != Some(v))
+            .count();
+        let edges_equal = p.edges == q.edges;
+        let occurrences_equal = p.occurrences == q.occurrences;
+        let snippet_mismatches =
+            differ(&p.snippets, &q.snippets) + differ(&q.snippets, &p.snippets);
+        let pass = nodes_equal
+            && removed_absent
+            && definition_mismatches == 0
+            && edges_equal
+            && occurrences_equal
+            && snippet_mismatches == 0;
+        let count = |m: &BTreeMap<String, Vec<String>>| m.values().map(Vec::len).sum::<usize>();
+        (
+            json!({"nodes":p.nodes.len(),"nodes_alone":q.nodes.len(),"nodes_equal":nodes_equal,
+                "removed":p.absent.len(),"removed_absent":removed_absent,
+                "definition_mismatches":definition_mismatches,"edges":count(&p.edges),
+                "edges_alone":count(&q.edges),"edges_equal":edges_equal,
+                "neighbour_probes":p.edges.len(),"neighbour_mismatches":neighbour_mismatches,
+                "expand_capped":p.capped,"occurrences":count(&p.occurrences),
+                "occurrences_equal":occurrences_equal,"snippets":p.snippets.len(),
+                "snippet_mismatches":snippet_mismatches,"pass":pass}),
+            pass,
+        )
+    }
+
+    /// Warm `code_node` + `expand` on up to [`READ_PROBES`] present symbols, paired per probe:
+    /// the chain `p` at depth k (layered) against the commit alone `q` (one base, flat).
+    fn read_cost(
+        p: &SqliteStore,
+        q: &SqliteStore,
+        view: &ViewName,
+        layered: &Observed,
+        flat: &Observed,
+    ) -> Result<Value> {
+        let symbols: Vec<(&String, &String)> = layered
+            .ids
+            .iter()
+            .filter(|(name, _)| name.starts_with("Symbol "))
+            .filter_map(|(name, id)| flat.ids.get(name).map(|alone| (id, alone)))
+            .collect();
+        let step = symbols.len().div_ceil(READ_PROBES).max(1);
+        let probes: Vec<_> = symbols.into_iter().step_by(step).collect();
+        let expand = format!("SELECT id FROM expand(?1, '{RELS}', 1, {PAGE})");
+        let probe = |store: &SqliteStore, id: &str| -> Result<f64> {
+            let start = Instant::now();
+            query(store, view, "SELECT * FROM code_node(?1)", &[id])?;
+            query(store, view, &expand, &[id])?;
+            Ok(start.elapsed().as_secs_f64() * 1e6)
+        };
+        for (chained, alone) in &probes {
+            probe(p, chained)?;
+            probe(q, alone)?;
+        }
+        let (mut layered_us, mut flat_us) = (Vec::new(), Vec::new());
+        for (chained, alone) in &probes {
+            layered_us.push(probe(p, chained)?);
+            flat_us.push(probe(q, alone)?);
+        }
+        let (layered, flat) = (raw_series(&layered_us), raw_series(&flat_us));
+        let ratio = layered["p50_us"].as_f64().unwrap_or(f64::NAN)
+            / flat["p50_us"].as_f64().unwrap_or(f64::NAN);
+        Ok(
+            json!({"probes":probes.len(),"layered":layered,"flat":flat,"ratio_p50":ratio,
+            "target_at_most":READ_TARGET,"within_target":ratio <= READ_TARGET,"informational":true,
+            "call_boundary":"one code_node and one depth-1 expand statement per probe, warm, \
+                after one warm-up pass; layered = the chain project, flat = the commit alone"}),
+        )
+    }
+
+    /// How many keys the import of the view's commit rekeyed (`code_meta`'s
+    /// `import:rekeyed_keys`, a JSON array as text; none when absent).
+    fn rekeyed_keys(store: &SqliteStore, view: &ViewName) -> Result<usize> {
+        let rows = query(store, view, "SELECT meta FROM code_meta()", &[])?.rows;
+        let Some(SqlValue::Text(meta)) = rows.first().and_then(|row| row.first()) else {
+            return Ok(0);
+        };
+        let meta: Value = serde_json::from_str(meta)?;
+        let Some(Value::String(rekeyed)) = meta.get("import:rekeyed_keys") else {
+            return Ok(0);
+        };
+        let rekeyed: Vec<Value> = serde_json::from_str(rekeyed)?;
+        Ok(rekeyed.len())
+    }
 }

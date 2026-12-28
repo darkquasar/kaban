@@ -165,8 +165,8 @@ enum BenchCg {
     Rollup(bench::rollup::Args),
     /// The query bench
     Query(bench::query::Args),
-    /// The code graph bench
-    Code,
+    /// Code layers from the producer: chain against standalone at every depth
+    Code(bench::code::Args),
     /// The git history bench
     Git,
     /// Judge public-service recall and retain paired warm lexical/fuzzy timing evidence
