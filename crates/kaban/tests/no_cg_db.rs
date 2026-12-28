@@ -22,8 +22,8 @@ impl Scratch {
     /// A directory under `/tmp` whose `go-drivers` child has the fixture root's length, so the
     /// SCIP's project root can be rewritten in place (every protobuf length stays valid).
     fn new() -> Self {
-        let base = fs::canonicalize("/tmp").unwrap();
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = fs::canonicalize("/tmp").unwrap();
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let prefix = format!("kbnocg{}-{n}", std::process::id());
         let width = FIXTURE_ROOT.len() - base.as_os_str().len() - "//go-drivers".len();
@@ -316,6 +316,52 @@ fn kaban_finds_an_indexed_symbol_in_the_repository_workspace() {
     assert!(
         detail.starts_with("n: 1;") && detail.contains("#Gone().") && !detail.contains("#Open()."),
         "the anchors are checked against the imported rows: {detail}"
+    );
+}
+
+#[test]
+fn remember_derives_a_symbol_from_the_workspace_it_writes_to() {
+    let fx = Fixture::new();
+    fx.index_ok(&[("KABAN_WORKSPACE", "drivers-team")]);
+    let anchor = serde_json::json!({
+        "repo": "go-drivers", "commit": "730da84", "tool": "manual",
+        "relative_path": "drivers/postgres.go", "name_path": "PostgresDriver/Open",
+    });
+    let db = fx.db.to_str().unwrap();
+    let out = kaban(
+        &fx.home,
+        &fx.repo,
+        &[
+            "--db",
+            db,
+            "remember",
+            "Fact",
+            "the postgres driver opens a pool",
+            "--workspace-id",
+            "drivers-team",
+            "--ref",
+            &anchor.to_string(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "remember: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let conn = rusqlite::Connection::open(&fx.db).unwrap();
+    let symbol: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(props, '$.symbol') FROM node \
+             WHERE kind = 'CodeRef' AND workspace_id = 'drivers-team'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        symbol.as_deref(),
+        Some(OPEN_KEY),
+        "the key comes from the rows of the request's workspace"
     );
 }
 

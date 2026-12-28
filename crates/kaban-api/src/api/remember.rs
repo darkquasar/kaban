@@ -147,7 +147,7 @@ impl KabanApi {
         let mut refs: Vec<NewNode> = Vec::new();
         for w in &p.refs {
             let gated = self.gate_coderef(t, w, &mut red)?;
-            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref())?;
+            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref(), &workspace_id)?;
             let stored = CodeRef::try_from(gated)?;
             refs.push(NewNode {
                 kind: "CodeRef".into(),
@@ -325,9 +325,9 @@ impl KabanApi {
 
     /// The typed steps after the gate, on one gated ref (G1-F9, SO-2, §4.4): the `symbol`
     /// grammar (stored normalised), the 40-hex canonicalisation of `snapshot_commit`, the
-    /// derivation of `symbol` from `relative_path` and `name_path` through the workspace's
-    /// imported `Symbol` rows (only for this process's repository, G1-S7; an explicit `symbol`
-    /// is never looked up), and the `observed_at` default. Without readable rows the
+    /// derivation of `symbol` from `relative_path` and `name_path` through the imported `Symbol`
+    /// rows of `ws`, the workspace the ref is written to (only for this process's repository,
+    /// G1-S7; an explicit `symbol` is never looked up), and the `observed_at` default. Without readable rows the
     /// derivation is skipped and nothing fails.
     ///
     /// The derived key comes from an import admitted under the policy of its index time, so it
@@ -342,6 +342,7 @@ impl KabanApi {
         red: &mut Vec<String>,
         mut w: CodeRefWire,
         head: Option<&HeadInput>,
+        ws: &str,
     ) -> Result<CodeRefWire, ApiError> {
         if let Some(s) = &w.symbol {
             w.symbol = Some(coderef::check_symbol(s)?);
@@ -354,7 +355,6 @@ impl KabanApi {
             && w.repo == self.config.repo.as_deref().unwrap_or("")
         {
             let path = w.relative_path.replace('\\', "/");
-            let ws = self.config.workspace.as_str();
             if let Some(key) = coderef::derive_symbol(&*self.store, ws, &path, name_path)? {
                 if self.gate(t, "refs.symbol", &key, red)? != key {
                     return Err(coderef::symbol_invalid());
