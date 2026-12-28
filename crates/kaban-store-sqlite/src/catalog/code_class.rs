@@ -1044,34 +1044,57 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        dir: std::path::PathBuf,
-        store: SqliteStore,
-    }
+    /// A scratch directory, removed however the test ends.
+    struct Scratch(std::path::PathBuf);
 
-    impl Drop for Fixture {
+    impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    /// c1 <- c2 <- c3 <- c4 and the fork c2 <- c5, folding at depth 2: c3, c4 and c5 each hold
-    /// a base and a layer other views share under their own deltas.
-    fn fixture(name: &str) -> Fixture {
-        let dir =
-            std::env::temp_dir().join(format!("kaban-code-fold-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = CatalogCfg {
+    struct Fixture {
+        store: SqliteStore,
+        dir: Scratch,
+    }
+
+    impl Fixture {
+        /// Close the store, then open it again under `cfg`.
+        fn reopen(self, cfg: CatalogCfg) -> Self {
+            let Self { store, dir } = self;
+            drop(store);
+            Self {
+                store: open(&dir.0, cfg),
+                dir,
+            }
+        }
+    }
+
+    fn open(dir: &std::path::Path, cfg: CatalogCfg) -> SqliteStore {
+        SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))
+            .unwrap()
+            .with_catalog_config(cfg)
+            .unwrap()
+    }
+
+    /// Folding at depth 2, never by the delta ratio.
+    fn fold_cfg() -> CatalogCfg {
+        CatalogCfg {
             fold_depth: 2,
             fold_delta_ratio: 1000.0,
             view_retention: 100,
             ..CatalogCfg::default()
-        };
-        let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))
-            .unwrap()
-            .with_catalog_config(cfg)
-            .unwrap();
+        }
+    }
+
+    /// c1 <- c2 <- c3 <- c4 and the fork c2 <- c5, folding by `cfg` (at depth 2 c3, c4 and c5
+    /// each hold a base and a layer other views share under their own deltas).
+    fn fixture(name: &str, cfg: CatalogCfg) -> Fixture {
+        let dir =
+            std::env::temp_dir().join(format!("kaban-code-fold-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = open(&dir, cfg);
         let commits = [
             commit(1, None, &[("s1", Some(1)), ("s2", Some(5))]),
             // s2 vanishes, s3 arrives, s1 moves
@@ -1092,7 +1115,10 @@ mod tests {
                 .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
                 .unwrap();
         }
-        Fixture { dir, store }
+        Fixture {
+            store,
+            dir: Scratch(dir),
+        }
     }
 
     const LIVE: [u8; 5] = [1, 2, 3, 4, 5];
@@ -1181,11 +1207,10 @@ mod tests {
             maintenance_memory_mib: 16,
             ..CatalogCfg::default()
         };
-        let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))
-            .unwrap()
-            .with_catalog_config(cfg)
-            .unwrap();
-        let f = Fixture { dir, store };
+        let f = Fixture {
+            store: open(&dir, cfg),
+            dir: Scratch(dir),
+        };
         // twenty keys of 1 MiB: the report's key list alone passes 16 MiB
         let keys: Vec<String> = (0..20)
             .map(|i| format!("{i:02}{}", "k".repeat(1 << 20)))
@@ -1202,7 +1227,7 @@ mod tests {
 
     #[test]
     fn a_folded_code_view_answers_as_the_merged_view_and_keeps_held_extents() {
-        let f = fixture("fold");
+        let f = fixture("fold", fold_cfg());
         let merged = answers(&f.store);
         let before: Vec<_> = (1..=5).map(|i| chain(&f.store, i)).collect();
         assert_eq!(before[3].len(), 4, "c4: a base and three layers");
@@ -1228,7 +1253,7 @@ mod tests {
 
     #[test]
     fn a_reader_pinned_before_a_fold_keeps_its_graph() {
-        let f = fixture("pinned");
+        let f = fixture("pinned", fold_cfg());
         let view = ViewName::Code(sha(4));
         let budget = QueryBudget::new(64 << 20, None);
         let nodes = |pin: &Pin| {
@@ -1259,6 +1284,147 @@ mod tests {
             nodes(&pin),
             held,
             "the pinned reader's graph after the fold"
+        );
+    }
+
+    /// Folding by the delta ratio `ratio` only.
+    fn ratio_cfg(ratio: f64) -> CatalogCfg {
+        CatalogCfg {
+            fold_depth: 1000,
+            fold_delta_ratio: ratio,
+            view_retention: 100,
+            ..CatalogCfg::default()
+        }
+    }
+
+    #[test]
+    fn a_code_view_folds_only_once_its_layers_pass_the_delta_ratio() {
+        let f = fixture("ratio", ratio_cfg(1000.0));
+        let before = chain(&f.store, 4);
+        let len = |id: i64| -> f64 {
+            f.store
+                .lock()
+                .query_row("SELECT kbx_len FROM cat_extent WHERE id = ?1", [id], |r| {
+                    r.get::<_, u32>(0)
+                })
+                .map(f64::from)
+                .unwrap()
+        };
+        let base = len(before[0].0);
+        let layers: f64 = before[1..].iter().map(|e| len(e.0)).sum();
+        // the smallest ratio c4's layers do not pass
+        let mut at = layers / base;
+        while layers > at * base {
+            at = at.next_up();
+        }
+        let f = f.reopen(ratio_cfg(at));
+        f.store.compact().unwrap();
+        assert_eq!(chain(&f.store, 4), before, "layers at the ratio stay");
+        let f = f.reopen(ratio_cfg(at * (1.0 - 1e-9)));
+        f.store.compact().unwrap();
+        assert_eq!(chain(&f.store, 4).len(), 1, "layers past the ratio fold");
+    }
+
+    /// Where [`crash_role`] finds the store it compacts.
+    #[cfg(feature = "failpoints")]
+    const CRASH_DIR: &str = "KABAN_TEST_CODE_CRASH_DIR";
+
+    /// The child of [`crash_at`]: compact the store at `CRASH_DIR` folding at depth 2, dying
+    /// at the armed point; a child that survives exits with status 3.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    #[ignore = "the crashing role of the code crash-point cases"]
+    fn crash_role() {
+        let Ok(dir) = std::env::var(CRASH_DIR) else {
+            return;
+        };
+        open(std::path::Path::new(&dir), fold_cfg())
+            .compact()
+            .unwrap();
+        std::process::exit(3);
+    }
+
+    /// Kill a child folding the code views at `point`, reopen and recover: every view answers
+    /// as before, no extent a view holds is dead, and the catalog verifies. Returns c4's chain
+    /// before and after.
+    #[cfg(feature = "failpoints")]
+    fn crash_at(point: &str) -> [Vec<(i64, String, bool)>; 2] {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        // the other classes compact first: the child's work is the code fold alone
+        let f = fixture(&point.replace('.', "-"), ratio_cfg(1000.0));
+        f.store.compact().unwrap();
+        let merged = answers(&f.store);
+        let before = chain(&f.store, 4);
+        let Fixture { store, dir } = f;
+        drop(store);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "catalog::code_class::tests::crash_role",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CRASH_DIR, &dir.0)
+            .env(super::super::fail::ARM, point)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{point}: the child did not die in time");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), Some(9), "{point}: {status:?}");
+        let f = Fixture {
+            store: open(&dir.0, fold_cfg()),
+            dir,
+        };
+        f.store.recover_catalog().unwrap();
+        let report = f.store.verify_catalog().unwrap();
+        assert_eq!(report.inconsistencies(), 0, "{point}: {report:?}");
+        assert_eq!(answers(&f.store), merged, "{point}: every view as before");
+        for i in LIVE {
+            for (id, _, dead) in chain(&f.store, i) {
+                assert!(!dead, "{point}: c{i} holds the dead extent {id}");
+            }
+        }
+        [before, chain(&f.store, 4)]
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_code_fold_killed_after_its_append_leaves_every_view_as_it_was() {
+        let [before, after] = crash_at("publish.after_append");
+        assert_eq!(after, before);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_code_fold_killed_before_its_commit_leaves_every_view_as_it_was() {
+        let [before, after] = crash_at("publish.before_commit");
+        assert_eq!(after, before);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn a_reclamation_killed_mid_punch_after_a_code_fold_keeps_every_held_extent() {
+        let [_, after] = crash_at("reclaim.mid_punch");
+        assert_eq!(
+            after.len(),
+            1,
+            "the fold published before the punch: {after:?}"
         );
     }
 }
