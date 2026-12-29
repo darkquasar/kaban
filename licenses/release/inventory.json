@@ -2233,14 +2233,6 @@
     },
     {
       "license": "MIT OR Apache-2.0",
-      "name": "sqlite-vfs",
-      "notices": {
-        "LICENSE": "db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a"
-      },
-      "version": "0.2.0"
-    },
-    {
-      "license": "MIT OR Apache-2.0",
       "name": "stable_deref_trait",
       "notices": {
         "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
@@ -2984,19 +2976,19 @@
   ],
   "inputs": {
     ".cargo/config.toml": "f2e2fc8a56c1cf62697357291c53fe0321748664ac3abf68cce3f5c6970f06e5",
-    "Cargo.lock": "13dc3760d9ff2849238bd2fa5b24508dc032f90fc2d0d4ae830c60e370c4fdee",
+    "Cargo.lock": "466055ef09e2ca913f5c0a119ba05e57f4b62e743e7360930f3d5caf71bcd82c",
     "Cargo.toml": "f6d1e684a2b5fe5f6148410c353d6fc84c1914f686bc2a88ebe6a821c07b41df",
-    "crates/kaban-api/Cargo.toml": "73687fa5fa58015f7ec2c20901a3d4b95484ae0b5f2d38313182d196bf9d4d17",
-    "crates/kaban-codegraph/Cargo.toml": "6c8d67acaf1146426d68cee04ae060d3f9caa26700115797b47b90adad770a99",
+    "crates/kaban-api/Cargo.toml": "29dfadfa8a1b1559313f2a905fe386802775631ac0385cf29c9071c3bec3f655",
+    "crates/kaban-codegraph/Cargo.toml": "02bb34c92697074a1d030729f10edda327060dd17f6d9d34ccc581c592397bb3",
     "crates/kaban-core/Cargo.toml": "5378550d96b113f15559a4f8c7a38f4e0d2f26dcc1b644d9c640baf05af72e7d",
     "crates/kaban-index-graph/Cargo.toml": "f75a9e25e4a6837ba6a36b93b04295e937ac1fdc35cce1f66bf29e6c1b7226cb",
     "crates/kaban-index-tantivy/Cargo.toml": "e10b51abb72b61b0dd005135680741173e33b253d3e594a567576451266b2537",
-    "crates/kaban-index/Cargo.toml": "5d02c9a9ac8689573110b50c30ed5f4e048b3b1f905ce7b0315d436203fb677e",
+    "crates/kaban-index/Cargo.toml": "3e97d9fa3a107e4702938ec6d8684b1487ddc82580b34712267b5d8c81f2758e",
     "crates/kaban-ingest/Cargo.toml": "e78d235170a59d4abbed306de52b66a475f67d08df32dff48fd0d5703d82726a",
     "crates/kaban-policy/Cargo.toml": "9785c2500a62b391594002610c5485385de7496e34ce1be3c42bcfec43ed1949",
-    "crates/kaban-store-sqlite/Cargo.toml": "d79467c2e196917574535df59c333a906813170c1772a034b075d79e0506a80a",
+    "crates/kaban-store-sqlite/Cargo.toml": "b6986f877d009c8e37a94d4c98d0ce67d5f6fd11f844e9895b6165bf34ef9826",
     "crates/kaban-vtab/Cargo.toml": "907ce4281121acdcf7ee4f53459d85740a0cceb75865ca8d4c048cc09eb8e229",
-    "crates/kaban/Cargo.toml": "ad8844fcf1badf6730c52d00e33dfb76acb7f6bc9029244ab5c26655066ba172",
+    "crates/kaban/Cargo.toml": "06d5c2b7037a5a1d10ad39b0a6ede261f075dce007b36d45eb8ba1eeecae6134",
     "licenses/release/upstream/alloc-stdlib-0.3.0-LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
     "licenses/release/upstream/brotli-9.0.0-LICENSE.MIT": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94",
     "licenses/release/upstream/datasketches-0.2.0-LICENSE": "2a93522cc3e0d15510a70e0e7aaf33dc6a1588c39ca4a5c60c4b0121ed25eaf4",
@@ -3033,20 +3025,20 @@
   "schema": 1,
   "targets": {
     "aarch64-apple-darwin": {
-      "bundle_sha256": "c4daa88282fdf2ffe5b3e56647005e126df1181591f2a01ad1240ea2ab58b19a",
-      "dependencies": 331
+      "bundle_sha256": "fc5632ab76cabebc87b61bb52eb5a6ffd622449d143948640f4262baff99ee17",
+      "dependencies": 330
     },
     "aarch64-unknown-linux-gnu": {
-      "bundle_sha256": "6aa24d2456ac200ff4424d7cc38458dde21fbb46acc2becffcdbf03c3923e374",
-      "dependencies": 328
+      "bundle_sha256": "9b2df19f1acd81694c2b5cb94b82ef40450abacc6503586a9e494deffc4ee2b5",
+      "dependencies": 327
     },
     "x86_64-unknown-linux-gnu": {
-      "bundle_sha256": "34c472cd84728cf80b719668ae8424b57791757e661689a197caa3446185949b",
-      "dependencies": 329
+      "bundle_sha256": "aa232dc8b7c5e018c57a6bec3aeba75763b545866e1a33f619c8a39146f8901a",
+      "dependencies": 328
     },
     "x86_64-unknown-linux-musl": {
-      "bundle_sha256": "47f36d02360006d33a65daead87c2206006a7b71105bdbaed84881551b193ec6",
-      "dependencies": 329
+      "bundle_sha256": "01950394998860de344c34f7b0698f47732778273af24e228f6d2dab4ca4d77f",
+      "dependencies": 328
     }
   }
 }
