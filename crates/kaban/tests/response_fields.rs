@@ -34,8 +34,10 @@ const REMOVED_PATHS: [(&str, &str); 12] = [
 ];
 
 /// The `outputSchema` path prefixes a tool may gain: the `stats.producers` rows (PC-16), the
-/// budget rows they carry and the catalog's `stats.indexes` rows (PC-16, spec 11 T6).
-const ADDED_PREFIXES: [(&str, &str); 5] = [
+/// budget rows they carry, the catalog's `stats.indexes` rows (PC-16, spec 11 T6) and the
+/// `recall.truncated` flag (spec 11 T18).
+const ADDED_PREFIXES: [(&str, &str); 6] = [
+    ("recall", "/truncated"),
     ("stats", "/producers"),
     ("stats", "#ProducerRow/"),
     ("stats", "#BudgetRow/"),
