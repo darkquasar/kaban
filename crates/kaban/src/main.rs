@@ -5,7 +5,6 @@
 
 mod bench;
 mod cli;
-mod lease_keeper;
 mod mcp;
 mod scrub;
 

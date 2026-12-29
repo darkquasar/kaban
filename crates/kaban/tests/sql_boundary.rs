@@ -297,10 +297,8 @@ fn no_sql_or_rusqlite_outside_the_store_crate_in_production_sources() {
     let root = workspace_root();
     let sources = production_sources(&root);
     assert!(
-        sources
-            .iter()
-            .any(|p| p.ends_with("kaban/src/lease_keeper.rs")),
-        "the walker must reach crates/kaban/src/lease_keeper.rs; saw {} files",
+        sources.iter().any(|p| p.ends_with("kaban/src/scrub.rs")),
+        "the walker must reach crates/kaban/src/scrub.rs; saw {} files",
         sources.len()
     );
     assert!(
