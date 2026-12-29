@@ -58,14 +58,6 @@ pub const NODES_IN_FILE: &str = node_rows!("SELECT id FROM code_nodes_in_file(?2
 pub const NODES_IN_LINES: &str =
     node_rows!("SELECT id FROM code_nodes_in_ranges(?2, ?3, ?4)", "TRUE");
 
-/// [`NODES_IN_LINES`] for the file row with the public id `?2` (`nodes_in_ranges`, one
-/// statement per interval).
-pub const NODES_IN_FILE_LINES: &str = node_rows!(
-    "SELECT r.id FROM \"code:CodeFile\" AS cf \
-     JOIN code_nodes_in_ranges(cf.path, ?3, ?4) AS r WHERE cf.id = ?2",
-    "TRUE"
-);
-
 /// The innermost non-local nodes of the file row with the public id `?2` whose enclosing
 /// range touches the inclusive 0-based lines `?3` to `?4` (`nodes_in_enclosing_ranges`, one
 /// statement per interval; GIT-04: a candidate holding another's range is dropped).

@@ -35,7 +35,7 @@ pub use limits::{Depth, Limits};
 pub use queries::SqliteCodeReader;
 pub use reader::{
     CodeGraphReader, FileId, HeadCache, HeadInput, How, IsolationTier, Meta, NodeId, NodeRow,
-    Policy, Resolved, RowId, SnapshotRef, reader_policy_flag,
+    Policy, Resolved, RowId, SnapshotRef,
 };
 pub use r#ref::{Ref, check_repo_relative_path, parse_ref};
 pub use symbol::{Descriptor, Symbol, format, name, normalise_version, parent, parse};

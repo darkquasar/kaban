@@ -637,28 +637,6 @@ impl CodeGraphReader for SqliteCodeReader {
         self.rows(nodes::NODES_IN_LINES, &[text_arg(path), line.clone(), line])
     }
 
-    fn nodes_in_ranges(
-        &self,
-        file: &RowId,
-        ranges: &[(u32, u32)],
-    ) -> Result<Vec<NodeRow>, ReadError> {
-        let mut out: Vec<NodeRow> = Vec::new();
-        for &(from, to) in ranges.iter().filter(|(from, to)| from <= to) {
-            let args = [
-                text_arg(file.as_str()),
-                SqlValue::Integer(i64::from(from)),
-                SqlValue::Integer(i64::from(to)),
-            ];
-            for row in self.rows(nodes::NODES_IN_FILE_LINES, &args)? {
-                if !out.iter().any(|r| r.id == row.id) {
-                    out.push(row);
-                }
-            }
-        }
-        out.sort_by(|a, b| (&a.path, &a.r#ref).cmp(&(&b.path, &b.r#ref)));
-        Ok(out)
-    }
-
     fn nodes_in_enclosing_ranges(
         &self,
         file: &RowId,

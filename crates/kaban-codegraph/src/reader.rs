@@ -66,16 +66,6 @@ impl Policy {
     }
 }
 
-/// [`Policy::of`] over `meta.policy_version` (cg-join-v1 §4: the caller compares the
-/// snapshot's version with the live one).
-#[must_use]
-pub fn reader_policy_flag(meta: &Meta, live_policy_version: &str) -> Policy {
-    Policy::of(
-        meta.get("policy_version").map(String::as_str),
-        live_policy_version,
-    )
-}
-
 /// The `meta` table as a map; the keys of stage1-spec §4.1.
 pub type Meta = BTreeMap<String, String>;
 
@@ -286,18 +276,6 @@ pub trait CodeGraphReader {
     /// # Errors
     /// [`ReadError`].
     fn by_path_line(&self, path: &str, line: u32) -> Result<Vec<NodeRow>, ReadError>;
-
-    /// Nodes of `file` whose definition range touches any `(from, to)` line interval (inclusive,
-    /// 0-based; `from > to` is empty and matches nothing), by `(path, ref)`, under the same
-    /// half-open rule as `by_path_line`.
-    ///
-    /// # Errors
-    /// [`ReadError`].
-    fn nodes_in_ranges(
-        &self,
-        file: &RowId,
-        ranges: &[(u32, u32)],
-    ) -> Result<Vec<NodeRow>, ReadError>;
 
     /// The innermost non-local nodes of `file` whose enclosing range touches each `(from, to)`
     /// line interval (inclusive, 0-based; `from > to` matches nothing), under the same
