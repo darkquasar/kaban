@@ -1088,10 +1088,10 @@ struct NodeState {
 /// workspaces were bound were moved to `default` by migration 0002).
 pub(crate) const WS_COL: &str = "n.workspace_id";
 
-/// Not a history version (spec 11 T19): no commit `git:CHANGES` the row. The live listing and
-/// the document index status skip history documents; `stats` and `recall` still see them.
-const NOT_HISTORY: &str =
-    "NOT EXISTS (SELECT 1 FROM edge h WHERE h.dst = n.rid AND h.rel = 'git:CHANGES')";
+/// Not a history version (spec 11 T19): no Document the git history producer marked
+/// `history` (the row's own mark, whatever became of its edges). The live listing and the
+/// document index status skip history documents; `stats` and `recall` still see them.
+const NOT_HISTORY: &str = "(n.kind != 'Document' OR json_extract(n.props, '$.history') IS NOT 1)";
 
 /// Rust twin of [`WS_COL`]: does `node` belong to `ws` (`None` = no filter)?
 pub(crate) fn in_workspace(node: &Node, ws: Option<&str>) -> bool {

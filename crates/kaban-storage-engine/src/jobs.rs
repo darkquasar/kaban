@@ -59,6 +59,7 @@ pub(crate) fn pending(
     let rows = conn.prepare("SELECT n.id,json_extract(n.props,'$.path'),n.content_hash,n.rev FROM node n
         WHERE n.workspace_id=?1 AND n.kind='Document' AND n.lifecycle='active'
         AND json_extract(n.props,'$.owner')='kaban-ingest' AND json_type(n.props,'$.path')='text'
+        AND json_extract(n.props,'$.history') IS NOT 1
         AND (?3 IS NULL OR substr(json_extract(n.props,'$.path'),1,length(?3))=?3)
         AND NOT EXISTS(SELECT 1 FROM derived_artifact a WHERE a.source_rid=n.rid AND a.workspace_id=?1 AND a.producer=?2
           AND json_extract(a.source_rev,'$.content_hash')=n.content_hash)

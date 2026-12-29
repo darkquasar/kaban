@@ -302,14 +302,17 @@ pub trait IngestStore: Send + Sync {
         workspace_id: &str,
     ) -> Result<DocumentIndexSummary>;
     /// `forget --document <path>` in one write transaction (spec 11 T19, owner decision
-    /// 2026-12-29): apply `batch` (the live Document's forget, no ops when none is stored) and
-    /// tombstone every history version of `path` in the batch's workspace, whichever repository
-    /// wrote it and whatever its lifecycle (a stored, not purged Document that a `git_history`
-    /// `CHANGES` edge from a Commit targets), with the active and archived Sections and Chunks
-    /// of its `git_history` `PART_OF` edges (Chunk -> Section -> Document). The versions are
-    /// listed inside the transaction and their children tombstoned by id, a page at a time.
-    /// Returns the report (`tombstoned` summed) and the smallest id of a history Document
-    /// (`None` when no version is stored).
+    /// 2026-12-29): apply `batch` (the live Document's forget, no ops when none is stored),
+    /// record the path's forget key and tombstone every history version of `path` in the
+    /// batch's workspace, whichever repository wrote it and whatever its lifecycle (a stored,
+    /// not purged Document the git history producer marked `history`), with the active and
+    /// archived Sections and Chunks of the path it marked, whatever became of their edges. The
+    /// versions are listed inside the transaction and tombstoned by id, a page at a time. A
+    /// Document upsert of `batch` whose props are no longer the stored row's plus the
+    /// `forgotten` mark (the row changed since it was read) writes nothing: the report's
+    /// `stale_source` is 1, for the caller to read the row again. Returns the report
+    /// (`tombstoned` summed) and the smallest id of a history Document (`None` when no version
+    /// is stored).
     ///
     /// # Errors
     /// `NotFound` when `batch` has no ops and no version is stored (nothing is written),
@@ -320,11 +323,12 @@ pub trait IngestStore: Send + Sync {
         path: &str,
         ctx: &WriteCtx,
     ) -> Result<(BatchReport, Option<String>)>;
-    /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): a tombstoned or purged
-    /// Document of the path that a `git_history` `CHANGES` edge targets (any repository's
-    /// version) or that carries the `forgotten` mark of `forget --document`. The history
-    /// producer writes no version of a forgotten path, and a batch that `CHANGES` one writes
-    /// nothing and reports it in `stale_source`.
+    /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): the forget key that
+    /// [`Self::forget_path`] records is stored, whatever became of the forgotten rows (a live
+    /// Document ingested again does not unforget the path). The history producer writes no
+    /// version of a forgotten path, and a batch whose `git_history` `CHANGES` targets one
+    /// (the target's path from the batch's last upsert of it) writes nothing and reports it in
+    /// `stale_source`.
     ///
     /// # Errors
     /// Backend errors.

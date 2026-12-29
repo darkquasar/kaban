@@ -250,9 +250,10 @@ impl SqliteStore {
         })
     }
 
-    /// The body of [`kaban_core::IngestStore::forget_path`]: the history versions are listed
-    /// inside the write transaction, so a history commit lands wholly before the forget (and is
-    /// forgotten) or after it (and finds the path forgotten).
+    /// The body of [`kaban_core::IngestStore::forget_path`]: the batch's Documents are checked
+    /// against their stored rows, the path's forget key is written and the history versions
+    /// are listed inside the write transaction, so a history commit lands wholly before the
+    /// forget (and is forgotten) or after it (and finds the path forgotten).
     pub(super) fn forget_path_impl(
         &self,
         mut batch: WriteBatch,
@@ -279,6 +280,13 @@ impl SqliteStore {
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
             let tx = txn.conn();
+            if changed_since_read(tx, ws, &batch)? {
+                let stale = BatchReport {
+                    stale_source: 1,
+                    ..BatchReport::default()
+                };
+                return Ok((stale, None));
+            }
             let roots: Vec<String> = {
                 let mut st = tx
                     .prepare_cached(&format!(
@@ -291,25 +299,23 @@ impl SqliteStore {
             if batch.ops.is_empty() && roots.is_empty() {
                 return Err(StoreError::NotFound(path.to_owned()));
             }
+            tx.execute(
+                "INSERT INTO index_meta(key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
+                [forget_key(ws, path)],
+            )
+            .sql()?;
             let workspace = batch.workspace_id.clone();
             batch.ops.extend(tombstones(&roots));
             let mut report = self.apply_batch_body(tx, ws, batch)?;
-            // the versions' sections and chunks by id, a page at a time: a tombstoned page
-            // leaves the listing
-            let parts = format!(
-                "WITH root(rid) AS (SELECT n.rid FROM node n WHERE {HISTORY_ROOT}), \
-                 section(rid) AS (SELECT e.src FROM edge e JOIN root r ON e.dst = r.rid \
-                 JOIN node s ON s.rid = e.src WHERE e.rel = 'PART_OF' \
-                 AND e.producer = 'git_history' AND s.kind = 'Section' AND s.workspace_id = ?1), \
-                 chunk(rid) AS (SELECT e.src FROM edge e JOIN section p ON e.dst = p.rid \
-                 JOIN node c ON c.rid = e.src WHERE e.rel = 'PART_OF' \
-                 AND e.producer = 'git_history' AND c.kind = 'Chunk' AND c.workspace_id = ?1) \
-                 SELECT n.id FROM node n WHERE n.rid IN (SELECT rid FROM section \
-                 UNION SELECT rid FROM chunk) AND n.lifecycle IN ('active', 'archived') LIMIT ?3"
-            );
+            // the versions' sections and chunks by their own mark, a page at a time (whatever
+            // became of their edges): a tombstoned page leaves the listing
+            let parts = "SELECT n.id FROM node n WHERE n.kind IN ('Section', 'Chunk') \
+                 AND n.workspace_id = ?1 AND json_extract(n.props, '$.path') = ?2 \
+                 AND json_extract(n.props, '$.history') = 1 \
+                 AND n.lifecycle IN ('active', 'archived') LIMIT ?3";
             loop {
                 let page: Vec<String> = {
-                    let mut st = tx.prepare_cached(&parts).sql()?;
+                    let mut st = tx.prepare_cached(parts).sql()?;
                     let rows = st.query_map(params![ws, path, PAGE], |r| r.get(0)).sql()?;
                     rows.collect::<rusqlite::Result<_>>().sql()?
                 };
@@ -362,6 +368,10 @@ impl SqliteStore {
         let mut upserted: Vec<i64> = Vec::new();
         for op in &batch.ops {
             match op {
+                // a history row's first writer keeps it, decided here in the transaction
+                Op::UpsertNode { id, node } if is_history(node) && stored(tx, id)? => {
+                    report.record(id, &node.kind, OutcomeKind::Unchanged);
+                }
                 Op::UpsertNode { id, node } => {
                     upserted.push(Self::upsert_node(tx, &tenant, id, node, None, &mut report)?);
                 }
@@ -562,43 +572,104 @@ impl Scored {
 }
 
 /// A history version of the path `?2` in the workspace `?1` (spec 11 T19), whatever its
-/// lifecycle short of purged: a Document of the path that a `git_history` `CHANGES` edge from a
-/// Commit of the workspace targets. The path is read from the props (the body is encoded).
+/// lifecycle short of purged: a Document of the path the git history producer marked
+/// `history`, whichever repository wrote it. The path is read from the props (the body is
+/// encoded).
 const HISTORY_ROOT: &str = "n.kind = 'Document' AND n.workspace_id = ?1 \
-     AND json_extract(n.props, '$.path') = ?2 AND n.lifecycle != 'purged' AND EXISTS (\
-     SELECT 1 FROM edge h JOIN node c ON c.rid = h.src WHERE h.dst = n.rid \
-     AND h.rel = 'git:CHANGES' AND h.producer = 'git_history' AND c.kind = 'git:Commit' \
-     AND c.workspace_id = ?1)";
+     AND json_extract(n.props, '$.path') = ?2 AND json_extract(n.props, '$.history') = 1 \
+     AND n.lifecycle != 'purged'";
 
-/// [`kaban_core::IngestStore::path_forgotten`]: a hidden Document of the path that a
-/// `git_history` `CHANGES` edge targets or that carries the `forgotten` mark of the document
-/// pipeline's `forget --document`.
-pub(super) fn path_forgotten(conn: &Connection, ws: &str, path: &str) -> Result<bool> {
-    let mut st = conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM node n WHERE n.kind = 'Document' \
-             AND n.workspace_id = ?1 AND json_extract(n.props, '$.path') = ?2 \
-             AND n.lifecycle IN ('tombstoned', 'purged') \
-             AND (json_extract(n.props, '$.forgotten') = 1 OR EXISTS (SELECT 1 FROM edge h \
-             WHERE h.dst = n.rid AND h.rel = 'git:CHANGES' AND h.producer = 'git_history')))",
-        )
-        .sql()?;
-    st.query_row(params![ws, path], |r| r.get(0)).sql()
+/// The `index_meta` key that records `path` forgotten in the workspace `ws` (spec 11 T19,
+/// owner decision 2026-12-29): a digest, so the forgotten path itself is not stored again.
+fn forget_key(ws: &str, path: &str) -> String {
+    let digest = kaban_policy::sha256_hex(format!("{ws}\0{path}").as_bytes());
+    format!("forgotten_path:{digest}")
 }
 
-/// How many `git:CHANGES` edges of `batch` target a version of a forgotten path, checked inside
-/// the batch's transaction (spec 11 T19): the target's path comes from the batch's upsert of it,
-/// else from its stored row.
-fn forgotten_versions(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<u32> {
-    let mut forgotten = 0;
+/// [`kaban_core::IngestStore::path_forgotten`]: the path's forget key, written by
+/// `forget_path`'s transaction, is stored.
+pub(super) fn path_forgotten(conn: &Connection, ws: &str, path: &str) -> Result<bool> {
+    let mut st = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM index_meta WHERE key = ?1)")
+        .sql()?;
+    st.query_row([forget_key(ws, path)], |r| r.get(0)).sql()
+}
+
+/// A node the git history producer marked `history` (a version's Document, Section or Chunk).
+fn is_history(node: &kaban_core::NewNode) -> bool {
+    node.props
+        .as_ref()
+        .and_then(|p| p.get("history"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// A row of `id` is stored, whatever its lifecycle.
+fn stored(tx: &Connection, id: &NodeId) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM node WHERE id = ?1)",
+        [id.as_str()],
+        |r| r.get(0),
+    )
+    .sql()
+}
+
+/// A Document upsert of a forget batch whose stored row changed since the batch read it: its
+/// props are no longer the stored ones plus the `forgotten` mark (or the row is gone).
+fn changed_since_read(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<bool> {
     for op in &batch.ops {
-        let Op::UpsertEdge { dst, rel, .. } = op else {
+        let Op::UpsertNode { id, node } = op else {
             continue;
         };
-        if rel != "git:CHANGES" {
+        if node.kind != "Document" {
             continue;
         }
-        let upserted = batch.ops.iter().find_map(|op| match op {
+        let props: Option<String> = tx
+            .query_row(
+                "SELECT props FROM node WHERE id = ?1 AND workspace_id = ?2",
+                params![id.as_str(), ws],
+                |r| r.get(0),
+            )
+            .optional()
+            .sql()?;
+        let Some(props) = props else {
+            return Ok(true);
+        };
+        let mut expected: serde_json::Value = serde_json::from_str(&props)?;
+        if let Some(map) = expected.as_object_mut() {
+            map.insert("forgotten".to_owned(), serde_json::Value::Bool(true));
+        }
+        if node.props.as_ref() != Some(&expected) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How many `git:CHANGES` edges the git history producer writes in `batch` (the edge's own
+/// producer, else the batch's) target a version of a forgotten path, checked inside the
+/// batch's transaction (spec 11 T19): the target's path comes from the batch's last upsert of
+/// it, else from its stored row.
+fn forgotten_versions(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<u32> {
+    let batch_producer = batch.edge_diff.producer();
+    let mut forgotten = 0;
+    for op in &batch.ops {
+        let Op::UpsertEdge {
+            dst, rel, props, ..
+        } = op
+        else {
+            continue;
+        };
+        let producer = props
+            .as_ref()
+            .and_then(|p| p.get("producer"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(kaban_core::Producer::parse)
+            .unwrap_or(batch_producer);
+        if rel != "git:CHANGES" || producer != kaban_core::Producer::GitHistory {
+            continue;
+        }
+        let upserted = batch.ops.iter().rev().find_map(|op| match op {
             Op::UpsertNode { id, node } if id == dst => node
                 .props
                 .as_ref()
