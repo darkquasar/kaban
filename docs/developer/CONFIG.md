@@ -104,14 +104,14 @@ refused naming its key, never clamped.
 | --- | --- | --- |
 | `catalog.seal_ops.text` | 32 | Pending text segments (one per commit) before a seal |
 | `catalog.seal_ops.graph` | 10000 | Pending graph operations before a seal |
-| `catalog.seal_ops.code` | 10000 | Pending code operations before a seal |
+| `catalog.seal_ops.code` | 10000 | Validated but has no effect: the code class stages no pending operations, so it never seals |
 | `catalog.fold_depth` | 8 | Sealed layers over a base before they fold |
 | `catalog.fold_delta_ratio` | 0.25 | Layer bytes over base bytes past which the layers fold |
 | `catalog.checkpoint_interval_ms` | 1000 | Interval of the scheduled checkpoint |
-| `catalog.maintenance_memory_mib` | 1024 | Memory of one maintenance unit or code import (at most half the physical memory) |
+| `catalog.maintenance_memory_mib` | 1024, or half the physical memory when that is less | Memory of one maintenance unit or code import; an explicit value may reach the physical memory |
 | `catalog.maintenance_deadline_ms` | 30000 | Deadline of one maintenance unit |
 | `catalog.code_import_deadline_ms` | 300000 | Deadline of one `kaban-index index --db` import |
-| `catalog.view_retention` | 200 | Code views besides `main` that compaction keeps, newest by last use |
+| `catalog.view_retention` | 200 | Code views that compaction keeps, newest by last use, on top of `main`, the views of commits a branch, tag or worktree points at, and the parents of every kept view |
 | `query.time_ms` | 2000 | Time of an ordinary `query` statement |
 | `query.memory_mib` | 64 | Memory of an ordinary `query` statement |
 | `query.long_time_ms` | 30000 | Time of a long-running statement |

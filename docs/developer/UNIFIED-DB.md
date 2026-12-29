@@ -8,15 +8,16 @@ maintain it, and where delivery reads or deviates from the spec.
 ```text
   producers                                    kernel [kaban-store-sqlite]
   +---------------------------+  apply_batch   +----------------+  rows    +-----------+
-  | kaban ingest, ingest jobs | =============> |                | =======> | kaban.db  |
+  | kaban ingest              | =============> |                | =======> | kaban.db  |
   | kaban-index index --db    |                | Catalog::commit|          | rows +    |
   | kaban git-index <range>   |                | (one writer)   |          | catalog   |
   +---------------------------+                |                |          +-----------+
   +---------------------------+  store method  |                |  stage   +-----------+
   | remember, link, forget    | =============> |                | =======> | kaban.kbx |
-  | kaban hook                |                +----------------+  extents | text,     |
-  +---------------------------+                        |                   | graph,    |
-                                                       | publish           | code      |
+  | kaban hook; ingest jobs:  |  (own catalog  |                |  extents | text,     |
+  | job_submit, job_finish    |   transaction) +----------------+          | graph,    |
+  +---------------------------+                        |                   | code      |
+                                                       | publish           |           |
                                                        v                   +-----------+
                                                +----------------+   pin         ^
                                                | readers: serve,| ==============+
@@ -37,9 +38,9 @@ maintain it, and where delivery reads or deviates from the spec.
 
 ## Writes are visible at return
 
-Every producer commits through `Catalog::commit`. Ingest, structured ingest jobs, code import
-and git history submit one write batch (`apply_batch`); memory writes and hooks open the same
-commit through their store methods. There is no separate bulk importer. When a write returns,
+Every producer commits through `Catalog::commit`. Ingest, code import and git history submit
+one write batch (`apply_batch`); memory writes, hooks and the structured ingest jobs
+(`job_submit`, `job_finish`) open their own catalog transaction through their store methods. There is no separate bulk importer. When a write returns,
 every reader sees it, including a `kaban serve` that was already running: there is no
 background projection or wait (KER-01, `crates/kaban/tests/visible_at_commit.rs`).
 
