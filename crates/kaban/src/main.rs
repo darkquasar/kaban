@@ -315,14 +315,14 @@ enum OpenError {
 
 impl OpenError {
     /// Print the failure to stderr: the safe outer message of the typed error (a
-    /// `StoreError`'s own `Display`, never its driver source), no chained rendering.
-    fn report(&self, db: &std::path::Path) {
+    /// `StoreError`'s own `Display`, never its driver source), no chained rendering. The
+    /// database path is not repeated: no policy gate stands between it and stderr here.
+    fn report(&self) {
         match self {
             Self::Config(e) | Self::Other(e) => cli::output::print_failure(e),
             Self::Rejected(e) => cli::output::print_failure(e),
             Self::Store(e) => {
-                let msg = format!("opening database {}: {e}", db.display());
-                cli::output::print_failure(&msg);
+                cli::output::print_failure(&format_args!("opening database: {e}"));
             }
         }
     }

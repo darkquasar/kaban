@@ -273,6 +273,7 @@ fn indexed(s: &Scratch, host_sees_beta: bool) -> Indexed {
         repo_id: REPO,
         admit: &admit,
         inherited_fds: InheritedFds::Tolerate,
+        code_bound: true,
     };
     let dyn_store: Arc<dyn GraphStore> = store.clone();
     let report = index_history(&dyn_store, &policy(), &history, "HEAD", &ctx()).unwrap();

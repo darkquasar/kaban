@@ -18,7 +18,7 @@ use kaban_core::{
     Actor, ChangeLogStore, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore,
     IngestStore, NodeId, TraverseDirection, TraverseQuery, WorkspaceId, WriteBatch, WriteCtx,
 };
-use kaban_ingest::{HistoryRepo, HistoryReport, index_history};
+use kaban_ingest::{HistoryRepo, HistoryReport, IngestError, index_history};
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
 
@@ -130,16 +130,54 @@ fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: u32) {
 }
 
 fn index(store: &Arc<SqliteStore>, repo: &Path, range: &str) -> HistoryReport {
+    try_index(store, repo, REPO, range).unwrap()
+}
+
+/// [`index`] as the repository `repo_id`.
+fn try_index(
+    store: &Arc<SqliteStore>,
+    repo: &Path,
+    repo_id: &str,
+    range: &str,
+) -> Result<HistoryReport, IngestError> {
     let git = git();
     let admit = move || Some(Exec::Path(git.clone()));
     let repo = HistoryRepo {
         root: repo,
-        repo_id: REPO,
+        repo_id,
         admit: &admit,
         inherited_fds: InheritedFds::Tolerate,
+        // as the CLI reads it: the catalog's one-repository binding
+        code_bound: store.code_repository_is(repo_id).unwrap() == Some(true),
     };
     let store: Arc<dyn GraphStore> = store.clone();
-    index_history(&store, &policy(), &repo, range, &ctx()).unwrap()
+    index_history(&store, &policy(), &repo, range, &ctx())
+}
+
+/// `git <args>` in `repo` with the fixture's identity and no user or system configuration.
+fn git_in(repo: &Path, args: &[&str]) {
+    let status = Command::new(git())
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// The sha of `HEAD` in `repo`.
+fn head(repo: &Path) -> String {
+    let out = Command::new(git())
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 /// What the store holds: commit subjects by sha, hunk paths, and `(src kind, rel, dst name)`
@@ -306,6 +344,117 @@ fn parent_joins_two_commits_whichever_arrives_second() {
         1,
         "the child stored first is joined when its parent arrives"
     );
+}
+
+/// Two clones share commits but not a repository id: a code view imported from one is no view
+/// for the other, so no hunk of the other touches its symbols (review M1).
+#[test]
+fn a_view_bound_to_another_repository_is_no_view() {
+    let s = Scratch::new("kaban-git-history", "foreign");
+    let (repo, shas) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    import_view(&store, &shas[0], 0, 6);
+    import_view(&store, &shas[1], 0, 6);
+
+    let report = try_index(&store, &repo, "another-clone", "HEAD").unwrap();
+    assert_eq!(report.without_view, shas, "counted, every commit");
+    assert_eq!(count(&facts(store.as_ref()), "TOUCHES"), 0);
+}
+
+/// Paths git writes unquoted with a separator tab, quoted, or not as UTF-8; a hunk header with
+/// non-UTF-8 function context; one commit whose metadata is over git's output cap: each path
+/// is stored as named or counted as refused, the over-cap commit fails by name and the others
+/// are indexed (review M3, M4, Md5).
+#[test]
+fn odd_paths_and_an_over_cap_commit_are_named_never_silent() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let s = Scratch::new("kaban-git-history", "odd");
+    let (repo, mut shas) = fixture(&s);
+    let docs = repo.join("docs");
+    std::fs::write(docs.join("with space.md"), "a\n").unwrap();
+    std::fs::write(docs.join("na\u{ef}ve \"q\".md"), "b\n").unwrap();
+    let not_utf8 = std::ffi::OsStr::from_bytes(b"\xff.md");
+    std::fs::write(docs.join(not_utf8), "c\n").unwrap();
+    std::fs::write(docs.join("latin.txt"), b"caf\xe9 heading\n\nold\n").unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Add odd paths",
+        ],
+    );
+    shas.push(head(&repo));
+    std::fs::write(docs.join("latin.txt"), b"caf\xe9 heading\n\nnew\n").unwrap();
+    git_in(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qam",
+            "Change latin",
+        ],
+    );
+    shas.push(head(&repo));
+    let message = s.path().join("message");
+    std::fs::write(&message, "x".repeat(1_100_000)).unwrap();
+    let message = message.to_str().unwrap();
+    git_in(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-F",
+            message,
+        ],
+    );
+    let over_cap = head(&repo);
+    let store = open(&s.path().join("kaban.db"));
+
+    let report = index(&store, &repo, "HEAD");
+    assert_eq!(report.commits, shas, "every other commit, oldest first");
+    let failed: Vec<_> = report.failed.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(failed, [over_cap.as_str()], "the over-cap commit, by name");
+    assert_eq!(
+        report.paths_refused, 2,
+        "the refused word and the non-UTF-8 name"
+    );
+    let hunks = facts(store.as_ref()).hunks;
+    for path in [
+        "docs/with space.md",
+        "docs/na\u{ef}ve \"q\".md",
+        "docs/latin.txt",
+    ] {
+        assert!(hunks.iter().any(|h| h == path), "{path:?} in {hunks:?}");
+    }
+    assert_eq!(
+        hunks.iter().filter(|h| *h == "docs/latin.txt").count(),
+        2,
+        "the change under non-UTF-8 function context is a hunk: {hunks:?}"
+    );
+}
+
+/// A shallow clone's boundary commit lists no parent: indexing it would store false root
+/// ancestry, so the repository is refused before anything is written (review M5).
+#[test]
+fn a_shallow_repository_is_refused() {
+    let s = Scratch::new("kaban-git-history", "shallow");
+    let (repo, _) = fixture(&s);
+    let url = format!("file://{}", repo.display());
+    git_in(s.path(), &["clone", "-q", "--depth", "1", &url, "shallow"]);
+    let store = open(&s.path().join("kaban.db"));
+
+    let err = try_index(&store, &s.path().join("shallow"), REPO, "HEAD").unwrap_err();
+    assert!(err.to_string().contains("shallow"), "{err}");
+    assert_eq!(facts(store.as_ref()).commits.len(), 0, "nothing written");
 }
 
 /// Another process opening the database sees a finished run's rows at once (amendment 5).

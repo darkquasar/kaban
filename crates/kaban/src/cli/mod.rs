@@ -118,9 +118,8 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<kaban_policy::Policy, E
 /// 4, a store or key failure 5.
 fn open_service_for(cli: Cli, mode: OpenMode) -> Result<kaban_api::KabanApi, ExitCode> {
     let policy = load_policy(cli.policy.as_deref())?;
-    let db = cli.db.clone();
     crate::open_api(cli, policy, mode).map_err(|e| {
-        e.report(&db);
+        e.report();
         ExitCode::from(match e {
             OpenError::Config(_) | OpenError::Other(_) => EXIT_INVALID,
             OpenError::Rejected(_) => output::EXIT_REJECTED,
@@ -183,7 +182,7 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                 let engine = match crate::load_engine() {
                     Ok(engine) => engine,
                     Err(error) => {
-                        error.report(&cli.db);
+                        error.report();
                         return ExitCode::from(EXIT_INVALID);
                     }
                 };

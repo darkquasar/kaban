@@ -62,17 +62,16 @@ pub fn target_schema(
     let names = stored_names(&kinds);
     let mut allowed_edges = Vec::new();
     // the extractor trust rule (PC-20): no lifecycle-affecting rel, named or by its `on_link`
-    // effect, is ever offered to an extractor; nor is a per-commit rel (code views only), nor a
-    // producer-owned rel, one leaving a kind no extractor may fill (`extract.enabled: false`)
+    // effect, is ever offered to an extractor; nor is a per-commit rel (code views only), nor an
+    // edge leaving a kind no extractor may fill (`extract.enabled: false`, inherited included):
+    // the producer owns those, while the rel's other `from` kinds are still offered
+    let fillable = |kind: &kaban_core::Qualified| {
+        ontology.kinds.get(kind).is_some_and(|kind| {
+            kind.extract.as_ref().and_then(|extract| extract.enabled) != Some(false)
+        })
+    };
     for rel in ontology.rels.values().filter(|rel| {
-        !kaban_core::is_lifecycle_rel(&rel.id.name)
-            && rel.on_link.is_none()
-            && !rel.per_commit
-            && rel.from.iter().all(|kind| {
-                ontology.kinds.get(kind).is_some_and(|kind| {
-                    kind.extract.as_ref().and_then(|extract| extract.enabled) != Some(false)
-                })
-            })
+        !kaban_core::is_lifecycle_rel(&rel.id.name) && rel.on_link.is_none() && !rel.per_commit
     }) {
         let ends = |ends: &[kaban_core::Qualified]| -> Vec<String> {
             if ends.is_empty() {
@@ -80,7 +79,16 @@ pub fn target_schema(
             }
             ends.iter().map(stored_name).collect()
         };
-        for from in ends(&rel.from) {
+        let from = if rel.from.is_empty() {
+            names.clone()
+        } else {
+            rel.from
+                .iter()
+                .filter(|kind| fillable(kind))
+                .map(stored_name)
+                .collect()
+        };
+        for from in from {
             for to in ends(&rel.to) {
                 allowed_edges.push([from.clone(), stored_name(&rel.id), to]);
             }

@@ -60,7 +60,7 @@ pub(crate) fn run(
     let engine = match crate::load_engine() {
         Ok(engine) => Arc::new(engine),
         Err(error) => {
-            error.report(&cli.db);
+            error.report();
             return ExitCode::from(EXIT_INVALID);
         }
     };

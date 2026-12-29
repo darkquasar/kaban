@@ -68,10 +68,12 @@ fn git_index_writes_the_fixture_history_and_reports_it() {
     assert_eq!(report["hunks"], 7, "{report}");
     assert_eq!(report["without_view"], report["commits"], "{report}");
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
-    // the rows are stored and visible to another process
+    // the rows are stored, visible to another process, in the workspace kaban-index derives
+    // from the target repository (its root's name), not the caller's directory's
     let stats = Command::new(env!("CARGO_BIN_EXE_kaban"))
         .current_dir(&s.0)
-        .args(["--json", "--db", s.db().to_str().unwrap(), "stats"])
+        .args(["--json", "--db", s.db().to_str().unwrap()])
+        .args(["--workspace", "repo", "stats"])
         .env("KABAN_HOME", s.home())
         .env_remove("KABAN_DB")
         .stdin(Stdio::null())
@@ -81,6 +83,36 @@ fn git_index_writes_the_fixture_history_and_reports_it() {
     let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
     assert_eq!(stats["by_kind"]["git:Commit"], 3, "{stats}");
     assert_eq!(stats["by_kind"]["git:Hunk"], 7, "{stats}");
+}
+
+/// A commit whose metadata is over git's output cap fails by name, and the run exits 1 with the
+/// report on stdout (review Md3).
+#[test]
+fn git_index_exits_nonzero_when_a_commit_failed() {
+    let s = Scratch::new("kaban-git-index", "failed");
+    let repo = fixture(&s);
+    let message = s.0.join("message");
+    std::fs::write(&message, "x".repeat(1_100_000)).unwrap();
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("git -c commit.gpgsign=false commit -q --allow-empty -F \"$0\"")
+        .arg(&message)
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = git_index(&s, &repo, "HEAD", "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["commits"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
 }
 
 #[test]

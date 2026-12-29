@@ -3,9 +3,10 @@
 //! `apply_batch` one commit at a time, oldest first.
 //!
 //! ```text
-//!   index_history(range)
-//!     | git log --topo-order --reverse <range>        every commit of the range (no first-parent)
-//!     | per commit:
+//!   index_history(range)                              a shallow repository is refused
+//!     | git rev-list --topo-order --reverse <range>   every commit of the range (no first-parent)
+//!     | per commit (a failed git query fails that commit by name):
+//!     |   git log -1 <commit>                            sha, parents, committer time, subject
 //!     |   git diff-tree -p -U0 <first parent | empty tree> <commit>
 //!     |   policy: path gated before hashing/storing, subject masked or dropped
 //!     |   code@<commit> view? => innermost symbols of each hunk's new-side lines (TOUCHES)
@@ -51,6 +52,10 @@ pub struct HistoryRepo<'a> {
     pub admit: &'a dyn Fn() -> Option<Exec>,
     /// The inherited-descriptor policy of each invocation (`Refuse` in production).
     pub inherited_fds: InheritedFds,
+    /// The store's code was imported from `repo_id` (the catalog's one-repository binding,
+    /// `code_repository_is`): when not, no view is read and every commit is reported without
+    /// one.
+    pub code_bound: bool,
 }
 
 /// What a history run did. Shas only: no path or subject.
@@ -62,19 +67,21 @@ pub struct HistoryReport {
     pub hunks: usize,
     /// Hunk paths the policy refused: never hashed, stored or logged.
     pub paths_refused: usize,
-    /// Commits with no live `code@<commit>` view: their hunks carry no symbol `TOUCHES`.
+    /// Commits with no live `code@<commit>` view of this repository: their hunks carry no
+    /// symbol `TOUCHES`.
     pub without_view: Vec<String>,
-    /// Commits whose diff git could not produce (over the output cap among them), with the
-    /// failure class; their rows are not written.
+    /// Commits whose metadata or diff git could not produce (over the output cap among them),
+    /// with the failure class; their rows are not written.
     pub failed: Vec<(String, String)>,
 }
 
 /// Index every commit of `range` (git revision-range syntax) of `repo` into `store`.
 ///
 /// # Errors
-/// [`IngestError::History`] when git cannot be admitted or cannot enumerate the range, or a
-/// code view cannot be read for another reason than being absent; [`IngestError::Store`] for
-/// a failed batch. Commits written before the failure stay.
+/// [`IngestError::History`] when git cannot be admitted or started, cannot enumerate the
+/// range, or the repository is shallow (a boundary commit lists no parent), or a code view
+/// cannot be read for another reason than being absent; [`IngestError::Store`] for a failed
+/// batch. Commits written before the failure stay.
 pub fn index_history(
     store: &Arc<dyn GraphStore>,
     policy: &Policy,
@@ -85,12 +92,19 @@ pub fn index_history(
     if range.starts_with('-') {
         return Err(IngestError::History("range is not a revision".into()));
     }
-    let listing = repo.query(&[
-        "log",
-        "--no-notes",
+    // a shallow boundary commit lists no parent: indexing it would store false root ancestry
+    // and its whole tree as additions that no additive rerun removes
+    if repo
+        .query_all(&["rev-parse", "--is-shallow-repository"])?
+        .trim_ascii()
+        == b"true"
+    {
+        return Err(IngestError::History("shallow repository refused".into()));
+    }
+    let listing = repo.query_all(&[
+        "rev-list",
         "--topo-order",
         "--reverse",
-        "--format=%H%x00%P%x00%ct%x00%s",
         "--end-of-options",
         range,
         "--",
@@ -99,12 +113,35 @@ pub fn index_history(
         store,
         policy,
         repo_id: repo.repo_id,
+        code_bound: repo.code_bound,
         ctx,
         children: stored_children(store.as_ref(), repo.repo_id, ctx)?,
         report: HistoryReport::default(),
     };
-    for line in listing.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let commit = parse_commit(line)?;
+    for sha in listing.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let sha = std::str::from_utf8(sha)
+            .ok()
+            .and_then(CommitSha::parse)
+            .ok_or_else(|| IngestError::History("unreadable commit listing".into()))?;
+        // metadata per commit: one over the output cap fails that commit, not the range
+        let line = match repo.query(&[
+            "log",
+            "-1",
+            "--no-notes",
+            "--format=%H%x00%P%x00%ct%x00%s",
+            "--end-of-options",
+            sha.as_str(),
+            "--",
+        ])? {
+            Ok(line) => line,
+            Err(e) => {
+                run.report
+                    .failed
+                    .push((sha.as_str().to_owned(), e.to_string()));
+                continue;
+            }
+        };
+        let commit = parse_commit(line.strip_suffix(b"\n").unwrap_or(&line))?;
         let base = commit.parents.first().map_or(EMPTY_TREE, String::as_str);
         let diff = match repo.query(&[
             "-c",
@@ -123,7 +160,7 @@ pub fn index_history(
             base,
             commit.sha.as_str(),
             "--",
-        ]) {
+        ])? {
             Ok(diff) => diff,
             Err(e) => {
                 let failed = (commit.sha.as_str().to_owned(), e.to_string());
@@ -137,10 +174,22 @@ pub fn index_history(
 }
 
 impl HistoryRepo<'_> {
-    /// One strict git query in the repository root, git admitted again for it.
-    fn query(&self, args: &[&str]) -> Result<Vec<u8>, IngestError> {
+    /// One strict git query in the repository root, git admitted again for it. A refused
+    /// admission or start is the run's failure (`Err`, its cause kept); any other git failure
+    /// is the query's (`Ok(Err)`), for the caller to name.
+    fn query(&self, args: &[&str]) -> Result<Result<Vec<u8>, git::GitError>, IngestError> {
         let exec = (self.admit)().ok_or_else(|| IngestError::History("git not admitted".into()))?;
-        git::query(exec, self.inherited_fds, self.root, args)
+        match git::query(exec, self.inherited_fds, self.root, args) {
+            Err(git::GitError::Spawn(cause)) => Err(IngestError::History(format!(
+                "git could not be started: {cause}"
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// [`Self::query`] whose every failure is the run's.
+    fn query_all(&self, args: &[&str]) -> Result<Vec<u8>, IngestError> {
+        self.query(args)?
             .map_err(|e| IngestError::History(e.to_string()))
     }
 }
@@ -150,6 +199,8 @@ struct Run<'a> {
     store: &'a Arc<dyn GraphStore>,
     policy: &'a Policy,
     repo_id: &'a str,
+    /// [`HistoryRepo::code_bound`].
+    code_bound: bool,
     ctx: &'a WriteCtx,
     /// Stored commits by parent sha, read once at the start.
     children: BTreeMap<String, Vec<NodeId>>,
@@ -161,15 +212,20 @@ impl Run<'_> {
     /// `IN_COMMIT` and `TOUCHES`, `PARENT` to every stored parent and from every stored child.
     fn commit(&mut self, commit: &Commit, diff: &[u8]) -> Result<(), IngestError> {
         let sha = commit.sha.as_str();
-        let reader =
-            match SqliteCodeReader::at(self.store.clone(), ViewName::Code(commit.sha.clone())) {
-                Ok(reader) => Some(reader),
-                Err(ReadError::Unavailable) => {
-                    self.report.without_view.push(sha.to_owned());
-                    None
-                }
-                Err(e) => return Err(IngestError::History(format!("{sha}: {e}"))),
-            };
+        let view = if self.code_bound {
+            SqliteCodeReader::at(self.store.clone(), ViewName::Code(commit.sha.clone()))
+        } else {
+            // the store's code is another repository's (or none): no view is this commit's
+            Err(ReadError::Unavailable)
+        };
+        let reader = match view {
+            Ok(reader) => Some(reader),
+            Err(ReadError::Unavailable) => {
+                self.report.without_view.push(sha.to_owned());
+                None
+            }
+            Err(e) => return Err(IngestError::History(format!("{sha}: {e}"))),
+        };
         let ws = &self.ctx.workspace_id;
         let id = commit_id(ws, self.repo_id, sha);
         // a refused subject is dropped, a redacted one masked; the commit is indexed either way
@@ -327,7 +383,7 @@ impl Hunk {
 fn parse_hunks(diff: &[u8], policy: &Policy, report: &mut HistoryReport) -> Vec<Hunk> {
     let mut hunks = Vec::new();
     let mut header = false;
-    let mut old: Option<String> = None;
+    let mut old: Option<Vec<u8>> = None;
     // the current file: its gated path and whether the new side holds it; `None` skips it
     let mut file: Option<(GatedPath, bool)> = None;
     for line in diff.split(|&b| b == b'\n') {
@@ -341,7 +397,10 @@ fn parse_hunks(diff: &[u8], policy: &Policy, report: &mut HistoryReport) -> Vec<
             let new = decode_path(&line[4..], b"b/");
             let in_new = new.is_some();
             file = new.or(old.take()).and_then(|raw| {
-                let path = gate_path(policy, &raw).ok();
+                // a name that is not UTF-8 is refused like a policy refusal: counted, never kept
+                let path = std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|raw| gate_path(policy, raw).ok());
                 if path.is_none() {
                     report.paths_refused += 1;
                 }
@@ -361,19 +420,59 @@ fn parse_hunks(diff: &[u8], policy: &Policy, report: &mut HistoryReport) -> Vec<
     hunks
 }
 
-/// A `--- a/<path>` or `+++ b/<path>` operand: `None` for `/dev/null` and for a path git had
-/// to quote or that is not UTF-8 (never guessed at).
-fn decode_path(operand: &[u8], prefix: &[u8]) -> Option<String> {
-    let rest = operand.strip_prefix(prefix)?;
-    std::str::from_utf8(rest).ok().map(str::to_owned)
+/// The name bytes of a `--- a/<path>` or `+++ b/<path>` operand: the tab git appends after a
+/// name holding a space dropped, a quoted name unquoted, the prefix stripped. `None` for
+/// `/dev/null` (or a quoting git never writes).
+fn decode_path(operand: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    let operand = operand.strip_suffix(b"\t").unwrap_or(operand);
+    let name = match operand.strip_prefix(b"\"") {
+        Some(quoted) => unquote(quoted.strip_suffix(b"\"")?)?,
+        None => operand.to_vec(),
+    };
+    name.strip_prefix(prefix).map(<[u8]>::to_vec)
 }
 
-/// `@@ -<old>[,<len>] +<new>[,<len>] @@`.
+/// The bytes of a name git C-quoted (`\t`, `\n`, `\"`, `\\`, the other C escapes and `\ooo`
+/// octal for any other byte it escapes).
+fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
+    let mut name = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            name.push(byte);
+            continue;
+        }
+        name.push(match bytes.next()? {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            first @ b'0'..=b'3' => {
+                let mut octal = first - b'0';
+                for _ in 0..2 {
+                    let digit = bytes.next().filter(|d| (b'0'..=b'7').contains(d))?;
+                    octal = octal * 8 + (digit - b'0');
+                }
+                octal
+            }
+            other => other,
+        });
+    }
+    Some(name)
+}
+
+/// `@@ -<old>[,<len>] +<new>[,<len>] @@`: only the two range fields are decoded, the function
+/// context git appends after the closing `@@` is free text in any encoding.
 fn parse_ranges(line: &[u8]) -> Option<[u32; 4]> {
-    let line = std::str::from_utf8(line).ok()?;
-    let mut parts = line.split(' ').skip(1);
-    let side = |part: Option<&str>, sign: char| -> Option<(u32, u32)> {
-        let part = part?.strip_prefix(sign)?;
+    let mut parts = line
+        .split(|&b| b == b' ')
+        .skip(1)
+        .map(|part| std::str::from_utf8(part).ok());
+    let side = |part: Option<Option<&str>>, sign: char| -> Option<(u32, u32)> {
+        let part = part.flatten()?.strip_prefix(sign)?;
         match part.split_once(',') {
             Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
             None => Some((part.parse().ok()?, 1)),

@@ -6,15 +6,16 @@
 //!
 //! ```text
 //!   identity_cli::resolve(repo) => repo_id_gated(policy, key, common dir)
-//!   index_history(store, policy, {root, repo_id, admit: trusted_git, Refuse}, range)
-//!     => apply_batch per commit  =>  report on stdout
+//!   workspace: --workspace, else the repository root's name (kaban-index's rule)
+//!   index_history(store, policy, {root, repo_id, admit: trusted_git, Refuse, code_bound}, range)
+//!     => apply_batch per commit  =>  report on stdout (exit 1 when a commit failed)
 //! ```
 
 use crate::Cli;
 use crate::cli::compact;
 use crate::cli::output::{self, EXIT_FAILURE, EXIT_INVALID, Format};
 use kaban_core::process::InheritedFds;
-use kaban_core::{Actor, WriteCtx};
+use kaban_core::{Actor, Durability, WorkspaceId, WriteCtx};
 use kaban_index::identity_cli;
 use kaban_ingest::{HistoryRepo, IngestError, index_history};
 use serde_json::json;
@@ -32,7 +33,7 @@ pub(crate) struct Flags {
 }
 
 /// Index `flags.range` of the repository into the bound database and print the report.
-pub(crate) fn run(cli: Cli, flags: &Flags, format: Format) -> ExitCode {
+pub(crate) fn run(mut cli: Cli, flags: &Flags, format: Format) -> ExitCode {
     let policy = match super::load_policy(cli.policy.as_deref()) {
         Ok(policy) => policy,
         Err(code) => return code,
@@ -54,9 +55,34 @@ pub(crate) fn run(cli: Cli, flags: &Flags, format: Format) -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
+    // the workspace kaban-index writes this repository's code views to: `--workspace` /
+    // `KABAN_WORKSPACE`, else the repository root's name (never the caller's directory's)
+    if cli.workspace.is_none() {
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty());
+        cli.workspace = Some(name.unwrap_or(WorkspaceId::DEFAULT).to_owned());
+    }
+    let durability = if cli.durable {
+        Durability::Full
+    } else {
+        Durability::Normal
+    };
     let api = match super::open_service(cli) {
         Ok(api) => api,
         Err(code) => return code,
+    };
+    // the store's code views are this repository's only when its catalog is bound to it
+    let bound = api
+        .catalog()
+        .map_or(Ok(None), |catalog| catalog.code_repository_is(&repo_id));
+    let code_bound = match bound {
+        Ok(bound) => bound == Some(true),
+        Err(e) => {
+            output::print_failure(&format_args!("git-index: {e}"));
+            return compact::after_ack(&api, ExitCode::from(output::store_exit_code(&e)));
+        }
     };
     let admit = || identity_cli::trusted_git().ok();
     let history = HistoryRepo {
@@ -64,8 +90,9 @@ pub(crate) fn run(cli: Cli, flags: &Flags, format: Format) -> ExitCode {
         repo_id: &repo_id,
         admit: &admit,
         inherited_fds: InheritedFds::Refuse,
+        code_bound,
     };
-    let ctx = WriteCtx::new(api.workspace().clone(), Actor::Agent);
+    let ctx = WriteCtx::new(api.workspace().clone(), Actor::Agent).with_durability(durability);
     let code = match index_history(api.store(), &policy, &history, &flags.range, &ctx) {
         Ok(report) => {
             let failed: Vec<_> = report
@@ -80,10 +107,13 @@ pub(crate) fn run(cli: Cli, flags: &Flags, format: Format) -> ExitCode {
                 "without_view": report.without_view,
                 "failed": failed,
             });
-            if output::print_json(&doc, format).is_ok() {
+            if output::print_json(&doc, format).is_err() {
+                output::print_error(output::SERIALIZATION_FAILED);
+                ExitCode::from(EXIT_FAILURE)
+            } else if report.failed.is_empty() {
                 ExitCode::SUCCESS
             } else {
-                output::print_error(output::SERIALIZATION_FAILED);
+                // the report names each failed commit; the run did not index them
                 ExitCode::from(EXIT_FAILURE)
             }
         }

@@ -30,5 +30,5 @@ kinds:
 rels:
   IN_COMMIT: {from: [Hunk], to: [Commit], directed: true, description: "Hunk to the commit that made it."}
   PARENT: {from: [Commit], to: [Commit], directed: true, description: "Commit to a stored parent commit."}
-  CHANGES: {from: [Hunk], to: [], directed: true, description: "Hunk to the document version it changed."}
+  CHANGES: {from: [Commit], to: [Document], directed: true, description: "Commit to a document it changed."}
   TOUCHES: {from: [Hunk], to: [], directed: true, description: "Hunk to the innermost symbol (or chunk) its lines fall in."}
