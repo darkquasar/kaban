@@ -496,14 +496,14 @@ rels:
     r = in_tmp("ontology", "list")
     v = one_json(r) or {}
     onts = {o["ns"]: o for o in v.get("ontologies", [])}
-    check(r.returncode == 0 and list(onts) == ["core", "adr", "code", "ops"] and onts.get("ops", {}).get("builtin") is False and onts["ops"].get("kinds") == 2 and onts["ops"].get("rels") == 1, f"e1: ontology list shows the shipped namespaces and the loaded one: {list(onts)}")
+    check(r.returncode == 0 and list(onts) == ["core", "adr", "code", "git", "ops"] and onts.get("ops", {}).get("builtin") is False and onts["ops"].get("kinds") == 2 and onts["ops"].get("rels") == 1, f"e1: ontology list shows the shipped namespaces and the loaded one: {list(onts)}")
     # EN-S8: a credential-shaped value in a kind description fails the load with exit 2, rule ids only
     canary_ont = ont_file("canary.yaml", f"ontology: canary\nversion: 1\nkinds:\n  Secret:\n    description: \"deploy password = {CANARY} for staging\"\nrels: {{}}\n")
     r = in_tmp("ontology", "load", "canary.yaml")
     check(r.returncode == 2 and r.stdout == "" and "REJECTED" in r.stderr and "generic-credential-assignment" in r.stderr and CANARY not in r.stderr and "Sup3r" not in r.stderr, f"e1: a canary in an ontology file fails the load with exit 2 and rule ids only (exit {r.returncode})")
     os.remove(canary_ont)
     r = in_tmp("ontology", "list")
-    check(r.returncode == 0 and [o["ns"] for o in (one_json(r) or {}).get("ontologies", [])] == ["core", "adr", "code", "ops"], "e1: nothing of the refused file was loaded")
+    check(r.returncode == 0 and [o["ns"] for o in (one_json(r) or {}).get("ontologies", [])] == ["core", "adr", "code", "git", "ops"], "e1: nothing of the refused file was loaded")
     # EN-F7: the three texts a user is most likely to hit, exit 4, fixed text, no stdout
     ont_file("ident.yaml", "ontology: shop\nversion: 1\nkinds:\n  vendor-thing: {description: \"lowercase\"}\nrels: {}\n")
     r = in_tmp("ontology", "load", "ident.yaml")
