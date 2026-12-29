@@ -171,8 +171,8 @@ enum BenchCg {
     Query(bench::query::Args),
     /// Code layers from the producer: chain against standalone at every depth
     Code(bench::code::Args),
-    /// The git history bench
-    Git,
+    /// The git history producer per commit of a range, its S5 counts and answers
+    Git(bench::git::Args),
     /// Judge public-service recall and retain paired warm lexical/fuzzy timing evidence
     Recall(bench::recall_runtime::RecallArgs),
     /// Judge actual gazetteer MENTIONS edges using a retained stable source map

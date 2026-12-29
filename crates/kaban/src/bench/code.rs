@@ -104,7 +104,7 @@ pub(crate) fn run(args: &Args) -> ExitCode {
 }
 
 #[cfg(feature = "bench")]
-mod imp {
+pub(super) mod imp {
     use super::{Args, Case};
     use crate::bench::report::{machine_profile, raw_series};
     use crate::cli::output::print_error;
@@ -183,20 +183,57 @@ mod imp {
     }
 
     /// The child processes of one run: `git` through the git runner's bench form (launcher
-    /// descriptors closed, local transport only) and `kaban-index` under the run's `KABAN_HOME`.
-    struct Children<'a> {
-        git: GitRunner,
+    /// descriptors closed, local transport only) and `kaban-index` under the run's `KABAN_HOME`
+    /// (`bench git` reuses them).
+    pub(in crate::bench) struct Children<'a> {
+        pub(in crate::bench) git: GitRunner,
         tool: &'a Path,
-        home: PathBuf,
-        checkout: PathBuf,
-        args: &'a Args,
+        pub(in crate::bench) home: PathBuf,
+        pub(in crate::bench) checkout: PathBuf,
+        indexer: &'a [String],
+        isolation: Option<&'a str>,
     }
 
-    impl Children<'_> {
+    impl<'a> Children<'a> {
+        /// Clone `repo` into `dir/checkout` (`repo` is never touched) and trust the clone for
+        /// `kaban-index` (`tool`) under `home`, an existing `KABAN_HOME`; every import passes
+        /// `indexer` and `isolation`.
+        pub(in crate::bench) fn clone_trusted(
+            dir: &Path,
+            home: PathBuf,
+            repo: &Path,
+            tool: &'a Path,
+            indexer: &'a [String],
+            isolation: Option<&'a str>,
+        ) -> Result<Self> {
+            let children = Children {
+                git: GitRunner {
+                    timeout: GIT_DEADLINE,
+                    ..GitRunner::default()
+                },
+                tool,
+                home,
+                checkout: dir.join("checkout"),
+                indexer,
+                isolation,
+            };
+            let repo = repo.as_os_str().to_string_lossy();
+            let checkout = children.checkout.to_string_lossy();
+            children
+                .git
+                .bench(dir, &["clone", "-q", "--", &repo, &checkout])?;
+            children.kaban_index(&[
+                "trust".into(),
+                "--repo".into(),
+                children.checkout.clone().into(),
+            ])?;
+            Ok(children)
+        }
+
         /// Run `exec args` in `cwd` through `/bin/sh`, which first closes the descriptors this
         /// process holds without close-on-exec (a launcher's lock): `kaban-index` refuses to
         /// start with one. Returns stdout; a failed or killed child is an error with its stderr.
-        fn spawn(
+        pub(in crate::bench) fn spawn(
             &self,
             exec: &Path,
             args: &[OsString],
@@ -249,7 +286,7 @@ mod imp {
 
         /// Import the checked-out commit into the project at `project/kaban.db`: its counts and
         /// the producer's wall time.
-        fn index(&self, project: &Path) -> Result<Value> {
+        pub(in crate::bench) fn index(&self, project: &Path) -> Result<Value> {
             fs::create_dir_all(project)?;
             let mut args: Vec<OsString> = vec![
                 "index".into(),
@@ -258,10 +295,10 @@ mod imp {
                 "--db".into(),
                 project.join("kaban.db").into(),
             ];
-            for indexer in &self.args.indexer {
+            for indexer in self.indexer {
                 args.extend(["--indexer".into(), indexer.into()]);
             }
-            if let Some(isolation) = &self.args.isolation {
+            if let Some(isolation) = self.isolation {
                 args.extend(["--isolation".into(), isolation.into()]);
             }
             let start = Instant::now();
@@ -288,21 +325,14 @@ mod imp {
         if !catalog.is_empty() {
             fs::write(home.join("config.yaml"), format!("catalog:\n{catalog}"))?;
         }
-        let children = Children {
-            git: GitRunner {
-                timeout: GIT_DEADLINE,
-                ..GitRunner::default()
-            },
-            tool,
+        let children = Children::clone_trusted(
+            dir,
             home,
-            checkout: dir.join("checkout"),
-            args,
-        };
-        let repo = repo.as_os_str().to_string_lossy();
-        let checkout = children.checkout.to_string_lossy();
-        children
-            .git
-            .bench(dir, &["clone", "-q", "--", &repo, &checkout])?;
+            repo,
+            tool,
+            &args.indexer,
+            args.isolation.as_deref(),
+        )?;
         let n = args.commits.to_string();
         let listed = children.git.bench(
             &children.checkout,
@@ -318,11 +348,6 @@ mod imp {
             "the checkout's first-parent history holds {} commits",
             commits.len()
         );
-        children.kaban_index(&[
-            "trust".into(),
-            "--repo".into(),
-            children.checkout.clone().into(),
-        ])?;
 
         let chain = dir.join("chain");
         let alone = |k: usize| dir.join(format!("alone-{k}"));
@@ -430,31 +455,19 @@ mod imp {
         ensure!(!args.names.is_empty(), "--case exact-lookup needs --name");
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
-        let children = Children {
-            git: GitRunner {
-                timeout: GIT_DEADLINE,
-                ..GitRunner::default()
-            },
-            tool,
+        let children = Children::clone_trusted(
+            dir,
             home,
-            checkout: dir.join("checkout"),
-            args,
-        };
-        let repo = repo.as_os_str().to_string_lossy();
-        let checkout = children.checkout.to_string_lossy();
-        children
-            .git
-            .bench(dir, &["clone", "-q", "--", &repo, &checkout])?;
+            repo,
+            tool,
+            &args.indexer,
+            args.isolation.as_deref(),
+        )?;
         let head: CommitSha = children
             .git
             .bench(&children.checkout, &["rev-parse", "HEAD"])?
             .trim()
             .parse()?;
-        children.kaban_index(&[
-            "trust".into(),
-            "--repo".into(),
-            children.checkout.clone().into(),
-        ])?;
         let project = dir.join("lookup");
         let import = children.index(&project)?;
         let store = SqliteStore::open(&project.join("kaban.db"), &children.home.join("keys"))?;

@@ -58,13 +58,6 @@ const GIT_SITES: [&str; 1] = ["crates/kaban-core/src/git.rs"];
 /// that may name the candidate list `GIT_CANDIDATES` (a launcher built on it is a second runner).
 const GIT_ADMISSION: &str = "crates/kaban-index/src/identity_cli.rs";
 
-/// The one exempt `"git"` literal: the bench placeholder's display name (no program; W5 fills
-/// `kaban bench git`), matched as this exact file and trimmed line only.
-const GIT_STUB: (&str, &str) = (
-    "crates/kaban/src/bench/git.rs:",
-    ": super::not_delivered(\"git\")",
-);
-
 /// The workspace root: this crate's manifest directory is `<root>/crates/kaban`.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -401,17 +394,10 @@ fn git_has_one_runner() {
     let candidates = |l: &str| has_word(l, "GIT_CANDIDATES");
     let hit = |l: &str| launch(l) || candidates(l);
     assert!(
-        hit("let refused = not_delivered(\"x\"); spawn(\"git\")"),
-        "a `not_delivered(` call hides no git program on its line"
-    );
-    assert!(
         hit("for candidate in kaban_core::git::GIT_CANDIDATES {"),
         "the candidate list is a git launcher outside the admission"
     );
-    let mut found: Vec<String> = scan(&root, &files, &GIT_SITES, launch)
-        .into_iter()
-        .filter(|f| !(f.starts_with(GIT_STUB.0) && f.ends_with(GIT_STUB.1)))
-        .collect();
+    let mut found = scan(&root, &files, &GIT_SITES, launch);
     found.extend(scan(
         &root,
         &files,

@@ -204,7 +204,7 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                 Some(crate::BenchCg::Rollup(args)) => return crate::bench::rollup::run(args),
                 Some(crate::BenchCg::Query(args)) => return crate::bench::query::run(args),
                 Some(crate::BenchCg::Code(args)) => return crate::bench::code::run(args),
-                Some(crate::BenchCg::Git) => return crate::bench::git::run(),
+                Some(crate::BenchCg::Git(args)) => return crate::bench::git::run(args),
                 _ => {}
             }
             finish(

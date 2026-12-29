@@ -56,13 +56,6 @@ pub(crate) mod text;
 
 pub(crate) use runner::{Shape, run};
 
-/// Refuse a spec 11 bench its owning task has not filled yet (`name`: kaban's own bench name):
-/// `bench <name> not delivered`, exit 4.
-fn not_delivered(name: &str) -> std::process::ExitCode {
-    crate::cli::output::print_error(&format!("error: bench {name} not delivered"));
-    std::process::ExitCode::from(crate::cli::output::EXIT_INVALID)
-}
-
 /// Run this binary as a child through the one process runner (`bench crash`, `bench catalog
 /// --memory`): `args`, the caller's `HOME`, `KABAN_HOME`, `TMPDIR` and `PATH` plus `env`, killed
 /// past `deadline`.
