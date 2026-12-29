@@ -156,7 +156,14 @@ fn expansion_counts_each_edge_between_the_same_nodes() {
     let c = created(&store, "Fact", "charlie is reached once");
     for (src, dst) in [(&a, &b), (&b, &a), (&a, &c)] {
         store
-            .link(&nid(&src.id), &nid(&dst.id), "RELATES_TO", None, None, &ctx())
+            .link(
+                &nid(&src.id),
+                &nid(&dst.id),
+                "RELATES_TO",
+                None,
+                None,
+                &ctx(),
+            )
             .unwrap();
     }
     let hits = store
@@ -177,5 +184,8 @@ fn expansion_counts_each_edge_between_the_same_nodes() {
     assert_eq!(why_a, ["bm25:1"]);
     assert_eq!(why_b, ["hop1:RELATES_TO", "hop1:RELATES_TO"]);
     assert_eq!(why_c, ["hop1:RELATES_TO"]);
-    assert!((score_b - 2.0 * score_c).abs() < 1e-12, "{score_b} {score_c}");
+    assert!(
+        (score_b - 2.0 * score_c).abs() < 1e-12,
+        "{score_b} {score_c}"
+    );
 }

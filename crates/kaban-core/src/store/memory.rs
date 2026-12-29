@@ -115,7 +115,10 @@ pub trait MemoryStore: Send + Sync {
         eligible: &dyn Fn(&Node) -> bool,
     ) -> Result<(Vec<Hit>, bool)> {
         let hits = self.recall(q)?;
-        Ok((hits.into_iter().filter(|hit| eligible(&hit.node)).collect(), false))
+        Ok((
+            hits.into_iter().filter(|hit| eligible(&hit.node)).collect(),
+            false,
+        ))
     }
     /// Bounded traversal over active nodes only (core-spec §4, F6): a start id that is not
     /// active in the queried workspace is `NotFound`, and every frontier expands through

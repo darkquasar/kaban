@@ -54,7 +54,6 @@ use kaban_core::{Durability, Result, ViewName};
 use kaban_policy::{AuditSigner, KeySigner};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -200,8 +199,8 @@ impl SqliteStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The store's shared connection (the recall unit tests and the catalog's test helpers).
-    #[cfg(any(test, feature = "failpoints"))]
+    /// The store's shared connection (recall's seed access, the recall unit tests and the
+    /// catalog's test helpers).
     pub(crate) fn connection(&self) -> &SharedConnection {
         &self.conn
     }

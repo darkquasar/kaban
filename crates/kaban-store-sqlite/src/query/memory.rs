@@ -407,6 +407,9 @@ pub(crate) fn check_recall_limit(limit: usize) -> Result<()> {
 /// A neighbour one recall hop reached: its row id, id and the relation of the edge met.
 pub(crate) type Neighbour = (i64, String, String);
 
+/// One recall hop group's result: each frontier id's neighbours.
+pub(crate) type HopGroup = HashMap<String, Vec<Neighbour>>;
+
 /// One hop of recall's graph expansion (core-spec F3, QRY-09) under `request`: each group is a
 /// relation set (`None`: every relation) and the frontier ids expanding along it, read as one
 /// statement over `edges` in both directions, paged in `(src, rel, dst)` order. A far end
@@ -420,7 +423,7 @@ pub(crate) fn recall_hop(
     ws: Option<&str>,
     archived: bool,
     expand_cap: u32,
-) -> Result<(Vec<HashMap<String, Vec<Neighbour>>>, bool)> {
+) -> Result<(Vec<HopGroup>, bool)> {
     let mut cut = false;
     let mut far_ends: HashMap<String, Option<i64>> = HashMap::new();
     let mut out = Vec::with_capacity(groups.len());

@@ -9,9 +9,9 @@
 //! brings the parent `Section` (`PART_OF`) and the Decisions linked `EVIDENCE_FOR` is the
 //! ordinary hop 1 over every relationship; `kinds: ["Chunk"]` keeps chunks only.
 
+use crate::query::memory;
 use crate::rows::{NODE_COLS, row_node};
 use crate::sql_error::SqlResultExt;
-use crate::query::memory;
 use crate::sqlite::{SqliteStore, WS_COL, in_workspace};
 use kaban_core::ident::{QueryClass, classify};
 use kaban_core::ontology::meta::RankHints;
@@ -338,9 +338,7 @@ pub(crate) fn recall_with(
             limit,
             eligible,
         )?;
-        if out.len() >= deliverable
-            || (lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted))
-        {
+        if out.len() >= deliverable || (lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted)) {
             return Ok((out, truncated));
         }
         target = target.saturating_mul(2);
@@ -374,14 +372,14 @@ fn fuse(
         .map(|hit| (hit.rid, hit.revision))
         .collect();
     // 2) RRF over the lexical list + graph expansion
-    let mut score: HashMap<i64, (f64, Vec<String>)> = HashMap::new();
+    let mut fused: HashMap<i64, (f64, Vec<String>)> = HashMap::new();
     for (rank, seed) in lexical.iter().enumerate() {
-        let e = score.entry(seed.rid).or_insert_with(|| (0.0, vec![]));
+        let e = fused.entry(seed.rid).or_insert_with(|| (0.0, vec![]));
         e.0 += rrf(k, rank);
         e.1.push(format!("bm25:{}", rank + 1));
     }
     for (rank, hit) in fuzzy.into_iter().flatten().enumerate() {
-        let entry = score.entry(hit.rid).or_insert_with(|| (0.0, vec![]));
+        let entry = fused.entry(hit.rid).or_insert_with(|| (0.0, vec![]));
         entry.0 += rrf(k, rank);
         entry.1.push(format!("tri:{}", rank + 1));
     }
@@ -406,7 +404,10 @@ fn fuse(
                 Some(h) if h.expand_depth.is_some_and(|depth| hop > depth) => return None,
                 Some(h) => h.expand_rels.iter().cloned().collect(),
                 None if hop == 1 => return Some(None),
-                None => DEFAULT_SECOND_HOP_RELS.iter().map(|r| (*r).to_owned()).collect(),
+                None => DEFAULT_SECOND_HOP_RELS
+                    .iter()
+                    .map(|r| (*r).to_owned())
+                    .collect(),
             };
             (!rels.is_empty()).then_some(Some(rels))
         };
@@ -416,8 +417,7 @@ fn fuse(
         let mut request = memory::Request::new(store)?;
         for hop in 1..=hops {
             // one statement per distinct relation set; every entry keeps its own origin
-            let mut groups: BTreeMap<Option<BTreeSet<String>>, BTreeSet<String>> =
-                BTreeMap::new();
+            let mut groups: BTreeMap<Option<BTreeSet<String>>, BTreeSet<String>> = BTreeMap::new();
             let group_of: Vec<Option<Option<BTreeSet<String>>>> = frontier
                 .iter()
                 .map(|(_, id, _, origin)| {
@@ -427,8 +427,13 @@ fn fuse(
                 })
                 .collect();
             let groups: Vec<_> = groups.into_iter().collect();
-            let (reached, cut) =
-                memory::recall_hop(&mut request, &groups, q.workspace_id.as_deref(), archived_ok, expand_cap)?;
+            let (reached, cut) = memory::recall_hop(
+                &mut request,
+                &groups,
+                q.workspace_id.as_deref(),
+                archived_ok,
+                expand_cap,
+            )?;
             truncated |= cut;
             let mut next = Vec::new();
             for ((_, id, s, origin), set) in frontier.iter().zip(&group_of) {
@@ -436,7 +441,7 @@ fn fuse(
                 let g = groups.partition_point(|(key, _)| key < set);
                 for (nb, nb_id, rel) in reached[g].get(id).into_iter().flatten() {
                     let contrib = s * DEFAULT_HOP_DECAY.powi(i32::from(hop));
-                    let e = score.entry(*nb).or_insert_with(|| (0.0, vec![]));
+                    let e = fused.entry(*nb).or_insert_with(|| (0.0, vec![]));
                     e.0 += contrib;
                     if e.1.len() < 4 {
                         e.1.push(format!("hop{hop}:{rel}"));
@@ -452,7 +457,7 @@ fn fuse(
     }
     // 3) materialize (neighbours still need the filters), weight by confidence, rank deterministically
     let mut ranked: Vec<(i64, f64, Vec<String>)> =
-        score.into_iter().map(|(rid, (s, w))| (rid, s, w)).collect();
+        fused.into_iter().map(|(rid, (s, w))| (rid, s, w)).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     truncated |= ranked.len() > RANKED;
     ranked.truncate(RANKED);
@@ -658,7 +663,8 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &|_| true,
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
         let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         assert_eq!(ids, vec![valid.id.as_str()], "{ids:?}");
     }
@@ -698,7 +704,8 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &|_| true,
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
         let mut ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         ids.sort_unstable();
         let mut expected: Vec<&str> = valid.iter().map(|n| n.id.as_str()).collect();
@@ -745,7 +752,8 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &eligible,
         )
-        .unwrap().0;
+        .unwrap()
+        .0;
         let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         assert_eq!(ids, vec![shown.id.as_str()]);
     }
