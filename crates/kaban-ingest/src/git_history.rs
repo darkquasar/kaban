@@ -13,6 +13,7 @@
 //!     |   per changed Markdown path: git cat-file blob => prepare_document under the path's
 //!     |     history source => Document/Section/Chunk rows, Commit -CHANGES-> Document,
 //!     |     Hunk -TOUCHES-> chunks in its byte span, Chunk -MENTIONS-> view symbols it names
+//!     |     (one dictionary per commit of the view's identifier-like symbol names)
 //!     v
 //!   apply_batch (EdgeDiff::None, edges stamped git_history)  =>  main, visible at commit
 //! ```
@@ -32,7 +33,7 @@ use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
 use kaban_core::git;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
-    CodeKind, CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
+    CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use crate::gate::gate_text;
 use crate::hash::gate_path;
 use crate::ids::{commit_id, history_source_id, hunk_id};
-use crate::mentions::{find_mentions, mention_edges, symbol_dictionary};
+use crate::mentions::{Dictionary, find_mentions, mention_edges, symbol_dictionary};
 use crate::{
     ChunkConfig, ExtractCtx, Format, GatedPath, IngestConfig, IngestError, PrepareRequest,
     PreparedDocument, build_batch, prepare_document,
@@ -317,8 +318,20 @@ impl Run<'_> {
                 documents.entry(path).or_default().push((hunk_id, hunk));
             }
         }
+        // one read of the view's symbol names per commit, its dictionary shared by the documents
+        let dictionary = match &reader {
+            Some(reader) if !documents.is_empty() => view_dictionary(self.policy, reader)?,
+            _ => None,
+        };
         for hunks in documents.values() {
-            self.document(commit, &id, hunks, reader.as_ref(), &mut ops, &mut edges)?;
+            self.document(
+                commit,
+                &id,
+                hunks,
+                dictionary.as_ref(),
+                &mut ops,
+                &mut edges,
+            )?;
         }
         ops.append(&mut edges);
         // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
@@ -331,15 +344,15 @@ impl Run<'_> {
     /// The version at `commit` of the Markdown path of `hunks` (each with its id): its blob
     /// prepared under the path's history source, the rows not yet stored added to `nodes`,
     /// and to `edges` `CHANGES` from the commit (`commit_id`), each hunk's `TOUCHES`
-    /// to the chunks its new-side lines fall in, and with a view `MENTIONS` from each chunk to
-    /// the view's symbols it names. A blob git cannot produce, or a version the pipeline
-    /// blocks or fails, is counted in [`HistoryReport::documents_skipped`].
+    /// to the chunks its new-side lines fall in, and with the view's `dictionary` `MENTIONS`
+    /// from each chunk to the symbols it names. A blob git cannot produce, or a version the
+    /// pipeline blocks or fails, is counted in [`HistoryReport::documents_skipped`].
     fn document(
         &mut self,
         commit: &Commit,
         commit_id: &NodeId,
         hunks: &[(NodeId, Hunk)],
-        reader: Option<&SqliteCodeReader>,
+        dictionary: Option<&Dictionary>,
         nodes: &mut Vec<Op>,
         edges: &mut Vec<Op>,
     ) -> Result<(), IngestError> {
@@ -404,35 +417,11 @@ impl Run<'_> {
                 edges.push(edge(hunk_id, &chunk.id, "git:TOUCHES"));
             }
         }
-        let Some(reader) = reader else {
+        let Some(dictionary) = dictionary else {
             return Ok(());
         };
-        // the view's symbols each identifier-like word of the version names exactly
-        let read = |e: ReadError| IngestError::History(format!("code view: {e}"));
-        let mut words = BTreeSet::new();
-        let mut names = Vec::new();
         for chunk in &chunks {
-            for word in chunk
-                .props
-                .text
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-            {
-                if !identifier_like(word) || !words.insert(word) {
-                    continue;
-                }
-                for row in reader.by_name(word).map_err(read)? {
-                    if row.kind == CodeKind::Symbol && !row.external {
-                        names.push((word.to_owned(), row.id));
-                    }
-                }
-            }
-        }
-        if names.is_empty() {
-            return Ok(());
-        }
-        let dictionary = symbol_dictionary(self.policy, &names)?;
-        for chunk in &chunks {
-            let mentions = find_mentions(&dictionary, &chunk.id, &chunk.props.text);
+            let mentions = find_mentions(dictionary, &chunk.id, &chunk.props.text);
             edges.extend(mention_edges(
                 &mentions,
                 Producer::GitHistory,
@@ -441,6 +430,22 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+/// The dictionary of the symbol names of `reader`'s view that are [`identifier_like`] (`None`
+/// when there are none), read once for a commit's documents.
+fn view_dictionary(
+    policy: &Policy,
+    reader: &SqliteCodeReader,
+) -> Result<Option<Dictionary>, IngestError> {
+    let mut names = reader
+        .symbol_names()
+        .map_err(|e| IngestError::History(format!("code view: {e}")))?;
+    names.retain(|(name, _)| identifier_like(name));
+    if names.is_empty() {
+        return Ok(None);
+    }
+    symbol_dictionary(policy, &names).map(Some)
 }
 
 /// One commit as `git log` listed it.
@@ -678,22 +683,13 @@ fn is_markdown(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
-/// A word shaped like a code identifier (S5's filter): 4 or more ASCII letters, digits and
-/// underscores starting with a letter, snake case (no capital) or camel case (a capital
-/// first, a lowercase letter somewhere): `alpha`, `build_dictionary`, `SqliteStore`; not a
-/// prose capital-only word like `NONE`.
-fn identifier_like(word: &str) -> bool {
-    let bytes = word.as_bytes();
-    let Some(first) = bytes.first().filter(|_| bytes.len() >= 4) else {
-        return false;
-    };
-    let shaped = first.is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    let snake = !bytes.iter().any(u8::is_ascii_uppercase);
-    let camel = first.is_ascii_uppercase() && bytes.iter().any(u8::is_ascii_lowercase);
-    shaped && (snake || camel)
+/// A symbol name shaped like a code identifier (S5's filter): 4 or more bytes, only
+/// alphanumerics and `_`, with an `_` or an uppercase letter after the first character:
+/// `build_dictionary`, `SqliteStore`; not a plain word like `alpha` or `Alpha`.
+fn identifier_like(name: &str) -> bool {
+    name.len() >= 4
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && (name.contains('_') || name.chars().skip(1).any(char::is_uppercase))
 }
 
 /// The byte offset of every line start of `bytes` (line 0 at 0).

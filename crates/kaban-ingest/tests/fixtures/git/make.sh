@@ -25,17 +25,17 @@ commit() {
 }
 
 mkdir -p src docs
-printf 'pub fn alpha() -> u32 {\n    1\n}\n\npub fn beta() -> u32 {\n    2\n}\n' > src/lib.rs
+printf 'pub fn alpha_fn() -> u32 {\n    1\n}\n\npub fn BetaFn() -> u32 {\n    2\n}\n' > src/lib.rs
 git add -A
-commit '2026-01-01T00:00:00' 'Add alpha and beta'
+commit '2026-01-01T00:00:00' 'Add alpha_fn and BetaFn'
 
-printf 'pub fn alpha() -> u32 {\n    10\n}\n\npub fn beta() -> u32 {\n    2\n}\n' > src/lib.rs
-printf '# Notes\n\nalpha returns ten.\n' > docs/notes.md
+printf 'pub fn alpha_fn() -> u32 {\n    10\n}\n\npub fn BetaFn() -> u32 {\n    2\n}\n' > src/lib.rs
+printf '# Notes\n\nalpha_fn returns ten.\n' > docs/notes.md
 git add -A
-commit '2026-01-02T00:00:00' 'Return ten from alpha'
+commit '2026-01-02T00:00:00' 'Return ten from alpha_fn'
 
-printf '// header\npub fn alpha() -> u32 {\n    10\n}\n\npub fn beta() -> u32 {\n}\n' > src/lib.rs
-printf '# Notes\n\nalpha returns ten.\nbeta returns nothing.\n' > docs/notes.md
+printf '// header\npub fn alpha_fn() -> u32 {\n    10\n}\n\npub fn BetaFn() -> u32 {\n}\n' > src/lib.rs
+printf '# Notes\n\nalpha_fn returns ten.\nBetaFn returns nothing.\n' > docs/notes.md
 printf 'hidden\n' > docs/secretword.md
 git add -A
-commit '2026-01-03T00:00:00' 'Empty beta redactme'
+commit '2026-01-03T00:00:00' 'Empty BetaFn redactme'

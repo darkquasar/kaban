@@ -1,8 +1,8 @@
 //! The git history producer (spec 11 T19 steps 2a and 2b): Commit and Hunk rows with
 //! `IN_COMMIT`, `PARENT` and `TOUCHES`, and the Markdown hunks' history documents with
 //! `CHANGES`, chunk `TOUCHES` and `MENTIONS`, on the three-commit fixture `fixtures/git/make.sh`,
-//! with the code views built by hand (no SCIP): `alpha` and `beta` at lines 0-2 and 4-6, one
-//! line lower at the third commit.
+//! with the code views built by hand (no SCIP): `alpha_fn` and `BetaFn` at lines 0-2 and 4-6, one
+//! line lower at the third commit, and `returns`, a plain word no Markdown mention may name.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 mod common;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::Scratch;
+use kaban_core::config::Gazetteer;
 use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
@@ -21,8 +22,8 @@ use kaban_core::{
     TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_ingest::{
-    HistoryRepo, HistoryReport, IngestError, SourceId, WalkConfig, document_id, gate_path,
-    index_history,
+    HistoryRepo, HistoryReport, IngestError, SourceId, WalkConfig, build_dictionary, document_id,
+    documents_resource, gate_path, index_history, index_status,
 };
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
@@ -76,9 +77,14 @@ fn open(db: &Path) -> Arc<SqliteStore> {
     Arc::new(SqliteStore::open(db, &db.with_extension("keys")).unwrap())
 }
 
-/// Import the hand-built code view of `sha`: `alpha` and `beta` in `src/lib.rs`, shifted down
-/// by `shift` lines, `beta` ending at `beta_end` (before the shift).
+/// Import the hand-built code view of `sha`: `alpha_fn` and `BetaFn` in `src/lib.rs`, shifted down
+/// by `shift` lines, `BetaFn` ending at `beta_end` (before the shift), and `returns` far below.
 fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: u32) {
+    import_view_with(store, sha, shift, beta_end, &[]);
+}
+
+/// [`import_view`] plus a symbol named `alpha_fn` under each key of `homonyms`.
+fn import_view_with(store: &SqliteStore, sha: &str, shift: u32, beta_end: u32, homonyms: &[&str]) {
     let node = |key: &str, enclosing: Option<(u32, u32)>| CodeNode {
         key: key.into(),
         kind: if enclosing.is_some() {
@@ -123,11 +129,18 @@ fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: u32) {
         commit: CommitSha::parse(sha).unwrap(),
         parent: None,
         committed_at_ms: 1_700_000_000_000,
-        nodes: vec![
+        nodes: [
             node("src/lib.rs", None),
-            node("alpha", Some((0, 2))),
-            node("beta", Some((4, beta_end))),
-        ],
+            node("alpha_fn", Some((0, 2))),
+            node("BetaFn", Some((4, beta_end))),
+            node("returns", Some((100, 101))),
+        ]
+        .into_iter()
+        .chain(homonyms.iter().map(|key| CodeNode {
+            name: "alpha_fn".into(),
+            ..node(key, Some((200, 201)))
+        }))
+        .collect(),
         edges: Vec::new(),
         meta: Vec::new(),
     });
@@ -279,7 +292,7 @@ fn history_writes_gated_commits_hunks_and_innermost_touches_and_reruns_add_only(
     assert_eq!(first.commits.len(), 3);
     let third = &first.commits.iter().find(|c| c.0 == shas[2]).unwrap().1;
     assert!(
-        third.starts_with("Empty beta") && !third.contains("redactme"),
+        third.starts_with("Empty BetaFn") && !third.contains("redactme"),
         "{third}"
     );
     assert_eq!(
@@ -295,21 +308,21 @@ fn history_writes_gated_commits_hunks_and_innermost_touches_and_reruns_add_only(
     );
     assert_eq!(count(&first, "IN_COMMIT"), 6);
     assert_eq!(count(&first, "PARENT"), 2);
-    // the root's hunk holds alpha and beta, the second commit's touches alpha once
+    // the root's hunk holds alpha_fn and BetaFn, the second commit's touches alpha_fn once
     let touches: Vec<_> = first
         .edges
         .iter()
         .filter(|e| e.1 == "git:TOUCHES" && e.2 != "Chunk")
         .map(|e| e.2.as_str())
         .collect();
-    assert_eq!(touches, ["alpha", "alpha", "beta"]);
+    assert_eq!(touches, ["BetaFn", "alpha_fn", "alpha_fn"]);
 
     // a rerun writes nothing
     let head = store.changes_head().unwrap();
     assert_eq!(index(&store, &repo, "HEAD"), report);
     assert_eq!(store.changes_head().unwrap(), head, "a rerun is a no-op");
 
-    // the third commit's view arrives later: the pure deletion anchors on beta's surviving
+    // the third commit's view arrives later: the pure deletion anchors on BetaFn's surviving
     // lines, the header line outside any symbol touches nothing, no older fact is lost
     import_view(&store, &shas[2], 1, 5);
     let again = index(&store, &repo, "HEAD");
@@ -321,7 +334,7 @@ fn history_writes_gated_commits_hunks_and_innermost_touches_and_reruns_add_only(
         .filter(|e| e.1 == "git:TOUCHES" && e.2 != "Chunk")
         .map(|e| e.2.as_str())
         .collect();
-    assert_eq!(touches, ["alpha", "alpha", "beta", "beta"]);
+    assert_eq!(touches, ["BetaFn", "BetaFn", "alpha_fn", "alpha_fn"]);
     assert!(first.edges.iter().all(|e| second.edges.contains(e)));
 }
 
@@ -400,8 +413,25 @@ fn markdown_hunks_write_history_chunks_changes_touches_and_mentions() {
     let report = index(&store, &repo, "HEAD");
     assert_eq!(report.documents_skipped, 0);
     let ws = WorkspaceId::default();
-    let docs = store.list_nodes("Document", ws.as_str(), 0, 50).unwrap();
-    let paths: Vec<_> = docs.iter().map(|d| d.text.as_str()).collect();
+    let history_docs = store
+        .query(
+            &Statement {
+                sql: "SELECT DISTINCT dst FROM \"git:CHANGES\"".into(),
+                params: Vec::new(),
+                view: ViewName::Main,
+            },
+            &QueryLimits::default(),
+        )
+        .unwrap();
+    let paths: Vec<_> = history_docs
+        .rows
+        .iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(id) => store.get(&NodeId::parse(id).unwrap(), false).unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .map(|d| d.unwrap().text)
+        .collect();
     assert_eq!(
         paths,
         ["docs/notes.md"],
@@ -429,37 +459,46 @@ fn markdown_hunks_write_history_chunks_changes_touches_and_mentions() {
         .collect();
     chunks.sort();
     let (k2, k3) = (
-        "alpha returns ten.".to_owned(),
-        "alpha returns ten.\nbeta returns nothing.".to_owned(),
+        "alpha_fn returns ten.".to_owned(),
+        "alpha_fn returns ten.\nBetaFn returns nothing.".to_owned(),
     );
     assert_eq!(chunks, [k2.clone(), k3.clone()]);
     assert_eq!(touched_chunks(store.as_ref(), 1), std::slice::from_ref(&k2));
     assert_eq!(touched_chunks(store.as_ref(), 4), std::slice::from_ref(&k3));
 
-    // lowercase single words: method symbol, score 6000 * 1/2 over one target
-    let m = |chunk: &str, symbol: &str| {
+    // S5's names only, snake `alpha_fn` and camel `BetaFn` (a separator or capital makes the
+    // pattern specific: score 6000 over one target), never the plain word `returns` the chunks
+    // also hold
+    let m = |chunk: &str, symbol: &str, score: &str| {
         let (producer, method) = ("git_history".to_owned(), "symbol".to_owned());
         (
             chunk.to_owned(),
             symbol.to_owned(),
             producer,
             method,
-            "Real(0.3)".to_owned(),
+            format!("Real({score})"),
         )
     };
     assert_eq!(
         mentions(&store),
-        [m(&k2, "alpha"), m(&k3, "alpha"), m(&k3, "beta")]
+        [
+            m(&k2, "alpha_fn", "0.6"),
+            m(&k3, "BetaFn", "0.6"),
+            m(&k3, "alpha_fn", "0.6")
+        ]
     );
 
     // a rerun writes nothing
     let head = store.changes_head().unwrap();
     assert_eq!(index(&store, &repo, "HEAD"), report);
     assert_eq!(store.changes_head().unwrap(), head, "a rerun is a no-op");
+    let docs = store.list_nodes("Document", ws.as_str(), 0, 50).unwrap();
+    assert!(docs.is_empty(), "a history version is not a live document");
 }
 
 /// A history run writes its documents under their own source: the live Document of the same
-/// path, ingested from the working tree, keeps its row and its chunks (Q5).
+/// path, ingested from the working tree, keeps its row and its chunks (Q5), and the live reads
+/// (status, document listing, gazetteer dictionary) see no history row.
 #[test]
 fn history_documents_leave_the_live_document_untouched() {
     let rig = common::real::rig("kaban-git-history", "live");
@@ -474,8 +513,22 @@ fn history_documents_leave_the_live_document_untouched() {
         node.map(|n| serde_json::to_value(n).unwrap())
     };
     let before = row(&live).expect("the live document");
+    let ws = WorkspaceId::default();
+    let live_reads = || {
+        let store = rig.store.as_ref();
+        let dictionary =
+            build_dictionary(store, &ws, &Policy::empty(), &Gazetteer::default()).unwrap();
+        (
+            index_status(store, &ws).unwrap(),
+            documents_resource(store, &ws, 0, 50).unwrap(),
+            dictionary.fingerprint().to_owned(),
+        )
+    };
+    let reads = live_reads();
 
     index(&rig.store, &repo, "HEAD");
+
+    assert_eq!(live_reads(), reads, "the live reads count no history row");
 
     assert_eq!(
         row(&live).as_ref(),
@@ -486,7 +539,6 @@ fn history_documents_leave_the_live_document_untouched() {
         let chunk = NodeId::parse(chunk.as_str().unwrap()).unwrap();
         assert!(row(&chunk).is_some(), "a live chunk stays live");
     }
-    let ws = WorkspaceId::default();
     let notes = rig
         .store
         .list_nodes("Document", ws.as_str(), 0, 50)
@@ -494,7 +546,56 @@ fn history_documents_leave_the_live_document_untouched() {
         .into_iter()
         .filter(|d| d.text == "docs/notes.md")
         .count();
-    assert_eq!(notes, 2, "the history document beside the live one");
+    assert_eq!(notes, 1, "the live document only");
+}
+
+/// A later view naming a mentioned symbol twice changes no stored mention: the unchanged chunk
+/// keeps the score its first view gave, and a rerun of the range writes nothing.
+#[test]
+fn a_later_homonym_keeps_the_first_mention_and_reruns_stay_no_ops() {
+    let s = Scratch::new("kaban-git-history", "homonym");
+    let (repo, shas) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    import_view(&store, &shas[0], 0, 6);
+    import_view(&store, &shas[1], 0, 6);
+    import_view(&store, &shas[2], 1, 5);
+    // a fourth commit adds a section: the first section's chunk is unchanged, and its view
+    // holds a second `alpha_fn`
+    let notes = repo.join("docs/notes.md");
+    let mut text = std::fs::read_to_string(&notes).unwrap();
+    text.push_str("\n# Later\n\nNothing here.\n");
+    std::fs::write(&notes, text).unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Add a section",
+        ],
+    );
+    import_view_with(&store, &head(&repo), 1, 5, &["other_alpha"]);
+
+    index(&store, &repo, "HEAD");
+    let k3 = "alpha_fn returns ten.\nBetaFn returns nothing.";
+    let scores: Vec<_> = mentions(&store)
+        .into_iter()
+        .filter(|m| m.0 == k3 && m.1 == "alpha_fn")
+        .map(|m| m.4)
+        .collect();
+    assert_eq!(
+        scores,
+        ["Real(0.3)", "Real(0.6)"],
+        "the first view's mention kept, the homonym's added: {:?}",
+        mentions(&store)
+    );
+
+    let head = store.changes_head().unwrap();
+    index(&store, &repo, "HEAD");
+    assert_eq!(store.changes_head().unwrap(), head, "a rerun is a no-op");
 }
 
 #[test]

@@ -190,8 +190,13 @@ pub fn build_dictionary_at(
         .schema()?
         .into_iter()
         // the imported code rows (`code:` kinds) are no memory titles: the symbol source below
-        // reads them for the anchored keys only (spec 11 T16)
-        .filter(|kind| kind.kind == "label" && !kind.name.starts_with("code:"))
+        // reads them for the anchored keys only (spec 11 T16); nor are the git history rows
+        // (`git:` kinds: commit subjects, hunk paths), and the listing skips history documents
+        .filter(|kind| {
+            kind.kind == "label"
+                && !kind.name.starts_with("code:")
+                && !kind.name.starts_with("git:")
+        })
     {
         let mut offset = 0;
         loop {

@@ -1,14 +1,14 @@
 //! `intro` and `blame` (spec 11 T19, GIT-02, GIT-05, QRY-09) on the three-commit fixture of
 //! `kaban-ingest/tests/fixtures/git/make.sh`, checked against real `git log -S`, `git log -L`
-//! and `git blame`. The code views are built by hand (no SCIP): `alpha` and `beta` in
+//! and `git blame`. The code views are built by hand (no SCIP): `alpha_fn` and `BetaFn` in
 //! `src/lib.rs`, one line lower at the third commit. The history producer writes the two
-//! `docs/notes.md` chunks and their `MENTIONS`: the second commit's chunk names `alpha`, the
-//! third commit's names `alpha` and `beta` (`beta` only when the views hold it).
+//! `docs/notes.md` chunks and their `MENTIONS`: the second commit's chunk names `alpha_fn`, the
+//! third commit's names `alpha_fn` and `BetaFn` (`BetaFn` only when the views hold it).
 //!
 //! ```text
-//!   c1 Add alpha and beta        alpha, beta           (no doc)
-//!   c2 Return ten from alpha     alpha                 notes.md chunk K2: alpha
-//!   c3 Empty beta redactme       beta (a deletion)     notes.md chunk K3: alpha, beta
+//!   c1 Add alpha_fn and BetaFn        alpha_fn, BetaFn           (no doc)
+//!   c2 Return ten from alpha_fn     alpha_fn                 notes.md chunk K2: alpha_fn
+//!   c3 Empty BetaFn redactme       BetaFn (a deletion)     notes.md chunk K3: alpha_fn, BetaFn
 //! ```
 
 #![cfg(feature = "ingest")]
@@ -112,8 +112,8 @@ fn policy() -> Policy {
     Policy::from_file(Policy::parse(rules).unwrap(), "history".into()).unwrap()
 }
 
-/// Import the hand-built view of `sha`: `alpha` at lines 0-2 and (when the host sees it)
-/// `beta` at 4-`beta_end`, both shifted down by `shift`.
+/// Import the hand-built view of `sha`: `alpha_fn` at lines 0-2 and (when the host sees it)
+/// `BetaFn` at 4-`beta_end`, both shifted down by `shift`.
 fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: Option<u32>) {
     let range = |sl: u32, el: u32| CodeRange {
         sl: sl + shift,
@@ -149,8 +149,8 @@ fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: Option<u32>
         language: None,
         is_test: false,
     };
-    let mut nodes = vec![node("src/lib.rs", None), node("alpha", Some((0, 2)))];
-    nodes.extend(beta_end.map(|end| node("beta", Some((4, end)))));
+    let mut nodes = vec![node("src/lib.rs", None), node("alpha_fn", Some((0, 2)))];
+    nodes.extend(beta_end.map(|end| node("BetaFn", Some((4, end)))));
     let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
     batch.code_layer = Some(CodeLayerInput {
         repo: REPO.into(),
@@ -164,7 +164,7 @@ fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: Option<u32>
     store.apply_batch(batch, &ctx()).unwrap();
 }
 
-/// The fixture indexed into a store under `s`: views of every commit (with `beta` only when
+/// The fixture indexed into a store under `s`: views of every commit (with `BetaFn` only when
 /// `host_sees_beta`), the history with its document rows; the service pinned to the head.
 struct Indexed {
     repo: PathBuf,
@@ -262,23 +262,23 @@ fn intro_and_blame_answer_like_git_log_and_git_blame() {
     let Indexed { repo, commits, api } = indexed(&s, true);
     let c = |i: usize| commits[i].clone();
 
-    // 1. intro alpha: c1 then c2, the introducer first as `git log -S`, the set as `git log -L`
-    let alpha = api.intro(named("alpha")).unwrap();
-    assert_eq!(commits_of(&alpha), [c(0), c(1)], "{alpha:?}");
-    assert_eq!(log_pickaxe_first(&repo, "fn alpha"), Some(c(0)));
+    // 1. intro alpha_fn: c1 then c2, the introducer first as `git log -S`, the set as `git log -L`
+    let alpha_fn = api.intro(named("alpha_fn")).unwrap();
+    assert_eq!(commits_of(&alpha_fn), [c(0), c(1)], "{alpha_fn:?}");
+    assert_eq!(log_pickaxe_first(&repo, "fn alpha_fn"), Some(c(0)));
     assert_eq!(log_lines(&repo, 2, 4), BTreeSet::from([c(0), c(1)]));
-    assert!(alpha.results.iter().all(|r| r.chunk.is_none()));
-    assert_eq!(alpha.results[1].subject, "Return ten from alpha");
+    assert!(alpha_fn.results.iter().all(|r| r.chunk.is_none()));
+    assert_eq!(alpha_fn.results[1].subject, "Return ten from alpha_fn");
 
-    // 2. intro beta: c1 then c3 (the deletion inside it), as `git log -S` and `git log -L`
-    let beta = api.intro(named("beta")).unwrap();
+    // 2. intro BetaFn: c1 then c3 (the deletion inside it), as `git log -S` and `git log -L`
+    let beta = api.intro(named("BetaFn")).unwrap();
     assert_eq!(commits_of(&beta), [c(0), c(2)], "{beta:?}");
-    assert_eq!(log_pickaxe_first(&repo, "fn beta"), Some(c(0)));
+    assert_eq!(log_pickaxe_first(&repo, "fn BetaFn"), Some(c(0)));
     assert_eq!(log_lines(&repo, 6, 7), BTreeSet::from([c(0), c(2)]));
 
-    // 3. blame alpha: c2's explainer K2 first, then K3 touched only by the child commit c3;
+    // 3. blame alpha_fn: c2's explainer K2 first, then K3 touched only by the child commit c3;
     // c1 is explained by K2 of its child c2
-    let blame = api.blame(named("alpha")).unwrap();
+    let blame = api.blame(named("alpha_fn")).unwrap();
     let pairs: Vec<(String, u8)> = blame
         .results
         .iter()
@@ -295,18 +295,21 @@ fn intro_and_blame_answer_like_git_log_and_git_blame() {
     );
     assert_ne!(k2.chunk.as_ref().unwrap().id, k3.chunk.as_ref().unwrap().id);
     let score = k2.chunk.as_ref().unwrap().score;
-    // a lowercase single word: 6000 halved, over one target
-    assert!(score.is_some_and(|s| (s - 0.3).abs() < 1e-9), "{score:?}");
+    // a snake-case name: 6000 over one target (the separator makes it specific)
+    assert!(score.is_some_and(|s| (s - 0.6).abs() < 1e-9), "{score:?}");
 
-    // 4. blame src/lib.rs:2 (0-based, alpha's `10` at the head) by enclosing range: alpha's
+    // 4. blame src/lib.rs:2 (0-based, alpha_fn's `10` at the head) by enclosing range: alpha_fn's
     // answer, and `git blame` names c2 for that line
     let line = api.blame(at_line(2)).unwrap();
     assert_eq!(line.results, blame.results);
-    assert!(line.symbols.iter().any(|r| r.contains("alpha")), "{line:?}");
+    assert!(
+        line.symbols.iter().any(|r| r.contains("alpha_fn")),
+        "{line:?}"
+    );
     assert_eq!(blame_line(&repo, 3), c(1));
 
-    // 5. blame src/lib.rs:5 (beta's signature at the head): c1 with no explaining chunk (no
-    // document of c1 or c2 names beta), c3 with K3; `git blame` names c1 for that line
+    // 5. blame src/lib.rs:5 (BetaFn's signature at the head): c1 with no explaining chunk (no
+    // document of c1 or c2 names BetaFn), c3 with K3; `git blame` names c1 for that line
     let beta = api.blame(at_line(5)).unwrap();
     assert_eq!(commits_of(&beta), [c(0), c(2)], "{beta:?}");
     assert_eq!(beta.results[0].chunk, None);
@@ -324,14 +327,14 @@ fn intro_and_blame_answer_like_git_log_and_git_blame() {
 fn code_the_host_cannot_see_has_no_history() {
     let s = Scratch::new("kaban-git-intro", "unseen");
     let Indexed { repo, commits, api } = indexed(&s, false);
-    // git finds beta, but this host's views never held it (as cfg-gated code): no rows
+    // git finds BetaFn, but this host's views never held it (as cfg-gated code): no rows
     assert_eq!(
-        log_pickaxe_first(&repo, "fn beta"),
+        log_pickaxe_first(&repo, "fn BetaFn"),
         Some(commits[0].clone())
     );
     for r in [
-        api.intro(named("beta")).unwrap(),
-        api.blame(named("beta")).unwrap(),
+        api.intro(named("BetaFn")).unwrap(),
+        api.blame(named("BetaFn")).unwrap(),
     ] {
         assert_eq!(
             (r.count, r.results.len(), r.truncated),
@@ -355,7 +358,7 @@ fn history_rows_are_cut_at_the_limit_and_a_limit_above_1500_is_refused() {
     let Indexed { api, .. } = indexed(&s, true);
     let with = |limit| HistoryRequest {
         limit,
-        ..named("alpha")
+        ..named("alpha_fn")
     };
     let omitted = api.blame(with(None)).unwrap();
     assert_eq!((omitted.count, omitted.truncated), (3, false));

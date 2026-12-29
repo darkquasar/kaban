@@ -1099,6 +1099,11 @@ struct NodeState {
 /// workspaces were bound were moved to `default` by migration 0002).
 pub(crate) const WS_COL: &str = "n.workspace_id";
 
+/// Not a history version (spec 11 T19): no commit `git:CHANGES` the row. The live listing and
+/// the document index status skip history documents; `stats` and `recall` still see them.
+const NOT_HISTORY: &str =
+    "NOT EXISTS (SELECT 1 FROM edge h WHERE h.dst = n.rid AND h.rel = 'git:CHANGES')";
+
 /// Rust twin of [`WS_COL`]: does `node` belong to `ws` (`None` = no filter)?
 pub(crate) fn in_workspace(node: &Node, ws: Option<&str>) -> bool {
     ws.is_none_or(|ws| node.workspace_id == ws)
@@ -1654,7 +1659,7 @@ impl IngestStore for SqliteStore {
         let conn = self.lock();
         let mut st = conn
             .prepare_cached(&format!(
-                "SELECT {NODE_COLS} FROM node n WHERE n.kind = ?1 AND {WS_COL} = ?2 AND n.lifecycle = 'active' ORDER BY n.id LIMIT ?3 OFFSET ?4"
+                "SELECT {NODE_COLS} FROM node n WHERE n.kind = ?1 AND {WS_COL} = ?2 AND n.lifecycle = 'active' AND {NOT_HISTORY} ORDER BY n.id LIMIT ?3 OFFSET ?4"
             ))
             .sql()?;
         let rows = st
@@ -1672,7 +1677,8 @@ impl IngestStore for SqliteStore {
         // DI2.0 (c): three aggregate statements over the JSON props of the active rows of the
         // kind; no row is decoded into a `Node` (the listing pages through `list_nodes`)
         let conn = self.lock();
-        let scope = format!("n.kind = ?1 AND {WS_COL} = ?2 AND n.lifecycle = 'active'");
+        let scope =
+            format!("n.kind = ?1 AND {WS_COL} = ?2 AND n.lifecycle = 'active' AND {NOT_HISTORY}");
         let mut summary = DocumentIndexSummary::default();
         let mut st = conn
             .prepare_cached(&format!(

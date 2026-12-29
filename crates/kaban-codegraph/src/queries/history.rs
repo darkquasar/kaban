@@ -12,9 +12,11 @@
 //! chunk id)`, each pair once; a touched commit with no explaining chunk is one row without
 //! a chunk. `?1` is the page offset, `?2` the symbol's row id.
 
-use kaban_core::{SqlValue, ViewName};
+use std::sync::atomic::Ordering;
 
-use super::{SqliteCodeReader, int, text, text_arg};
+use kaban_core::{SqlValue, StoreError, ViewName};
+
+use super::{PAGE_ROWS, SqliteCodeReader, cell_bytes, int, row_id, text, text_arg};
 use crate::error::ReadError;
 use crate::reader::RowId;
 
@@ -45,6 +47,15 @@ pub const BLAME: &str = "WITH touched AS (SELECT DISTINCT ic.dst AS commit_id \
      JOIN \"git:Commit\" AS c ON c.id = tc.commit_id \
      LEFT JOIN paired AS pr ON pr.commit_id = tc.commit_id \
      ORDER BY c.committed_at, c.sha, pr.distance, pr.score DESC, pr.chunk LIMIT -1 OFFSET ?1";
+
+/// The symbols after the row id `?1`, one page of them in id order, each with its name and
+/// whether the view defines it in a file (present, not external): the ids are paged before
+/// the join, so a page evaluates `code_node` for its own rows only. The `LIMIT` is
+/// [`PAGE_ROWS`].
+pub const SYMBOL_NAMES: &str = "SELECT s.id, s.name, \
+     CASE WHEN c.present = 1 AND c.file IS NOT NULL THEN 1 ELSE 0 END \
+     FROM (SELECT id, name FROM \"code:Symbol\" WHERE id > ?1 ORDER BY id LIMIT 1500) AS s \
+     JOIN code_node(s.id) AS c ORDER BY s.id";
 
 /// The reads `kaban bench git` records after a range (S5's store table and GIT-04), at `main`,
 /// their one SQL copy beside the history statements: rows by label, edges by relation, every
@@ -100,6 +111,47 @@ impl SqliteCodeReader {
         let sql = if chunks { BLAME } else { INTRO };
         let (rows, _) = self.page_at(&ViewName::Main, sql, &[text_arg(symbol.as_str())], row)?;
         Ok(rows)
+    }
+}
+
+impl SqliteCodeReader {
+    /// The `(name, id)` of every symbol the view defines in a file, in id order: the names a
+    /// history document's mentions match (spec 11 T19), read once per view in pages of
+    /// [`PAGE_ROWS`] ids under this request, which refuses a read the view changed under.
+    ///
+    /// # Errors
+    /// As [`Self::history`].
+    pub fn symbol_names(&self) -> Result<Vec<(String, RowId)>, ReadError> {
+        let mut names = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = self.run(SYMBOL_NAMES, vec![text_arg(&after)])?;
+            let bytes: usize = page.rows.iter().flatten().map(cell_bytes).sum();
+            self.retained
+                .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+            for cells in &page.rows {
+                let [id, name, defined] = cells.as_slice() else {
+                    return Err(ReadError::Malformed { column: "row" });
+                };
+                after = text(id).ok_or(ReadError::Malformed { column: "id" })?;
+                if int(defined) == Some(1) {
+                    let name = text(name).ok_or(ReadError::Malformed { column: "name" })?;
+                    names.push((name, row_id(id, "id")?));
+                }
+            }
+            if page.rows.len() < PAGE_ROWS as usize {
+                break;
+            }
+        }
+        if self.store.changes_head().map_err(ReadError::Store)? != self.head
+            || self.current_generation()? != self.generation
+        {
+            return Err(ReadError::Store(StoreError::QueryRefused {
+                construct: "generation".to_owned(),
+                reason: "the code view changed while it was read".to_owned(),
+            }));
+        }
+        Ok(names)
     }
 }
 

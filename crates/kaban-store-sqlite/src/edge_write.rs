@@ -109,6 +109,11 @@ pub(crate) fn write_edge(conn: &Connection, e: &EdgeWrite<'_>) -> Result<Written
         if l.as_deref().is_some_and(|stored| stored != producer) {
             return Ok(Written::KeptByFirstWriter);
         }
+        // git history is append-only: its stored triple keeps what the first view gave it (a
+        // later view's homonym or a rerun rescoring a mention writes nothing)
+        if producer == Producer::GitHistory.as_str() && l.is_some() {
+            return Ok(Written::Unchanged);
+        }
         if *c == e.confidence
             && *p == props
             && l.as_deref() == Some(producer)
