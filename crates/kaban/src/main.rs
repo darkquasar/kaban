@@ -147,6 +147,10 @@ enum Cmd {
     /// bound workspace (docs-ingest-spec D10): deterministic, incremental, denylist-gated
     #[cfg(feature = "ingest")]
     Ingest(cli::ingest::Flags),
+    /// Index every commit of a revision range as Commit and Hunk rows (spec 11 GIT-01): git is
+    /// admitted strictly before each run, each hunk resolves to its commit's imported code view
+    #[cfg(feature = "ingest")]
+    GitIndex(cli::git_index::Flags),
 }
 
 /// `kaban bench recall`, `kaban bench edges` and the spec 11 benches (`catalog crash text graph

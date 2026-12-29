@@ -1,0 +1,102 @@
+//! `kaban git-index` (spec 11 T19, GIT-01) through the binary on the three-commit fixture of
+//! `kaban-ingest/tests/fixtures/git/make.sh`: the whole history is indexed (no code view is
+//! imported, so every commit is reported without one), and a process that git's strict
+//! admission refuses (an inherited descriptor) is refused before anything is written. The
+//! binary starts through `/bin/bash` closing the descriptors this test inherited without
+//! `FD_CLOEXEC` (nextest under `flock(1)`), so the production `Refuse` policy holds.
+
+#![cfg(feature = "ingest")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
+
+mod common;
+
+use common::Scratch;
+use serde_json::Value;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// The fixture repository under `s`.
+fn fixture(s: &Scratch) -> PathBuf {
+    let repo = s.0.join("repo");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaban-ingest/tests/fixtures/git/make.sh");
+    let status = Command::new("/bin/sh")
+        .arg(script)
+        .arg(&repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    repo
+}
+
+/// `kaban --json --db <scratch> git-index --repo <repo> <range>` in a child holding only the
+/// standard descriptors, plus whatever `prelude` opens first.
+fn git_index(s: &Scratch, repo: &Path, range: &str, prelude: &str) -> Output {
+    let closes = kaban_core::process::inheritable_fds()
+        .expect("descriptor observation is required")
+        .iter()
+        .fold(String::new(), |mut acc, n| {
+            let _ = write!(acc, " {n}>&-");
+            acc
+        });
+    Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!("exec{closes}\n{prelude}exec \"$0\" \"$@\"\n"))
+        .arg(env!("CARGO_BIN_EXE_kaban"))
+        .current_dir(&s.0)
+        .args(["--json", "--db", s.db().to_str().unwrap(), "git-index"])
+        .args(["--repo", repo.to_str().unwrap(), range])
+        .env("KABAN_HOME", s.home())
+        .env_remove("KABAN_DB")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn git_index_writes_the_fixture_history_and_reports_it() {
+    let s = Scratch::new("kaban-git-index", "fixture");
+    let repo = fixture(&s);
+    let out = git_index(&s, &repo, "HEAD", "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git-index failed:\n{stderr}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["commits"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(report["hunks"], 7, "{report}");
+    assert_eq!(report["without_view"], report["commits"], "{report}");
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    // the rows are stored and visible to another process
+    let stats = Command::new(env!("CARGO_BIN_EXE_kaban"))
+        .current_dir(&s.0)
+        .args(["--json", "--db", s.db().to_str().unwrap(), "stats"])
+        .env("KABAN_HOME", s.home())
+        .env_remove("KABAN_DB")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["by_kind"]["git:Commit"], 3, "{stats}");
+    assert_eq!(stats["by_kind"]["git:Hunk"], 7, "{stats}");
+}
+
+#[test]
+fn git_index_refuses_a_process_git_admission_refuses() {
+    let s = Scratch::new("kaban-git-index", "refused");
+    let repo = fixture(&s);
+    let out = git_index(&s, &repo, "HEAD", "exec 9>/dev/null\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert_eq!(out.stdout, [] as [u8; 0]);
+    assert!(
+        stderr.contains("inherited an open file descriptor (fd 9)"),
+        "the refusal names the descriptor:\n{stderr}"
+    );
+    assert!(
+        !s.db().exists(),
+        "nothing is written before git is admitted"
+    );
+}

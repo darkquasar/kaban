@@ -11,6 +11,8 @@
 pub(crate) mod compact;
 pub(crate) mod doctor;
 pub(crate) mod forget;
+#[cfg(feature = "ingest")]
+pub(crate) mod git_index;
 pub(crate) mod hook;
 #[cfg(feature = "ingest")]
 pub(crate) mod ingest;
@@ -277,6 +279,8 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
         // every hook path exits 0 (M4-8); the module owns the open, the watchdog and the body
         Cmd::Hook { event, host } => hook::run(cli, event, host),
         Cmd::Reindex(flags) => reindex::run(cli, &flags, format),
+        #[cfg(feature = "ingest")]
+        Cmd::GitIndex(flags) => git_index::run(cli, &flags, format),
         // E1.3: the registry runs through the tool seam like every tool subcommand
         Cmd::Ontology { cmd } => match open_service(cli) {
             Ok(api) => compact::after_ack(&api, ontology::run(&api, cmd, format)),
