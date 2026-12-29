@@ -85,10 +85,11 @@ mod campaign {
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::query_budget::QueryBudget;
     use kaban_core::{
-        Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, GraphStore, IngestStore, MemoryStore,
-        NewNode, NodeId, RecallQuery, RememberOutcome, TraverseQuery, ViewName, WorkspaceId,
-        WriteBatch, WriteCtx,
+        Actor, BackendSource, CodeKind, CodeLayerInput, CodeNode, CommitSha, GraphStore,
+        IngestStore, MemoryStore, NewNode, NodeId, RecallQuery, RememberOutcome, StoreError,
+        TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
     };
+    use kaban_index_graph::{Caps, Direction, RelSelection, expand};
     use kaban_storage_engine::{CompactBudget, SqliteStore, catalog_testing};
     use serde_json::json;
 
@@ -236,7 +237,8 @@ mod campaign {
 
     /// What a reader of the recovered store answers differently from the fixture, one line per
     /// mismatch (none when every answer holds): the lamp note found by its text, its
-    /// `RELATES_TO` edge to the keeper, and `lamp.go` in the code view of the fixture commit.
+    /// `RELATES_TO` edge to the keeper by `traverse` and by `expand` at `main`, and `lamp.go` in
+    /// the code view of the fixture commit.
     fn mismatches(store: &Arc<SqliteStore>, fixture: &Fixture) -> Result<Vec<String>> {
         let mut found = Vec::new();
         let hits = store.recall(&RecallQuery {
@@ -262,6 +264,30 @@ mod campaign {
             found.push(format!(
                 "graph: no lamp RELATES_TO keeper edge in {:?}",
                 walked.edges
+            ));
+        }
+        // `traverse` reads the edge rows; `expand` at `main` reads the recovered graph index
+        let budget = QueryBudget::new(u64::MAX, Some(CHILD_WAIT));
+        let indexed =
+            catalog_testing::with_main_graph(store, &budget, |g| {
+                let (Some(lamp), Some(keeper), Some(rel)) = (
+                    g.local(&fixture.lamp)?,
+                    g.local(&fixture.keeper)?,
+                    g.rel("RELATES_TO"),
+                ) else {
+                    return Ok(None);
+                };
+                let caps = Caps { depth: 1, rows: 10 };
+                let rels = RelSelection::only(vec![rel]);
+                let reached = expand(g.view(), &[lamp], &rels, Direction::Out, caps, &budget)
+                    .map_err(|e| StoreError::Backend {
+                        source: BackendSource::new(e),
+                    })?;
+                Ok(Some(reached.edges.contains(&(lamp, rel, keeper))))
+            })?;
+        if indexed != Some(true) {
+            found.push(format!(
+                "graph index: no lamp RELATES_TO keeper edge from expand at main ({indexed:?})"
             ));
         }
         let commit = CommitSha::parse(FIXTURE_COMMIT).context("the fixture commit")?;
