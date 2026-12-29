@@ -25,6 +25,8 @@ pub enum Window {
     CompactClaimed,
     /// A verification has read its rows and not hashed the live extents yet.
     VerifyHashing,
+    /// A traversal has checked its starts and not read its first hop yet.
+    TraverseStarts,
 }
 
 /// Maintenance boundaries at which a test can cancel or expire the unit budget.
@@ -61,7 +63,7 @@ mod hooks {
     /// The installed hooks of one catalog, and how often its readers retried (PC-8 step 4).
     #[derive(Default)]
     pub(crate) struct Failpoints {
-        hooks: Mutex<[Option<Hook>; 6]>,
+        hooks: Mutex<[Option<Hook>; 7]>,
         retries: AtomicU64,
         budget: Mutex<Option<BudgetHook>>,
     }
@@ -82,6 +84,7 @@ mod hooks {
             Window::ReclaimFloorCommitted => 3,
             Window::CompactClaimed => 4,
             Window::VerifyHashing => 5,
+            Window::TraverseStarts => 6,
         }
     }
 

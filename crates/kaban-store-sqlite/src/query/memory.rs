@@ -1,10 +1,11 @@
 //! The memory tools as named statements on the query surface (spec 11 T18, QRY-05, DEL-06).
 //!
 //! ```text
-//!   MemoryStore::traverse  ==> starts checked (active, in scope) on the store's rows
+//!   MemoryStore::traverse  ==> bounds, change head, starts checked (active, in scope)
 //!     per hop  ==> hop at `main`, paged by (src, rel, dst), filters before any cut
-//!              ==> far ends kept when active and in scope; lowest row ids at the cut depth
-//!   end        ==> edges hydrated by (src, rel, dst); the change head still the one read first
+//!              ==> far ends kept when active and in scope (row id, kind only);
+//!                  `node_kinds` matches take the lowest row ids at the cut depth
+//!   end        ==> kept nodes and their edges read whole; the change head still the first
 //! ```
 //!
 //! One walk is one request: every statement runs under one [`QueryBudget`] (the rows already
@@ -16,34 +17,38 @@ use super::{ROW_CEILING, charge, execute, refused};
 use crate::ontology;
 use crate::rows::{NODE_COLS, row_edge, row_node_at};
 use crate::sql_error::SqlResultExt;
-use crate::sqlite::{SqliteStore, in_workspace};
+use crate::sqlite::SqliteStore;
 use kaban_core::query_budget::QueryBudget;
 use kaban_core::{
-    ChangeLogStore, Lifecycle, Node, QueryLimits, Result, SqlValue, Statement, StoreError,
-    TraverseQuery, TraverseResult, ViewName,
+    ChangeLogStore, QueryLimits, Result, SqlValue, Statement, StoreError, TraverseQuery,
+    TraverseResult, ViewName,
 };
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+
+/// SQLite's bound on the parameters of one statement (`SQLITE_MAX_VARIABLE_NUMBER`).
+const MAX_BINDS: usize = 32_766;
 
 /// One hop of `traverse`: the edges leaving (`out`) and entering (`in`) the `frontier` ids that
 /// pass the relation and edge filter of `q`, each once, in `(src, rel, dst)` order (unique, so
-/// pages never overlap or skip). Its parameters are the frontier ids, then the filter values; the
-/// page offset is the one after them. Only the `edges` view and `IN` lists of bound values: the
+/// pages never overlap or skip). Its parameters are the frontier ids, then the filter values
+/// (each once); the page offset is the one after them, and a statement needing more than
+/// SQLite binds is refused (`binds`). Only the `edges` view and `IN` lists of bound values: the
 /// declared read model has no JSON table functions.
-fn hop(q: &TraverseQuery, frontier: &[String]) -> (String, Vec<SqlValue>) {
+fn hop(q: &TraverseQuery, frontier: &[String]) -> Result<(String, Vec<SqlValue>)> {
     let mut params: Vec<SqlValue> = frontier.iter().cloned().map(SqlValue::Text).collect();
     let ids = placeholders(1, frontier.len());
     let mut filter = String::new();
     let edge_filter = q.edge_filter.as_ref();
-    let mut keep = |column: &str, values: Vec<String>| {
+    let mut keep = |column: &str, values: BTreeSet<String>| {
         if !values.is_empty() {
             let list = placeholders(params.len() + 1, values.len());
             let _ = write!(filter, " AND {column} IN ({list})");
             params.extend(values.into_iter().map(SqlValue::Text));
         }
     };
-    keep("rel", q.rels.clone());
+    keep("rel", q.rels.iter().cloned().collect());
     keep(
         "producer",
         edge_filter
@@ -64,6 +69,9 @@ fn hop(q: &TraverseQuery, frontier: &[String]) -> (String, Vec<SqlValue>) {
         params.push(SqlValue::Real(f64::from(min.0) / 10_000.0));
         let _ = write!(filter, " AND score >= ?{}", params.len());
     }
+    if params.len() + 1 > MAX_BINDS {
+        return Err(super::limit("binds", (params.len() + 1) as u64));
+    }
     let sides: Vec<String> = [
         (q.direction.follows_out(), "src"),
         (q.direction.follows_in(), "dst"),
@@ -77,7 +85,7 @@ fn hop(q: &TraverseQuery, frontier: &[String]) -> (String, Vec<SqlValue>) {
         sides.join(" UNION "),
         params.len() + 1
     );
-    (sql, params)
+    Ok((sql, params))
 }
 
 /// `?first, ..` for `count` numbered parameters.
@@ -145,6 +153,13 @@ impl<'s> Request<'s> {
         }
     }
 
+    /// Hold `bytes` the request returns or keeps until its end: charged to its budget, and
+    /// the deadline checked.
+    fn hold(&mut self, bytes: usize) -> Result<()> {
+        self.budget.check()?;
+        charge(&mut self.retained, bytes as u64)
+    }
+
     /// Refuse the request when a write moved the change head since it began.
     fn finish(self) -> Result<()> {
         if self.store.changes_head()? != self.head {
@@ -189,53 +204,111 @@ fn validate_filters(conn: &Connection, q: &TraverseQuery) -> Result<()> {
     Ok(())
 }
 
-/// The row id and row of the node `id` when it is active in the workspace `ws`.
-fn visible(conn: &Connection, id: &str, ws: Option<&str>) -> Result<Option<(i64, Node)>> {
-    let row = conn
-        .prepare_cached(&format!(
-            "SELECT rid, {NODE_COLS} FROM node WHERE id=?1 AND lifecycle <> 'purged'"
-        ))
-        .sql()?
-        .query_row([id], |r| Ok((r.get::<_, i64>(0)?, row_node_at(r, 1)?)))
-        .optional()
-        .sql()?;
-    Ok(row.filter(|(_, n)| n.lifecycle == Lifecycle::Active && in_workspace(n, ws)))
+/// The row id and kind of the node `id` when it is active in the workspace `ws`: what a walk
+/// needs to keep or cut it, without its body.
+fn eligible(conn: &Connection, id: &str, ws: Option<&str>) -> Result<Option<(i64, String)>> {
+    conn.prepare_cached(
+        "SELECT rid, kind FROM node WHERE id=?1 AND lifecycle='active' \
+         AND (?2 IS NULL OR workspace_id=?2)",
+    )
+    .sql()?
+    .query_row(rusqlite::params![id, ws], |r| Ok((r.get(0)?, r.get(1)?)))
+    .optional()
+    .sql()
+}
+
+/// A request's bound outside the shipped ceilings (`QueryLimit` naming it): `limit` 1 to 1500,
+/// `max_depth` 1 to 4. A server's `[traverse]` may set lower ones; its caller refuses those.
+fn check_bounds(q: &TraverseQuery) -> Result<()> {
+    let ceiling = kaban_core::config::Traverse::default();
+    for (name, value, max) in [
+        ("limit", q.limit, ceiling.max_limit as usize),
+        (
+            "max_depth",
+            usize::from(q.max_depth),
+            usize::from(ceiling.max_depth),
+        ),
+    ] {
+        if value == 0 || value > max {
+            return Err(super::limit(name, value as u64));
+        }
+    }
+    Ok(())
+}
+
+/// The walk's state: the kept nodes by row id in (depth, row id) order, every node walked
+/// (kept or passed through) and the next frontier.
+#[derive(Default)]
+struct Walk {
+    kept: Vec<(i64, String)>,
+    seen: HashSet<String>,
+    frontier: Vec<String>,
+}
+
+impl Walk {
+    /// Take one depth, `reached` (row id to id and kind): every node joins the frontier, those
+    /// `node_kinds` keeps take the free slots of `limit` in row id order; `true` when one found
+    /// no slot (it is left out, walked no further).
+    fn take(&mut self, q: &TraverseQuery, reached: BTreeMap<i64, (String, String)>) -> bool {
+        let mut cut = false;
+        self.frontier.clear();
+        for (rid, (id, kind)) in reached {
+            if q.node_kinds.is_empty() || q.node_kinds.contains(&kind) {
+                if self.kept.len() == q.limit {
+                    cut = true;
+                    continue;
+                }
+                self.kept.push((rid, id.clone()));
+            }
+            self.seen.insert(id.clone());
+            self.frontier.push(id);
+        }
+        cut
+    }
 }
 
 /// Bounded traversal (core-spec F6, QRY-09): the active nodes of the queried workspace within
 /// `max_depth` hops of the starts, in (depth, row id) order, and the edges among them by id.
 /// Every start must be active and in scope (`NotFound` otherwise). Each hop follows only the
 /// edges passing the relation and edge filter, to active far ends in scope, so a hidden node
-/// never bridges two visible ones; `limit` counts the returned nodes, the starts among them,
-/// and a cut keeps the lowest row ids of its depth and sets `truncated`, an exact fit among
-/// them when a further hop reaches more. `node_kinds` filters the output only.
+/// never bridges two visible ones. `limit` counts the returned nodes, the starts among them;
+/// a node `node_kinds` leaves out is walked through without taking a slot. A cut keeps the
+/// lowest row ids of its depth and sets `truncated` (an exact fit when a further hop reaches
+/// more); the hop after a cut, within `max_depth`, still reads the edges among the kept nodes.
+/// A walk holds row ids, ids and kinds; only the kept nodes and edges are read whole.
+///
+/// The change head is read before the starts and compared after the last row, so a write in
+/// between refuses the walk (`generation`). An ontology change cannot alter `edges` meanwhile:
+/// a relation with edge rows never becomes per-commit ([`ontology::extend`]).
 pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<TraverseResult> {
+    check_bounds(q)?;
     let ws = q.workspace_id.as_deref();
+    let mut request = Request::new(store)?;
     let mut starts = BTreeMap::new();
     {
         let conn = store.lock();
         validate_filters(&conn, q)?;
         for id in &q.start_ids {
-            let (rid, node) = visible(&conn, id.as_str(), ws)?
+            let (rid, kind) = eligible(&conn, id.as_str(), ws)?
                 .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
-            starts.insert(rid, node);
+            starts.insert(rid, (id.to_string(), kind));
         }
     }
-    let mut request = Request::new(store)?;
-    let mut truncated = starts.len() > q.limit;
-    let mut kept: Vec<Node> = starts.into_values().take(q.limit).collect();
-    let mut seen: HashSet<String> = kept.iter().map(|n| n.id.clone()).collect();
-    let mut frontier: Vec<String> = kept.iter().map(|n| n.id.clone()).collect();
+    store
+        .catalog()
+        .failpoint(crate::catalog::failpoint::Window::TraverseStarts);
+    let mut walk = Walk::default();
+    let mut truncated = walk.take(q, starts);
     let mut walked: HashSet<(String, String, String)> = HashSet::new();
-    let mut far_ends: HashMap<String, Option<(i64, Node)>> = HashMap::new();
+    let mut far_ends: HashMap<String, Option<(i64, String)>> = HashMap::new();
     for _ in 0..q.max_depth {
-        if truncated || frontier.is_empty() {
+        if walk.frontier.is_empty() {
             break;
         }
-        let (sql, params) = hop(q, &frontier);
+        let (sql, params) = hop(q, &walk.frontier)?;
         let rows = request.rows(&sql, &params)?;
-        let near: HashSet<&str> = frontier.iter().map(String::as_str).collect();
-        let mut reached: BTreeMap<i64, Node> = BTreeMap::new();
+        let near: HashSet<&str> = walk.frontier.iter().map(String::as_str).collect();
+        let mut reached: BTreeMap<i64, (String, String)> = BTreeMap::new();
         let conn = store.lock();
         for row in &rows {
             let [src, rel, dst] = row.as_slice() else {
@@ -248,27 +321,40 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
             ];
             for far in ends.into_iter().flatten() {
                 if !far_ends.contains_key(far) {
-                    far_ends.insert(far.to_owned(), visible(&conn, far, ws)?);
+                    let end = eligible(&conn, far, ws)?;
+                    request.hold(far.len() + end.as_ref().map_or(0, |(_, k)| 8 + k.len()))?;
+                    far_ends.insert(far.to_owned(), end);
                 }
-                let Some((rid, node)) = &far_ends[far] else {
+                let Some((rid, kind)) = &far_ends[far] else {
                     continue;
                 };
                 walked.insert((src.to_owned(), rel.to_owned(), dst.to_owned()));
-                if !seen.contains(far) {
-                    reached.insert(*rid, node.clone());
+                if !walk.seen.contains(far) {
+                    reached.insert(*rid, (far.to_owned(), kind.clone()));
                 }
             }
         }
         drop(conn);
-        let room = q.limit - kept.len();
-        truncated = reached.len() > room;
-        frontier = reached.values().take(room).map(|n| n.id.clone()).collect();
-        seen.extend(frontier.iter().cloned());
-        kept.extend(reached.into_values().take(room));
+        if truncated {
+            break;
+        }
+        truncated = walk.take(q, reached);
+    }
+    let ids: HashSet<&str> = walk.kept.iter().map(|(_, id)| id.as_str()).collect();
+    let conn = store.lock();
+    let mut nodes = Vec::with_capacity(walk.kept.len());
+    {
+        let mut st = conn
+            .prepare_cached(&format!("SELECT {NODE_COLS} FROM node WHERE rid=?1"))
+            .sql()?;
+        for (rid, _) in &walk.kept {
+            let node = st.query_row([rid], |r| row_node_at(r, 0)).sql()?;
+            request.hold(serde_json::to_vec(&node)?.len())?;
+            nodes.push(node);
+        }
     }
     let mut edges = Vec::new();
     {
-        let conn = store.lock();
         let mut st = conn
             .prepare_cached(
                 "SELECT e.id, s.id, d.id, e.rel, e.confidence, e.created_at, e.props FROM edge e \
@@ -277,18 +363,20 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
             )
             .sql()?;
         for (src, rel, dst) in &walked {
-            if seen.contains(src) && seen.contains(dst) {
-                edges.extend(st.query_row([src, rel, dst], row_edge).optional().sql()?);
+            if ids.contains(src.as_str())
+                && ids.contains(dst.as_str())
+                && let Some(edge) = st.query_row([src, rel, dst], row_edge).optional().sql()?
+            {
+                request.hold(serde_json::to_vec(&edge)?.len())?;
+                edges.push(edge);
             }
         }
     }
+    drop(conn);
     request.finish()?;
-    kept.retain(|n| q.node_kinds.is_empty() || q.node_kinds.contains(&n.kind));
-    let ids: HashSet<&str> = kept.iter().map(|n| n.id.as_str()).collect();
-    edges.retain(|e| ids.contains(e.src.as_str()) && ids.contains(e.dst.as_str()));
     edges.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(TraverseResult {
-        nodes: kept,
+        nodes,
         edges,
         truncated,
     })

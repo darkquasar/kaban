@@ -153,8 +153,8 @@ pub struct SqliteStore {
     rules: RwLock<Arc<RuleSet>>,
     /// The recall configuration this store ranks under.
     recall: kaban_core::config::Recall,
-    /// The database file, `None` for an in-memory store (which has no second connection to
-    /// open and refuses an attach).
+    /// The database file, `None` for an in-memory store (which refuses an attach; its second
+    /// connection opens [`Self::memdb`]).
     path: Option<std::path::PathBuf>,
     /// The in-memory store's shared `memdb` name, which the named memory statements open as a
     /// second, read-only connection (spec 11 T18); `None` for a file-backed store.

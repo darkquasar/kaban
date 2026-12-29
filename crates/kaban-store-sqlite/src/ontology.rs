@@ -414,6 +414,22 @@ pub(crate) fn extend(
         .iter()
         .find(|previous| previous.kind == def.kind && previous.name == def.name);
     crate::rollup::validate(def, &existing)?;
+    // a relation with edge rows never becomes per-commit: its edges would leave `edges` unseen
+    if def.kind == "rel" && def.declaration.per_commit {
+        let has_edges: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM edge WHERE rel = ?1)",
+                [&def.name],
+                |r| r.get(0),
+            )
+            .sql()?;
+        if has_edges {
+            return Err(StoreError::InvalidName(
+                def.name.clone(),
+                "a relationship with edges cannot become per_commit",
+            ));
+        }
+    }
     let from = serde_json::to_string(&def.from_kinds)?;
     let to = serde_json::to_string(&def.to_kinds)?;
     let schema = def.props_schema.as_ref().map(ToString::to_string);

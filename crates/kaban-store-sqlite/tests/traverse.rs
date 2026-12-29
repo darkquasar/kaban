@@ -6,9 +6,14 @@
 
 mod common;
 
-use common::{ctx, nid};
-use kaban_core::{MemoryStore, NewNode, RememberOutcome, TraverseDirection, TraverseQuery};
+use common::{Scratch, created, ctx, nid};
+use kaban_core::{
+    ForgetMode, MemoryStore, NewNode, RememberOutcome, SchemaStore, StoreError, TraverseDirection,
+    TraverseQuery, TraverseResult, TypeDef,
+};
 use kaban_store_sqlite::SqliteStore;
+use kaban_store_sqlite::catalog_testing::{self, Window};
+use std::sync::Arc;
 
 fn fact(store: &SqliteStore, text: &str) -> String {
     match store
@@ -115,4 +120,209 @@ fn a_relationship_filter_sees_past_two_hundred_older_edges_of_another_relationsh
     );
     assert_eq!(r.edges.len(), 3, "{:?}", r.edges);
     assert!(r.edges.iter().all(|e| e.rel == "LINKS_TO"), "{:?}", r.edges);
+}
+
+fn walk(store: &SqliteStore, q: &TraverseQuery) -> kaban_core::Result<TraverseResult> {
+    store.traverse(q)
+}
+
+/// The node limit spends its slots on the nodes `node_kinds` keeps (review M2): an `Entity`
+/// between two `Fact`s is walked through without taking a slot.
+#[test]
+fn a_kind_filter_walks_through_other_kinds_without_spending_the_limit() {
+    let store = SqliteStore::open_memory().unwrap();
+    let a = fact(&store, "heron start");
+    let task = created(&store, "Entity", "heron bridge").id;
+    let b = fact(&store, "heron far");
+    for (s, d) in [(&a, &task), (&task, &b)] {
+        store
+            .link(&nid(s), &nid(d), "RELATES_TO", None, None, &ctx())
+            .unwrap();
+    }
+    let r = walk(
+        &store,
+        &TraverseQuery {
+            start_ids: vec![nid(&a)],
+            direction: TraverseDirection::Out,
+            max_depth: 2,
+            node_kinds: vec!["Fact".into()],
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ids: Vec<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [a.as_str(), b.as_str()],
+        "both Facts, the Entity walked through"
+    );
+    assert!(!r.truncated, "every matching node fits the limit");
+}
+
+/// A cut among the starts still returns the edges among the kept starts (review M4).
+#[test]
+fn a_cut_among_the_starts_keeps_the_edges_among_the_kept_starts() {
+    let store = SqliteStore::open_memory().unwrap();
+    let one = fact(&store, "ibis one");
+    let two = fact(&store, "ibis two");
+    let three = fact(&store, "ibis three");
+    let edge = store
+        .link(&nid(&one), &nid(&two), "RELATES_TO", None, None, &ctx())
+        .unwrap();
+    let r = walk(
+        &store,
+        &TraverseQuery {
+            start_ids: vec![nid(&three), nid(&two), nid(&one)],
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ids: Vec<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, [one.as_str(), two.as_str()], "the two lowest row ids");
+    assert!(r.truncated);
+    let edges: Vec<&str> = r.edges.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        edges,
+        [edge.id.as_str()],
+        "the edge between the kept starts"
+    );
+}
+
+/// A direct store call refuses a bound outside the shipped ceilings before reading a start
+/// (review Medium): `limit` 1 to 1500, `max_depth` 1 to 4.
+#[test]
+fn the_store_refuses_bounds_outside_the_ceilings() {
+    let store = SqliteStore::open_memory().unwrap();
+    let a = fact(&store, "jacana");
+    for (limit, max_depth, name, value) in [
+        (0, 1, "limit", 0),
+        (1501, 1, "limit", 1501),
+        (1, 0, "max_depth", 0),
+        (1, 5, "max_depth", 5),
+    ] {
+        let e = walk(
+            &store,
+            &TraverseQuery {
+                start_ids: vec![nid(&a)],
+                limit,
+                max_depth,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(e, Err(StoreError::QueryLimit { limit: l, value: v }) if l == name && v == value),
+            "{limit}/{max_depth}: {e:?}"
+        );
+    }
+}
+
+/// QRY-09 paging: more than one page (1500 rows) of matching edges, every one returned, so the
+/// last page is read.
+#[test]
+fn more_than_a_page_of_matching_edges_is_read_to_the_last_page() {
+    let store = SqliteStore::open_memory().unwrap();
+    let hub = fact(&store, "kiwi hub");
+    let mut edge_ids = Vec::with_capacity(1600);
+    for i in 0..800 {
+        let leaf = fact(&store, &format!("kiwi leaf {i}"));
+        for rel in ["RELATES_TO", "LINKS_TO"] {
+            let e = store
+                .link(&nid(&hub), &nid(&leaf), rel, None, None, &ctx())
+                .unwrap();
+            edge_ids.push(e.id);
+        }
+    }
+    let r = walk(
+        &store,
+        &TraverseQuery {
+            start_ids: vec![nid(&hub)],
+            direction: TraverseDirection::Out,
+            limit: 1500,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.nodes.len(), 801);
+    assert!(!r.truncated);
+    edge_ids.sort();
+    let returned: Vec<&str> = r.edges.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(returned.len(), 1600);
+    assert_eq!(
+        returned,
+        edge_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+}
+
+/// A relationship with edge rows cannot become per-commit (review Medium): its edges would
+/// silently leave `edges`, so the redeclaration is refused by name and the edges stay.
+#[test]
+fn a_relation_with_edges_cannot_be_redeclared_per_commit() {
+    let store = SqliteStore::open_memory().unwrap();
+    let declare = |per_commit: bool| {
+        store.schema_extend(
+            serde_json::from_value::<TypeDef>(serde_json::json!({
+                "kind": "rel", "name": "PERCHES_ON", "description": "A perch",
+                "per_commit": per_commit,
+            }))
+            .unwrap(),
+        )
+    };
+    declare(false).unwrap();
+    let a = fact(&store, "lark");
+    let b = fact(&store, "branch");
+    store
+        .link(&nid(&a), &nid(&b), "PERCHES_ON", None, None, &ctx())
+        .unwrap();
+    let e = declare(true);
+    assert!(
+        matches!(&e, Err(StoreError::InvalidName(name, _)) if name == "PERCHES_ON"),
+        "{e:?}"
+    );
+    let r = walk(
+        &store,
+        &TraverseQuery {
+            start_ids: vec![nid(&a)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.edges.len(), 1, "the edge is still walked");
+}
+
+/// One walk reads one state (review M1): a start archived after it was checked and before the
+/// first hop refuses the walk (`generation`) instead of returning its stale active row.
+#[test]
+fn a_start_archived_after_its_check_refuses_the_walk() {
+    let scratch = Scratch::new("kaban-traverse", "start-race");
+    let reader = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let writer = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let a = fact(&reader, "magpie start");
+    let b = fact(&reader, "magpie far");
+    reader
+        .link(&nid(&a), &nid(&b), "RELATES_TO", None, None, &ctx())
+        .unwrap();
+    let archived = a.clone();
+    catalog_testing::set_failpoint(
+        &reader,
+        Window::TraverseStarts,
+        Some(Arc::new(move || {
+            writer
+                .forget(&nid(&archived), ForgetMode::Archive, &ctx())
+                .unwrap();
+        })),
+    );
+    let r = walk(
+        &reader,
+        &TraverseQuery {
+            start_ids: vec![nid(&a)],
+            ..Default::default()
+        },
+    );
+    catalog_testing::set_failpoint(&reader, Window::TraverseStarts, None);
+    assert!(
+        matches!(&r, Err(StoreError::QueryRefused { construct, .. }) if construct == "generation"),
+        "{r:?}"
+    );
 }

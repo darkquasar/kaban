@@ -553,7 +553,7 @@ fn race(window: Window, mode: Mode) -> Tally {
                 tally.count(reclaimer.done());
                 read_intact(pin.view(), keeper, id, i)
             }
-            Window::CompactClaimed | Window::VerifyHashing => {
+            Window::CompactClaimed | Window::VerifyHashing | Window::TraverseStarts => {
                 unreachable!("not a window of the pin protocol")
             }
         };
