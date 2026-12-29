@@ -38,7 +38,7 @@
 
 use super::{Block, Extracted, Extractor, SectionDraft};
 use crate::cancel::{ExtractCtx, ExtractError};
-use crate::model::{Format, SectionKind};
+use crate::model::SectionKind;
 use pdf_oxide::PdfDocument;
 use pdf_oxide::converters::ConversionOptions;
 use serde_json::Value;
@@ -100,10 +100,6 @@ fn format_error(class: &'static str, source: pdf_oxide::Error) -> ExtractError {
 impl Extractor for PdfOxideExtractor {
     fn id(&self) -> &'static str {
         "pdf_oxide@0.3.78"
-    }
-
-    fn formats(&self) -> &'static [Format] {
-        &[Format::Pdf]
     }
 
     fn extract(&self, bytes: &[u8], ctx: &ExtractCtx) -> Result<Extracted, ExtractError> {

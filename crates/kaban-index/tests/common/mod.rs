@@ -1,7 +1,7 @@
 //! Shared test support for the `kaban-index` writer tests (stage1-plan CG3.2..CG3.4): the test
 //! policy with the `CANARY_*` credential rule, the committed fixture bytes, synthetic index
 //! builders over `scip::types`, an RAII scratch directory (test-fixture-raii) and the one-call
-//! pipeline from bytes to a published snapshot.
+//! pipeline from bytes to derived rows.
 
 #![allow(
     dead_code,
@@ -11,6 +11,7 @@
     clippy::panic
 )] // shared test support, included by `#[path]`
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -252,25 +253,69 @@ pub fn rows<'a>(a: &Admitted<'a>, b: Option<&Admitted<'a>>, policy: &Policy) -> 
     Rows::derive(a, b, policy)
 }
 
-/// Decode, gate, admit, derive and publish `<dir>/<commit>.cg.db` from the index bytes.
-pub fn publish(
-    dir: &Path,
-    commit: &str,
-    a_bytes: &[u8],
-    b_bytes: Option<&[u8]>,
-    policy: &Policy,
-) -> PathBuf {
+/// Decode, gate, admit and derive the rows of one commit from the index bytes.
+pub fn derive(a_bytes: &[u8], b_bytes: Option<&[u8]>, policy: &Policy) -> Rows {
     let a = gated(a_bytes, policy);
     let b = b_bytes.map(|b| gated(b, policy));
     let admitted_a = admit_index(&a);
     let admitted_b = b.as_ref().map(|b| admit_index(b));
-    let rows = Rows::derive(&admitted_a, admitted_b.as_ref(), policy);
-    writer::publish(dir, &rows, &meta(commit), policy).expect("publish")
+    Rows::derive(&admitted_a, admitted_b.as_ref(), policy)
 }
 
-/// The published file's bytes.
-pub fn read(path: &Path) -> Vec<u8> {
-    std::fs::read(path).expect("read snapshot")
+/// The meta rows of `rows` for `commit` under `policy`, as a map.
+pub fn meta_map(rows: &Rows, commit: &str, policy: &Policy) -> BTreeMap<String, String> {
+    rows.meta_rows(&meta(commit), policy)
+        .rows
+        .into_iter()
+        .collect()
+}
+
+/// The symbol row whose ref (`scip:`, `local:`, `file:`) is `r`, if any.
+pub fn node<'r>(rows: &'r Rows, r: &str) -> Option<&'r writer::SymbolRow> {
+    rows.symbols().iter().find(|s| s.r#ref == r)
+}
+
+/// The non-definition sites of the row whose ref is `r`, grouped by the ref of their enclosing
+/// symbol (the file's `file:` ref when attributed to the file), with the site count of each.
+pub fn references(rows: &Rows, r: &str) -> std::collections::BTreeSet<(String, usize)> {
+    let target = node(rows, r).expect("referenced row").id;
+    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    for o in rows.occurrences() {
+        if o.symbol_id != target || o.roles & kaban_core::ROLE_DEFINITION != 0 {
+            continue;
+        }
+        let enclosing = if let Some(id) = o.enclosing_id {
+            let s = rows
+                .symbols()
+                .iter()
+                .find(|s| s.id == id)
+                .expect("encloser");
+            s.r#ref.clone()
+        } else {
+            let f = rows
+                .files()
+                .iter()
+                .find(|f| f.id == o.file_id)
+                .expect("file");
+            format!("file:{}", f.path)
+        };
+        *groups.entry(enclosing).or_default() += 1;
+    }
+    groups.into_iter().collect()
+}
+
+/// The `(target ref, weight)` of every `ty` edge out of the row whose ref is `r`.
+pub fn edges_from(rows: &Rows, r: &str, ty: kaban_codegraph::EdgeType) -> Vec<(String, u32)> {
+    let src = node(rows, r).expect("source row").id;
+    let ref_of = |id| {
+        let s = rows.symbols().iter().find(|s| s.id == id).expect("target");
+        s.r#ref.clone()
+    };
+    rows.edges()
+        .iter()
+        .filter(|e| e.src == src && e.r#type == ty)
+        .map(|e| (ref_of(e.dst), e.weight))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -779,9 +779,28 @@ async fn loaded_ontology_extends_brief_kinds_and_disabled_kinds_do_not_return() 
         .find(|kind| kind.id.name == "Decision")
         .unwrap();
     disabled.extract.as_mut().unwrap().enabled = Some(false);
+    // a relation leaving an enabled and a disabled kind is offered from the enabled one only
+    let decision = disabled.id.clone();
+    ontology
+        .rels
+        .values_mut()
+        .find(|rel| rel.id.name == "CAUSED_BY")
+        .unwrap()
+        .from
+        .push(decision);
     let target =
         kaban_ingest::jobs::schema::target_schema(&ontology, "adr", &ValidatorLimits::default())
             .unwrap();
+    let caused_by: Vec<_> = target
+        .allowed_edges
+        .iter()
+        .filter(|edge| edge[1] == "CAUSED_BY")
+        .map(|edge| edge[0].as_str())
+        .collect();
+    assert!(
+        !caused_by.is_empty() && caused_by.iter().all(|from| *from == "Failure"),
+        "{caused_by:?}"
+    );
     assert_eq!(target.kinds, ["Fact"]);
     assert_eq!(
         target.json_schema["properties"]["records"]["items"]["oneOf"]
@@ -813,6 +832,14 @@ async fn golden_gliner_brief_advice_and_closed_schema() {
     )
     .await
     .unwrap();
+    // producer-owned rels (the git history's) are never offered to an extractor (PC-20)
+    let git_edges: Vec<_> = result
+        .target_schema
+        .allowed_edges
+        .iter()
+        .filter(|edge| edge[1].starts_with("git:"))
+        .collect();
+    assert_eq!(git_edges, [] as [&[String; 3]; 0]);
     // Gated static contract only: scratch-root-dependent keyed document/chunk identities
     // are exercised above rather than becoming unstable golden fields.
     insta::assert_json_snapshot!(

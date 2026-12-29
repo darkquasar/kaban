@@ -238,7 +238,11 @@ fn live_tool_catalog_equals_the_registry_schema_list() {
         .filter(|t| {
             cfg!(feature = "ingest") || !(t.starts_with("index_") || t.starts_with("ingest_"))
         })
-        .filter(|t| cfg!(feature = "code-graph") || !t.starts_with("code_"))
+        // the code-graph adapter also serves the history tools (end review K4)
+        .filter(|t| {
+            cfg!(feature = "code-graph")
+                || !(t.starts_with("code_") || matches!(*t, "intro" | "blame"))
+        })
         .map(str::to_owned)
         .collect();
     assert_eq!(live, declared);

@@ -1,6 +1,6 @@
 //! Grep lints as tests for the v4 crates (stage1-spec G1-E1, G1-E3, G1-S2, G1-S3; stage1-plan
-//! CG2.4, RV-1, SO-8): `no_unsafe_in_new_crates`, `no_scip_symbol_shape`,
-//! `no_spawn_outside_runner`, `no_trusted_internal_outside_runners`.
+//! CG2.4, RV-1, SO-8; spec 11 DEL-06): `no_unsafe_in_new_crates`, `no_scip_symbol_shape`,
+//! `no_spawn_outside_runner`, `no_trusted_internal_outside_runners`, `git_has_one_runner`.
 //!
 //! The walker and the `#[cfg(test)]` skipper are copies of `sql_boundary.rs`'s with the same
 //! semantics (E1.0 left them as plain functions for exactly this): every `.rs` file under
@@ -27,29 +27,36 @@ const NEW_CRATES: [&str; 10] = [
     "crates/kaban-index/",
     "crates/kaban-ingest/",
     "crates/kaban-policy/",
-    "crates/kaban-store-sqlite/",
+    "crates/kaban-storage-engine/",
     "crates/kaban/",
 ];
 
 /// The only production files that may construct a `Command` (G1-E3, G1-S3): the one-shot runner
-/// in `kaban-core::process` (`exec.rs` builds the `Command`, `run.rs` spawns it), the future
-/// indexer runner, and the M3-22 bench fixture builder that shells out to `git` for the N2
-/// corpus repository (pre-existing since C3.4; listed so the lint states the truth, reported as a
-/// deviation from the G1-E3 sentence in the CG2.4 report).
-const SPAWN_SITES: [&str; 4] = [
+/// in `kaban-core::process` (`exec.rs` builds the `Command`, `run.rs` spawns it) and the indexer
+/// runner. The bench fixture builder runs git through the git runner (T19).
+const SPAWN_SITES: [&str; 3] = [
     "crates/kaban-core/src/process/exec.rs",
     "crates/kaban-core/src/process/run.rs",
     "crates/kaban-index/src/runner.rs",
-    "crates/kaban/src/bench/corpus.rs",
 ];
 
 /// The only production files that may name `TrustedInternal(` or `with_trusted` (RV-1, SO-8):
-/// the allowlist module that defines them, the `GitRunner` wrapper and the future indexer runner.
+/// the allowlist module that defines them, the git runner and the indexer runner.
 const TRUSTED_INTERNAL_SITES: [&str; 3] = [
     "crates/kaban-core/src/process/env.rs",
-    "crates/kaban-api/src/git.rs",
+    "crates/kaban-core/src/git.rs",
     "crates/kaban-index/src/runner.rs",
 ];
+
+/// The one production file that launches git (spec 11 DEL-06, T19): `kaban_core::git`. Elsewhere
+/// a `"git"` program name, a `.../git"` executable path or a definition of the retired wrappers
+/// (`fn git(`, `fn git_with(`, `fn git_show`) is a second spawner, direct or through a launcher
+/// such as `/bin/sh -c 'exec "$0"'`.
+const GIT_SITES: [&str; 1] = ["crates/kaban-core/src/git.rs"];
+
+/// The admission of a strict git (`trusted_git`): besides the runner, the one production file
+/// that may name the candidate list `GIT_CANDIDATES` (a launcher built on it is a second runner).
+const GIT_ADMISSION: &str = "crates/kaban-index/src/identity_cli.rs";
 
 /// The workspace root: this crate's manifest directory is `<root>/crates/kaban`.
 fn workspace_root() -> PathBuf {
@@ -370,5 +377,60 @@ fn no_trusted_internal_outside_runners() {
         found.is_empty(),
         "`TrustedInternal(` or `with_trusted` outside the runners (RV-1, SO-8; allowed: {TRUSTED_INTERNAL_SITES:?}):\n{}",
         found.join("\n")
+    );
+}
+
+#[test]
+fn git_has_one_runner() {
+    let root = workspace_root();
+    let files = sources(&root, false);
+    let launch = |l: &str| {
+        l.contains("\"git\"")
+            || l.contains("/git\"")
+            || ["fn git(", "fn git_with(", "fn git_show"]
+                .iter()
+                .any(|d| l.contains(d))
+    };
+    let candidates = |l: &str| has_word(l, "GIT_CANDIDATES");
+    let hit = |l: &str| launch(l) || candidates(l);
+    assert!(
+        hit("for candidate in kaban_core::git::GIT_CANDIDATES {"),
+        "the candidate list is a git launcher outside the admission"
+    );
+    let mut found = scan(&root, &files, &GIT_SITES, launch);
+    found.extend(scan(
+        &root,
+        &files,
+        &[GIT_SITES[0], GIT_ADMISSION],
+        candidates,
+    ));
+    assert!(
+        found.is_empty(),
+        "git launched outside the git runner (DEL-06; allowed: {GIT_SITES:?}):\n{}",
+        found.join("\n")
+    );
+    let runner = fs::read_to_string(root.join(GIT_SITES[0])).unwrap();
+    assert!(
+        !violations(Path::new("git.rs"), &runner, launch).is_empty(),
+        "the runner names git (the lint sees real sites)"
+    );
+}
+
+#[test]
+fn identifiers_have_one_shared_splitter() {
+    let root = workspace_root();
+    let files: Vec<_> = sources(&root, false)
+        .into_iter()
+        .filter(|p| {
+            p.components()
+                .nth(2)
+                .is_some_and(|c| c.as_os_str() == "src")
+        })
+        .collect();
+    let splitters = scan(&root, &files, &[], |line| line.contains("fn split_terms("));
+    let legacy = scan(&root, &files, &[], |line| line.contains("fn ident_terms("));
+    assert!(
+        splitters.len() == 1 && legacy.is_empty(),
+        "expected one shared splitter and zero legacy derivations: {splitters:?}, {legacy:?}"
     );
 }

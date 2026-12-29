@@ -8,12 +8,13 @@ use kaban_core::ontology::{Ontology, Qualified, stored_name};
 use kaban_core::{Schema, SchemaError, ValidatorLimits};
 
 /// Internal root properties never offered to an external extractor.
-pub const INTERNAL_PROPERTIES: [&str; 5] = [
+pub const INTERNAL_PROPERTIES: [&str; 6] = [
     "evidence",
     "pending_fix",
     "command_fingerprint",
     "evidence_runs",
     "accepted_commit",
+    "history",
 ];
 
 /// Preparation refusal categories; never include source content in error text.

@@ -2,17 +2,20 @@
 //! catalog `--kills` times, recover and verify after each kill, one JSONL line per kill.
 //!
 //! ```text
-//!   parent: fresh store => arrange the catalog for the point
+//!   parent: fresh store => live text, graph and code extents, then the catalog for the point
 //!     | spawn `kaban bench crash --child <dir>` with KABAN_FAILPOINT=<point>
 //!     v
 //!   child: open the store => run the operation => SIGKILL at the point
 //!     |
 //!     v
-//!   parent: recover_catalog => verify_catalog => one JSONL line
+//!   parent: recover_catalog => verify_catalog => reader answers => one JSONL line
 //! ```
 //!
-//! The first kill whose child was not killed at its point, or whose verify is not clean, stops
-//! the campaign (exit 1) and keeps its store directory; every other store directory is removed.
+//! The reader answers are the fixture's text hit, its `RELATES_TO` edge and the code file at the
+//! fixture commit. No crash point touches the code view, so a view in `needs_reimport` is never
+//! expected and fails the kill. The first kill whose child was not killed at its point, whose
+//! verify is not clean or whose answers differ stops the campaign (exit 1) and keeps its store
+//! directory; every other store directory is removed.
 //! Needs a build with the `bench` feature (the store's test class and crash points).
 
 use std::path::PathBuf;
@@ -74,19 +77,35 @@ mod campaign {
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
+    use kaban_codegraph::{CodeGraphReader, NodeRow, SqliteCodeReader};
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::query_budget::QueryBudget;
-    use kaban_core::{Actor, MemoryStore, NewNode, NodeId, RememberOutcome, WorkspaceId, WriteCtx};
-    use kaban_store_sqlite::{CompactBudget, SqliteStore, catalog_testing};
+    use kaban_core::{
+        Actor, BackendSource, CodeKind, CodeLayerInput, CodeNode, CommitSha, GraphStore,
+        IngestStore, MemoryStore, NewNode, NodeId, RecallQuery, RememberOutcome, StoreError,
+        TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
+    };
+    use kaban_index_graph::{Caps, Direction, RelSelection, expand};
+    use kaban_storage_engine::{CompactBudget, SqliteStore, catalog_testing};
     use serde_json::json;
 
     use super::{Args, Phase};
 
     /// The bound of one child's run.
     const CHILD_WAIT: Duration = Duration::from_secs(60);
+
+    /// The commit of the fixture's code layer.
+    const FIXTURE_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+    /// The fixture notes a reader asks for after recovery: the lamp and the keeper it relates to.
+    struct Fixture {
+        lamp: NodeId,
+        keeper: NodeId,
+    }
 
     /// The crash points of `phases`; every point (`recover.mid` included) without one.
     fn points(phases: &[Phase]) -> Vec<&'static str> {
@@ -113,11 +132,13 @@ mod campaign {
             .collect()
     }
 
-    /// The store of `dir`, sealing at 2 pending rows and folding past 2 layers, with the test
-    /// class installed.
+    /// The store of `dir`, sealing text past 1 pending segment and graph at 2 pending operations
+    /// (so one compaction of a few notes and links seals both; the code class stages nothing),
+    /// folding past 2 layers, with the test class installed.
     fn open(dir: &Path) -> Result<SqliteStore> {
         let policy = CatalogCfg {
             seal_ops: SealOps {
+                text: 1,
                 graph: 2,
                 ..SealOps::default()
             },
@@ -148,9 +169,50 @@ mod campaign {
         }
     }
 
-    /// Arrange the catalog for a crash at `point`: pending sediment for a seal, a retired
-    /// extent for a reclamation, a chain past the fold depth otherwise.
-    fn arrange(store: &SqliteStore, point: &str) -> Result<()> {
+    /// Live text, graph and code extents (notes and links sealed by one compaction, one imported
+    /// code layer), then the catalog for a crash at `point`: pending sediment for a seal, a
+    /// retired extent for a reclamation, a chain past the fold depth otherwise.
+    fn arrange(store: &SqliteStore, point: &str) -> Result<Fixture> {
+        let lamp = node(store, "the harbour lamp burns whale oil")?;
+        let keeper = node(store, "the keeper logs every passing ship")?;
+        let winter = node(store, "the winter storm broke the north window")?;
+        store.link(&lamp, &keeper, "RELATES_TO", None, None, &ctx())?;
+        store.link(&winter, &lamp, "RELATES_TO", None, None, &ctx())?;
+        let file = CodeNode {
+            key: "lamp.go".into(),
+            kind: CodeKind::File,
+            name: "lamp.go".into(),
+            label: "File".into(),
+            path: Some("lamp.go".into()),
+            signature: None,
+            doc: None,
+            external: false,
+            file: None,
+            def: None,
+            enclosing: None,
+            roles: 0,
+            occurrences: Vec::new(),
+            snippet: None,
+            raw: None,
+            language: None,
+            is_test: false,
+        };
+        let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+        batch.code_layer = Some(CodeLayerInput {
+            repo: "lighthouse".into(),
+            commit: CommitSha::parse(FIXTURE_COMMIT).context("the fixture commit")?,
+            parent: None,
+            committed_at_ms: 1_700_000_000_000,
+            nodes: vec![file],
+            edges: Vec::new(),
+            meta: Vec::new(),
+        });
+        store.apply_batch(batch, &ctx())?;
+        let budget = CompactBudget {
+            memory_bytes: u64::MAX,
+            deadline: CHILD_WAIT,
+        };
+        catalog_testing::compact(store, budget)?;
         match point {
             "seal.mid" => {
                 let a = node(store, "the lamp is lit at dusk")?;
@@ -170,7 +232,79 @@ mod campaign {
                 )?;
             }
         }
-        Ok(())
+        Ok(Fixture { lamp, keeper })
+    }
+
+    /// What a reader of the recovered store answers differently from the fixture, one line per
+    /// mismatch (none when every answer holds): the lamp note found by its text, its
+    /// `RELATES_TO` edge to the keeper by `traverse` and by `expand` at `main`, and `lamp.go` in
+    /// the code view of the fixture commit.
+    fn mismatches(store: &Arc<SqliteStore>, fixture: &Fixture) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        let hits = store.recall(&RecallQuery {
+            query: "harbour lamp whale oil".into(),
+            ..RecallQuery::default()
+        })?;
+        if !hits.iter().any(|hit| hit.node.id == fixture.lamp.as_str()) {
+            found.push(format!(
+                "text: no hit for the lamp note in {} hits",
+                hits.len()
+            ));
+        }
+        let walked = store.traverse(&TraverseQuery {
+            start_ids: vec![fixture.lamp.clone()],
+            rels: vec!["RELATES_TO".into()],
+            ..TraverseQuery::default()
+        })?;
+        let edge = walked
+            .edges
+            .iter()
+            .any(|e| e.src == fixture.lamp.as_str() && e.dst == fixture.keeper.as_str());
+        if !edge {
+            found.push(format!(
+                "graph: no lamp RELATES_TO keeper edge in {:?}",
+                walked.edges
+            ));
+        }
+        // `traverse` reads the edge rows; `expand` at `main` reads the recovered graph index
+        let budget = QueryBudget::new(u64::MAX, Some(CHILD_WAIT));
+        let indexed =
+            catalog_testing::with_main_graph(store, &budget, |g| {
+                let (Some(lamp), Some(keeper), Some(rel)) = (
+                    g.local(&fixture.lamp)?,
+                    g.local(&fixture.keeper)?,
+                    g.rel("RELATES_TO"),
+                ) else {
+                    return Ok(None);
+                };
+                let caps = Caps { depth: 1, rows: 10 };
+                let rels = RelSelection::only(vec![rel]);
+                let reached = expand(g.view(), &[lamp], &rels, Direction::Out, caps, &budget)
+                    .map_err(|e| StoreError::Backend {
+                        source: BackendSource::new(e),
+                    })?;
+                Ok(Some(reached.edges.contains(&(lamp, rel, keeper))))
+            })?;
+        if indexed != Some(true) {
+            found.push(format!(
+                "graph index: no lamp RELATES_TO keeper edge from expand at main ({indexed:?})"
+            ));
+        }
+        let commit = CommitSha::parse(FIXTURE_COMMIT).context("the fixture commit")?;
+        let dyn_store: Arc<dyn GraphStore> = store.clone();
+        match SqliteCodeReader::at(dyn_store, ViewName::Code(commit)) {
+            Ok(reader) => {
+                let rows = reader.by_name("lamp.go")?;
+                let file =
+                    |row: &NodeRow| row.label == "File" && row.path.as_deref() == Some("lamp.go");
+                if !matches!(&rows[..], [row] if file(row)) {
+                    let seen: Vec<_> = rows.iter().map(|r| (&r.label, &r.path)).collect();
+                    found.push(format!("code: rows named lamp.go: {seen:?}"));
+                }
+            }
+            Err(e) => found.push(format!("code: the fixture commit's view: {e}")),
+        }
+        Ok(found)
     }
 
     /// The crashing child: run the operation that reaches the point `KABAN_FAILPOINT` arms,
@@ -206,8 +340,22 @@ mod campaign {
     /// that fails is a line too (its error and the store kept), never an early return.
     fn kill(dir: &Path, n: u32, point: &str) -> Result<(serde_json::Value, bool)> {
         let started = Instant::now();
-        let store = open(dir)?;
-        arrange(&store, point)?;
+        let store = Arc::new(open(dir)?);
+        let fixture = arrange(&store, point)?;
+        let extents: serde_json::Map<String, serde_json::Value> = store
+            .catalog_status()?
+            .classes
+            .into_iter()
+            .map(|c| (c.class, c.live.into()))
+            .collect();
+        for kind in ["text", "graph", "code"] {
+            let present = extents
+                .iter()
+                .any(|(class, n)| class.starts_with(kind) && n.as_u64() > Some(0));
+            if !present {
+                bail!("kill {n} at {point}: no live {kind} extent before the kill: {extents:?}");
+            }
+        }
         let args = [
             "bench".as_ref(),
             "crash".as_ref(),
@@ -237,6 +385,7 @@ mod campaign {
                     "killed": killed,
                     "exit": status.and_then(|s| s.code()),
                     "signal": signal,
+                    "live_extents": extents,
                     "error": e.to_string(),
                     "store": dir.display().to_string(),
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1e3,
@@ -245,21 +394,32 @@ mod campaign {
             }
         };
         let inconsistencies = verified.inconsistencies();
+        let mut answers =
+            mismatches(&store, &fixture).unwrap_or_else(|e| vec![format!("reader error: {e:#}")]);
+        answers.extend(
+            verified
+                .needs_reimport
+                .iter()
+                .map(|view| format!("code: {view} needs reimport")),
+        );
         let line = json!({
             "kill": n,
             "point": point,
             "killed": killed,
             "exit": status.and_then(|s| s.code()),
             "signal": signal,
+            "live_extents": extents,
             "recover": {
                 "maintenance_live": recovered.maintenance_live,
                 "claims_cleared": recovered.claims_cleared,
                 "ranges_reclaimed": recovered.ranges_reclaimed.len(),
             },
             "inconsistencies": inconsistencies,
+            "answer_mismatches": answers,
+            "store": (!answers.is_empty()).then(|| dir.display().to_string()),
             "elapsed_ms": started.elapsed().as_secs_f64() * 1e3,
         });
-        Ok((line, killed && inconsistencies == 0))
+        Ok((line, killed && inconsistencies == 0 && answers.is_empty()))
     }
 
     /// `--kills` kills rotating through the points of `--phase`.
@@ -287,7 +447,12 @@ mod campaign {
         }
         let _ = std::fs::remove_dir(&root);
         crate::cli::output::print_json(
-            &json!({ "kills": args.kills, "points": points, "verify_failures": 0 }),
+            &json!({
+                "kills": args.kills,
+                "points": points,
+                "verify_failures": 0,
+                "answer_failures": 0,
+            }),
             crate::cli::output::Format::Compact,
         )?;
         Ok(ExitCode::SUCCESS)

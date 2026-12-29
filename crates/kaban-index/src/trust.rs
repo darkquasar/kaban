@@ -221,9 +221,3 @@ pub fn revalidate(dir: &DirHandle, id: &RepoIdentity) -> Result<(), TrustError> 
         Err(TrustError::Revoked)
     }
 }
-
-/// Whether a mark file exists (no comparison): for `status` and `doctor` before resolving.
-#[must_use]
-pub fn is_marked(dir: &DirHandle) -> bool {
-    rustix::fs::statat(dir, TRUST_FILE, AtFlags::SYMLINK_NOFOLLOW).is_ok()
-}

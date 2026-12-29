@@ -297,7 +297,7 @@ impl StableOrder for Order {
     fn rank(&self, n: LocalId) -> Result<TieRank, GraphError> {
         self.0
             .get(&n.0)
-            .map(|&r| TieRank(r))
+            .map(|&r| TieRank(u128::from(r).to_be_bytes()))
             .ok_or(GraphError::Corrupt("no rank".to_owned()))
     }
 }
@@ -318,14 +318,20 @@ impl Fixture {
     /// Build the chain from `batches`: the first is the base, the next two are sealed layers,
     /// the rest are the sediment. The prepared sediment is leaked so views can borrow it.
     pub(crate) fn build(batches: Vec<Records>) -> Self {
-        let base = Base::open(OwnedBytes::new(build_base(&batches[0], 256)), &budget()).unwrap();
+        let base = Base::open(
+            OwnedBytes::new(build_base(&batches[0], 256, &budget()).unwrap()),
+            &budget(),
+        )
+        .unwrap();
         let mut layers: Vec<Layer> = Vec::new();
         for r in &batches[1..3] {
             let empty = PreparedSediment::prepare::<Records>(&[], &budget()).unwrap();
             let bytes = seal(
                 &View::new(Some(&base), &layers, &empty, &budget()).unwrap(),
                 r,
-            );
+                &budget(),
+            )
+            .unwrap();
             layers.push(Layer::open(OwnedBytes::new(bytes), &budget()).unwrap());
         }
         let sediment: &'static PreparedSediment = Box::leak(Box::new(

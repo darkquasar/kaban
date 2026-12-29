@@ -2,7 +2,7 @@
 //! no SQL text and no `rusqlite::` path in any production source outside the store crate.
 //!
 //! The rule is textual on purpose: every `.rs` file under `crates/` is read, except
-//! `crates/kaban-store-sqlite/**` (the one SQL owner), `crates/kaban-codegraph/**` (v4's reader
+//! `crates/kaban-storage-engine/**` (the one SQL owner), `crates/kaban-codegraph/**` (v4's reader
 //! crate with its own SQL, CG-JOIN v1 §2 / SO-5; allowlisted before it exists), `**/tests/**` and
 //! `**/migrations/**`. Inside every remaining file, a `mod` block preceded by `#[cfg(test)]` is
 //! skipped (brace-depth scan from the attribute to the matching close), and so is any line whose
@@ -27,9 +27,9 @@ use std::path::{Path, PathBuf};
 const FORBIDDEN: [&str; 5] = ["SELECT ", "INSERT ", "UPDATE ", "DELETE FROM", "rusqlite::"];
 
 /// Directories under `crates/` whose sources are allowed to carry SQL (relative to the workspace
-/// root, with a trailing slash so `kaban-store-sqlite-foo` would not match).
+/// root, with a trailing slash so `kaban-storage-engine-foo` would not match).
 const ALLOWED_CRATES: [&str; 3] = [
-    "crates/kaban-store-sqlite/",
+    "crates/kaban-storage-engine/",
     "crates/kaban-codegraph/",
     "crates/kaban-vtab/",
 ];
@@ -263,11 +263,11 @@ fn no_sql_or_rusqlite_outside_the_store_crate_in_production_sources() {
             "fn f() { let q = \"SELECT id FROM node\"; }\nuse rusqlite::Connection;\n",
         ),
         (
-            "crates/kaban-store-sqlite-extra/src/lib.rs",
+            "crates/kaban-storage-engine-extra/src/lib.rs",
             "fn g() { \"DELETE FROM node\" }\n",
         ),
         (
-            "crates/kaban-store-sqlite/src/lib.rs",
+            "crates/kaban-storage-engine/src/lib.rs",
             "fn h() { \"SELECT 1\" }\n",
         ),
         (
@@ -290,23 +290,21 @@ fn no_sql_or_rusqlite_outside_the_store_crate_in_production_sources() {
         [
             "crates/kaban-index-tantivy/src/lib.rs:1: fn f() { let q = \"SELECT id FROM node\"; }",
             "crates/kaban-index-tantivy/src/lib.rs:2: use rusqlite::Connection;",
-            "crates/kaban-store-sqlite-extra/src/lib.rs:1: fn g() { \"DELETE FROM node\" }",
+            "crates/kaban-storage-engine-extra/src/lib.rs:1: fn g() { \"DELETE FROM node\" }",
         ]
     );
 
     let root = workspace_root();
     let sources = production_sources(&root);
     assert!(
-        sources
-            .iter()
-            .any(|p| p.ends_with("kaban/src/lease_keeper.rs")),
-        "the walker must reach crates/kaban/src/lease_keeper.rs; saw {} files",
+        sources.iter().any(|p| p.ends_with("kaban/src/scrub.rs")),
+        "the walker must reach crates/kaban/src/scrub.rs; saw {} files",
         sources.len()
     );
     assert!(
         !sources
             .iter()
-            .any(|p| p.starts_with("crates/kaban-store-sqlite")),
+            .any(|p| p.starts_with("crates/kaban-storage-engine")),
         "the store crate is allowlisted"
     );
     assert!(
@@ -323,7 +321,7 @@ fn no_sql_or_rusqlite_outside_the_store_crate_in_production_sources() {
     }
     assert!(
         found.is_empty(),
-        "SQL text or `rusqlite::` outside crates/kaban-store-sqlite in production code (EN-E10, EN-E10a):\n{}",
+        "SQL text or `rusqlite::` outside crates/kaban-storage-engine in production code (EN-E10, EN-E10a):\n{}",
         found.join("\n")
     );
 }

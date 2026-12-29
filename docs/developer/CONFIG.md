@@ -83,7 +83,7 @@ Use quality/latency measurements from your own workload before changing a knob.
 | `ingest.lru_entries` | 4 | Reserved cache entry capacity; cache deferred |
 | `ingest.default_with` | unset | Reserved enrollment; nonempty values unavailable |
 | `index.isolation` | preferred | Indexer isolation availability |
-| `index.share_caches` | unset | Explicit cache-sharing policy |
+| `index.policy_scan` | false | Whether the denylist scans code-graph output (masks and counts, never refuses) |
 | `index.container_image` | unset | Explicit indexer container selection |
 | `index.container_cli` | unset | Explicit container runtime selection |
 | `link.default` | none | Explicit automatic linking selection |
@@ -94,3 +94,29 @@ Indexer isolation, cache-sharing, deadline and quota semantics are specified in 
 [v4 stage-one plan](../../../specs/kaban/02-code-graph-v4/stage1-plan.md) CG4.2. The complete executable
 register is [the default fixture](../../crates/kaban-core/fixtures/config/defaults.yaml),
 whose test verifies equality with `EngineConfig::default()`.
+
+## Catalog, query and traversal
+
+The unified database ([UNIFIED-DB.md](UNIFIED-DB.md)) reads these. A value out of range is
+refused naming its key, never clamped.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `catalog.seal_ops.text` | 32 | Pending text segments (one per commit) before a seal |
+| `catalog.seal_ops.graph` | 10000 | Pending graph operations before a seal |
+| `catalog.seal_ops.code` | 10000 | Validated but has no effect: the code class stages no pending operations, so it never seals |
+| `catalog.fold_depth` | 8 | Sealed layers over a base before they fold |
+| `catalog.fold_delta_ratio` | 0.25 | Layer bytes over base bytes past which the layers fold |
+| `catalog.checkpoint_interval_ms` | 1000 | Interval of the scheduled checkpoint |
+| `catalog.maintenance_memory_mib` | 1024, or half the physical memory when that is less | Memory of one maintenance unit or code import; an explicit value may reach the physical memory |
+| `catalog.maintenance_deadline_ms` | 30000 | Deadline of one maintenance unit |
+| `catalog.code_import_deadline_ms` | 300000 | Deadline of one `kaban-index index --db` import |
+| `catalog.view_retention` | 200 | Code views that compaction keeps, newest by last use, on top of `main`, the views of commits a branch, tag or worktree points at, and the parents of every kept view |
+| `query.time_ms` | 2000 | Time of an ordinary `query` statement |
+| `query.memory_mib` | 64 | Memory of an ordinary `query` statement |
+| `query.long_time_ms` | 30000 | Time of a long-running statement |
+| `query.long_memory_mib` | 256 | Memory of a long-running statement |
+| `traverse.default_limit` | 50 | Nodes a `traverse` returns when the caller names no `limit` (at most 50) |
+| `traverse.max_limit` | 1500 | Largest `traverse` `limit` (ceiling 1500) |
+| `traverse.max_depth` | 4 | Largest `traverse` depth (ceiling 4) |
+| `recall.expand_cap` | 1500 | Distinct nodes one `recall` expansion statement reaches (ceiling 1500) |

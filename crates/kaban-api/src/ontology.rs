@@ -597,9 +597,12 @@ fn write_namespace(api: &KabanApi, ontology: &Ontology, file: &Loaded) -> Result
             from_kinds: ends(&rel.from),
             to_kinds: ends(&rel.to),
             directed: rel.directed,
-            props_schema: None,
+            props_schema: rel.props_schema.clone(),
             builtin: false,
-            declaration: kaban_core::TypeDeclaration::default(),
+            declaration: kaban_core::TypeDeclaration {
+                per_commit: rel.per_commit,
+                ..Default::default()
+            },
         })?;
     }
     api.store.set_index_meta(
@@ -618,7 +621,7 @@ mod tests {
     use crate::ApiConfig;
     use kaban_core::{MemoryStore, NewNode, RememberOutcome};
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
 
     /// A scratch repository root with `.kaban/ontology/`, removed on drop.
     struct Scratch(PathBuf);

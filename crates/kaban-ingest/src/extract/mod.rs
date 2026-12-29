@@ -47,8 +47,6 @@ mod private {
 pub trait Extractor: private::Sealed + Send + Sync {
     /// `crate@version` of the parser (the `extractor` and `extractor_version` props).
     fn id(&self) -> &'static str;
-    /// Formats this extractor handles.
-    fn formats(&self) -> &'static [Format];
     /// Extract one document. Calls `ctx.check()` between units of work.
     ///
     /// # Errors

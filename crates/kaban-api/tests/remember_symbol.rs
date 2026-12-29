@@ -1,36 +1,33 @@
 //! `CodeRef.symbol`, `snapshot_commit` and `observed_at` at `remember` (stage1-spec G1-F9, G1-F10
 //! part, G1-S4 handler step, §4.4; SO-2; stage1-plan CG5.1): the content scan before the grammar
 //! check, the 40-hex canonicalisation of a short commit, the derivation of `symbol` from
-//! `relative_path` and `name_path` through the resolved snapshot, and the `observed_at` default.
-//! The snapshot is a `FixedSnapshot` over a file built with the public write helpers; the head
+//! `relative_path` and `name_path` at the head's code view, and the `observed_at`
+//! default. The rows are one code layer written with `apply_batch` (spec 11 T16); the head
 //! comes from a scripted two-commit repository.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 mod common;
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::Scratch;
 use kaban_api::{ApiConfig, ApiError, CodeRefWire, GitRunner, KabanApi, RememberRequest};
-use kaban_codegraph::testing::FixedSnapshot;
-use kaban_codegraph::write::{FileRow, SymbolRow};
-use kaban_codegraph::{
-    FileId, HeadInput, NoSnapshot, NodeId, NodeKind, Range, Resolved, SCHEMA_VERSION,
-    SnapshotProvider, symbol, write,
+use kaban_codegraph::symbol;
+use kaban_core::{
+    Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, IngestStore, MemoryStore, TraverseQuery,
+    WorkspaceId, WriteBatch, WriteCtx,
 };
-use kaban_core::{MemoryStore, TraverseQuery};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 
-/// The fixture snapshot's commit (40 hex).
-const SNAPSHOT: &str = "abababababababababababababababababababab";
+/// The imported code layer's commit without a repository (40 hex).
+const IMPORTED: &str = "abababababababababababababababababababab";
 /// A normalised key the fixture holds once (the `Open` row of `src/store.go`), and the
 /// versioned symbol of that row (admitted by the code tools' `ref` selector, refused as a
 /// `CodeRef.symbol` since RU3-6).
@@ -43,121 +40,75 @@ fn canary() -> String {
     format!("{}{}", "AKIA", "QWERTYUIOPASDFGH")
 }
 
-fn symbol_row(scip: &str, key: Option<&str>, name: &str, external: bool) -> SymbolRow {
-    SymbolRow {
-        id: NodeId(0),
-        kind: NodeKind::Symbol,
-        r#ref: format!("scip:{scip}"),
-        scip: Some(scip.to_owned()),
-        key: key.map(str::to_owned),
-        label: "Method".into(),
-        name: name.into(),
-        file_id: Some(FileId(1)),
-        def: Some(Range {
-            sl: 1,
-            sc: 0,
-            el: 1,
-            ec: 4,
-        }),
-        enc: None,
-        signature: None,
-        doc: None,
-        external,
-        is_test: false,
-        ident_terms: name.to_lowercase(),
-    }
-}
-
 /// The key of the fixture's `Leak` row: a normalised key whose descriptor carries the canary
 /// (a snapshot admitted under a policy without the AWS rule; RU3-1).
 fn leak_key() -> String {
     format!("scip-go gomod example.com/m . store/`{} key`.", canary())
 }
 
-/// `src/store.go` with: one `Open` row (RU3-7: the two-rows-one-key case lives in
-/// `tests/anchors_v4.rs`), `Close` in two types (two keys), an external `Open` placeholder
-/// (ignored), a local `Open` (no key) and `Leak`, whose key carries the credential canary
-/// (RU3-1).
-fn write_snapshot(dir: &Path) -> PathBuf {
-    let path = dir.join(format!("{SNAPSHOT}.cg.db"));
-    drop(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap(),
-    );
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    write::begin(&conn).unwrap();
-    write::insert_files(
-        &conn,
-        &[FileRow {
-            id: FileId(1),
-            path: "src/store.go".into(),
-            language: "go".into(),
-            is_test: false,
-            lines: 40,
-        }],
-    )
-    .unwrap();
-    let mut rows = vec![
-        symbol_row(OPEN_SYMBOL, Some(OPEN_KEY), "Open", false),
-        symbol_row(
-            "scip-go gomod example.com/m v1.0.0 store/Store#Close().",
-            Some("scip-go gomod example.com/m . store/Store#Close()."),
+/// Import `src/store.go` into the default workspace with: one `Open` row (RU3-7: the
+/// two-rows-one-key case lives in `tests/anchors_v4.rs`), `Close` in two types (two keys), an
+/// external `Open` placeholder (ignored) and `Leak`, whose key carries the credential canary
+/// (RU3-1). These are the `Symbol` rows `remember` derives a key from (spec 11 T16).
+fn import_code(store: &SqliteStore, commit: &str) {
+    const PATH: &str = "src/store.go";
+    let node = |key: &str, kind: CodeKind, name: &str, external: bool| CodeNode {
+        key: key.into(),
+        kind,
+        name: name.into(),
+        label: "Method".into(),
+        // an external placeholder has no defining file at the view (its `external` fact)
+        path: (!external).then(|| PATH.into()),
+        signature: None,
+        doc: None,
+        external,
+        file: (kind != CodeKind::File && !external).then(|| PATH.to_owned()),
+        def: None,
+        enclosing: None,
+        roles: 0,
+        occurrences: Vec::new(),
+        snippet: None,
+        // a symbol's raw SCIP symbol at the view (its `scip:` ref)
+        raw: (kind == CodeKind::Symbol).then(|| key.to_owned()),
+        language: None,
+        is_test: false,
+    };
+    let nodes = vec![
+        node(PATH, CodeKind::File, PATH, false),
+        node(OPEN_KEY, CodeKind::Symbol, "Open", false),
+        node(
+            "scip-go gomod example.com/m . store/Store#Close().",
+            CodeKind::Symbol,
             "Close",
             false,
         ),
-        symbol_row(
-            "scip-go gomod example.com/m v1.0.0 store/Pool#Close().",
-            Some("scip-go gomod example.com/m . store/Pool#Close()."),
+        node(
+            "scip-go gomod example.com/m . store/Pool#Close().",
+            CodeKind::Symbol,
             "Close",
             false,
         ),
-        symbol_row(
-            "scip-go gomod example.com/other v2.0.0 x/Open().",
-            Some("scip-go gomod example.com/other . x/Open()."),
+        node(
+            "scip-go gomod example.com/other . x/Open().",
+            CodeKind::Symbol,
             "Open",
             true,
         ),
-        symbol_row(
-            "scip-go gomod example.com/m v1.0.0 store/Store#Leak().",
-            Some(&leak_key()),
-            "Leak",
-            false,
-        ),
+        node(&leak_key(), CodeKind::Symbol, "Leak", false),
     ];
-    let mut local = symbol_row("", None, "Open", false);
-    local.kind = NodeKind::Local;
-    local.r#ref = "local:1".into();
-    local.scip = None;
-    rows.push(local);
-    rows.sort_by(|a, b| a.r#ref.as_bytes().cmp(b.r#ref.as_bytes()));
-    for (i, r) in rows.iter_mut().enumerate() {
-        r.id = NodeId(i64::try_from(i + 1).unwrap());
-    }
-    write::insert_symbols(&conn, &rows).unwrap();
-    write::insert_edges(&conn, &[]).unwrap();
-    write::insert_occurrences(&conn, &[]).unwrap();
-    write::insert_snippets(&conn, &[]).unwrap();
-    write::insert_edge_types(&conn, &[]).unwrap();
-    let schema = SCHEMA_VERSION.to_string();
-    write::insert_meta(
-        &conn,
-        &[
-            ("commit", SNAPSHOT),
-            ("isolation", "none"),
-            ("policy_version", "pv-cg51"),
-            ("repo_id", "0123456789abcdef0123456789abcdef"),
-            ("schema_version", schema.as_str()),
-            ("symbols_fts_version", "1"),
-        ],
-    )
-    .unwrap();
-    write::rebuild_fts(&conn).unwrap();
-    write::finish(&conn).unwrap();
-    path
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: "kaban".into(),
+        commit: CommitSha::parse(commit).unwrap(),
+        parent: None,
+        committed_at_ms: 1_700_000_000_000,
+        nodes,
+        edges: Vec::new(),
+        meta: Vec::new(),
+    });
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -193,28 +144,28 @@ fn repo_with_two_commits(dir: &Path) -> (PathBuf, String, String) {
     (root, head, ancestor)
 }
 
-/// The service bound to repository `kaban`, with the fixture provider and the head repository
-/// when asked; the shipped builtin policy (the AWS key rule is live).
-fn service(
-    s: &Scratch,
-    provider: bool,
-    repo_root: Option<PathBuf>,
-) -> (Arc<SqliteStore>, KabanApi) {
-    let provider = provider.then(|| {
-        let path = write_snapshot(&s.0);
-        Arc::new(FixedSnapshot::new(&path)) as Arc<dyn SnapshotProvider>
-    });
-    service_with(s, provider, repo_root, None)
+/// The service bound to repository `kaban`, with the imported code rows and the head
+/// repository when asked; the shipped builtin policy (the AWS key rule is live).
+fn service(s: &Scratch, code: bool, repo_root: Option<PathBuf>) -> (Arc<SqliteStore>, KabanApi) {
+    service_with(s, code, repo_root, None)
 }
 
-/// [`service`] over an explicit provider and, when given, a git runner (a wrapper script).
+/// [`service`] with, when given, a git runner (a wrapper script).
 fn service_with(
     s: &Scratch,
-    provider: Option<Arc<dyn SnapshotProvider>>,
+    code: bool,
     repo_root: Option<PathBuf>,
     git: Option<GitRunner>,
 ) -> (Arc<SqliteStore>, KabanApi) {
     let store = Arc::new(SqliteStore::open(&s.db(), &s.keys()).unwrap());
+    if code {
+        // the layer of the repository's head, so the head's code view is live
+        let head = repo_root.as_deref().map_or_else(
+            || IMPORTED.to_owned(),
+            |r| crate::git(r, &["rev-parse", "HEAD"]),
+        );
+        import_code(&store, &head);
+    }
     let policy = Policy::from_file(Policy::parse(b"").unwrap(), "test".into()).unwrap();
     let mut api = KabanApi::with_config(
         store.clone(),
@@ -229,24 +180,7 @@ fn service_with(
     if let Some(git) = git {
         api = api.with_git(git);
     }
-    if let Some(provider) = provider {
-        api = api.with_snapshot_provider(s.0.join("codegraph"), provider);
-    }
     (store, api)
-}
-
-/// A provider that records every head it was asked to resolve, then answers as the fixed
-/// snapshot would (the `code_tools.rs` pattern).
-struct Recording {
-    inner: FixedSnapshot,
-    seen: Mutex<Vec<HeadInput>>,
-}
-
-impl SnapshotProvider for Recording {
-    fn resolve(&self, repo: &str, head: &HeadInput) -> Result<Resolved, NoSnapshot> {
-        self.seen.lock().unwrap().push(head.clone());
-        self.inner.resolve(repo, head)
-    }
 }
 
 fn wire() -> CodeRefWire {
@@ -334,19 +268,6 @@ fn change_rows(s: &Scratch) -> Vec<String> {
     .unwrap()
     .collect::<Result<Vec<_>, _>>()
     .unwrap()
-}
-
-/// Whether any byte sequence of the database (main file and WAL) is `needle`.
-fn db_holds(s: &Scratch, needle: &str) -> bool {
-    let mut bytes = std::fs::read(s.db()).unwrap();
-    for suffix in ["-wal", "-journal"] {
-        let mut side = s.db().into_os_string();
-        side.push(suffix);
-        if let Ok(more) = std::fs::read(side) {
-            bytes.extend(more);
-        }
-    }
-    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
 // --- symbol: scan before grammar, grammar, roundtrip ------------------------------------------
@@ -446,6 +367,7 @@ fn remember_snapshot_commit_short_nonmatching_refused() {
     let s = Scratch::new("kaban-cg51", "short-refused");
     let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
+    let imported = store.stats(None).unwrap()["nodes"].clone();
     for value in ["0000000", &"f".repeat(64), "ABABABA"] {
         let mut w = wire();
         w.name_path = None;
@@ -453,8 +375,8 @@ fn remember_snapshot_commit_short_nonmatching_refused() {
         let msg = invalid_text(api.remember(note(vec![w])));
         assert_eq!(msg, "refs[].snapshot_commit", "{value}");
     }
-    // a short value with no resolved snapshot
-    let s2 = Scratch::new("kaban-cg51", "short-no-snapshot");
+    // a short value with no readable head
+    let s2 = Scratch::new("kaban-cg51", "short-no-head");
     let (store2, api2) = service(&s2, false, None);
     let mut w = wire();
     w.name_path = None;
@@ -463,21 +385,21 @@ fn remember_snapshot_commit_short_nonmatching_refused() {
         invalid_text(api2.remember(note(vec![w]))),
         "refs[].snapshot_commit"
     );
-    assert_eq!(store.stats(None).unwrap()["nodes"], json!(0));
+    assert_eq!(store.stats(None).unwrap()["nodes"], imported);
     assert_eq!(store2.stats(None).unwrap()["nodes"], json!(0));
 }
 
 #[test]
 fn remember_snapshot_commit_short_prefix_canonicalised() {
     let s = Scratch::new("kaban-cg51", "short-ok");
-    let (root, _head, ancestor) = repo_with_two_commits(&s.0);
+    let (root, head, ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
-    // 7 hex of the resolved snapshot's commit
+    // 7 hex of the head
     let mut w = wire();
     w.name_path = None;
-    w.snapshot_commit = Some(SNAPSHOT[..7].into());
+    w.snapshot_commit = Some(head[..7].into());
     let n = one_ref(&store, &api, w);
-    assert_eq!(n.props["snapshot_commit"], json!(SNAPSHOT));
+    assert_eq!(n.props["snapshot_commit"], json!(head));
     // 12 hex of an ancestor already fetched for the head
     let mut w = wire();
     w.name_path = None;
@@ -493,7 +415,7 @@ fn remember_snapshot_commit_short_prefix_canonicalised() {
     assert_eq!(n.props["snapshot_commit"], json!(full));
 }
 
-// --- derivation through the provider -----------------------------------------------------------
+// --- derivation through the imported rows --------------------------------------------------------
 
 #[test]
 fn remember_symbol_derived_unique() {
@@ -515,15 +437,36 @@ fn remember_symbol_derived_unique() {
     assert!(n.props.get("symbol").is_none(), "{}", n.props);
 }
 
+/// Spec 11 T17 END (M3): derivation reads the code of the workspace the note is written to: a
+/// `remember` into another workspace (an explicit `workspace_id`) stores no symbol derived from
+/// the default workspace's view.
+#[test]
+fn remember_symbol_not_derived_from_another_workspaces_code() {
+    let s = Scratch::new("kaban-cg51", "other-ws");
+    let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
+    let (store, api) = service(&s, true, Some(root));
+    let mut req = note(vec![wire()]);
+    req.workspace_id = Some("team-b".into());
+    let r = api.remember(req).unwrap();
+    let refs = coderefs_about(&store, &r.id);
+    assert_eq!(refs.len(), 1);
+    assert!(refs[0].props.get("symbol").is_none(), "{}", refs[0].props);
+    // the default workspace still derives it
+    let n = one_ref(&store, &api, wire());
+    assert_eq!(n.props["symbol"], json!(OPEN_KEY), "{}", n.props);
+}
+
 /// RU3-1 (G1-S1, G1-S4): the key `derive_symbol` returns is gated under the live policy as an
 /// explicit `refs.symbol` is. The fixture's `Leak` row was admitted at index time with a key
 /// carrying a credential-shaped term; the `remember` that derives it is refused by the gate's
-/// own error, and no node, `CodeRef`, audit row or database byte holds the term.
+/// own error, and no node, `CodeRef` or audit row holds the term (the imported row itself
+/// does, so the database bytes are not scanned).
 #[test]
 fn remember_symbol_derived_key_gated() {
     let s = Scratch::new("kaban-cg51", "derived-gated");
     let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
+    let imported = store.stats(None).unwrap()["nodes"].clone();
     let canary = canary();
     let mut w = wire();
     w.name_path = Some("Store/Leak".into());
@@ -543,13 +486,10 @@ fn remember_symbol_derived_key_gated() {
         }
         other => panic!("expected the gate's rejection of the derived key, got {other:?}"),
     }
-    assert_eq!(store.stats(None).unwrap()["nodes"], json!(0));
+    assert_eq!(store.stats(None).unwrap()["nodes"], imported);
     for row in change_rows(&s) {
         assert!(!row.contains(&canary), "a change row holds the term");
     }
-    drop(api);
-    drop(store);
-    assert!(!db_holds(&s, &canary), "a database byte holds the term");
 }
 
 #[test]
@@ -557,6 +497,7 @@ fn remember_symbol_derived_ambiguous() {
     let s = Scratch::new("kaban-cg51", "ambiguous");
     let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
+    let imported = store.stats(None).unwrap()["nodes"].clone();
     // two distinct keys named `Close` in the file
     let mut w = wire();
     w.name_path = Some("Store/Close".into());
@@ -571,16 +512,18 @@ fn remember_symbol_derived_ambiguous() {
         invalid_text(api.remember(note(vec![w]))),
         "refs[].name_path: ambiguous_symbol"
     );
-    assert_eq!(store.stats(None).unwrap()["nodes"], json!(0));
+    assert_eq!(store.stats(None).unwrap()["nodes"], imported);
 }
 
 #[test]
 fn remember_symbol_derived_sets_snapshot_commit() {
     let s = Scratch::new("kaban-cg51", "derived-commit");
-    let (root, _head, _ancestor) = repo_with_two_commits(&s.0);
+    let (root, head, _ancestor) = repo_with_two_commits(&s.0);
     let (store, api) = service(&s, true, Some(root));
+    // a derived symbol records the code view it was derived at: the head's
     let n = one_ref(&store, &api, wire());
-    assert_eq!(n.props["snapshot_commit"], json!(SNAPSHOT));
+    assert_eq!(n.props["symbol"], json!(OPEN_KEY));
+    assert_eq!(n.props["snapshot_commit"], json!(head));
     // an explicit 40-hex value is kept beside the derived symbol
     let full = "cd".repeat(20);
     let mut w = wire();
@@ -596,10 +539,10 @@ fn remember_symbol_derived_sets_snapshot_commit() {
     assert!(n.props.get("snapshot_commit").is_none(), "{}", n.props);
 }
 
-/// RU3-5 (G1-F8, cg-join §4): the ancestry handed to the provider is that of the sha
-/// `rev-parse` returned, not of whatever `HEAD` names when `rev-list` runs. The repository
-/// stands at its first commit A; a wrapper git checks out the second commit B right after
-/// answering `rev-parse HEAD`: the provider receives A with A's ancestry (none), never B's.
+/// RU3-5 (G1-F8, cg-join §4): the ancestry a short `snapshot_commit` is canonicalised against
+/// is that of the sha `rev-parse` returned, not of whatever `HEAD` names when `rev-list` runs.
+/// The repository stands at its first commit A; a wrapper git checks out the second commit B
+/// right after answering `rev-parse HEAD`: a prefix of A resolves, a prefix of B is refused.
 #[test]
 fn remember_head_ancestry_is_the_resolved_sha() {
     let s = Scratch::new("kaban-cg51", "head-ancestry");
@@ -617,13 +560,9 @@ fn remember_head_ancestry_is_the_resolved_sha() {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let recording = Arc::new(Recording {
-        inner: FixedSnapshot::new(write_snapshot(&s.0)),
-        seen: Mutex::new(Vec::new()),
-    });
     let (store, api) = service_with(
         &s,
-        Some(recording.clone() as Arc<dyn SnapshotProvider>),
+        true,
         Some(root.clone()),
         Some(GitRunner {
             program: wrapper,
@@ -631,23 +570,24 @@ fn remember_head_ancestry_is_the_resolved_sha() {
         }),
     );
 
-    // a derivation needs the head: one fetch, then the ref resolves as usual
-    let n = one_ref(&store, &api, wire());
-    assert_eq!(n.props["symbol"], json!(OPEN_KEY));
+    // one head fetch per call: B's prefix is neither sha A nor one of A's (no) ancestors
+    let mut w = wire();
+    w.name_path = None;
+    w.snapshot_commit = Some(second[..12].into());
+    assert_eq!(
+        invalid_text(api.remember(note(vec![w]))),
+        "refs[].snapshot_commit"
+    );
     assert_eq!(
         git(&root, &["rev-parse", "HEAD"]),
         second,
         "the wrapper did switch"
     );
-    let seen = recording.seen.lock().unwrap();
-    assert_eq!(
-        seen.as_slice(),
-        [HeadInput {
-            commit: first.clone(),
-            ancestors: vec![],
-        }],
-        "sha A arrives with A's ancestry, not with the ancestry of the HEAD rev-list saw"
-    );
+    let mut w = wire();
+    w.name_path = None;
+    w.snapshot_commit = Some(first[..12].into());
+    let n = one_ref(&store, &api, w);
+    assert_eq!(n.props["snapshot_commit"], json!(first));
 }
 
 #[test]

@@ -81,8 +81,6 @@ pub const SYSTEM_RO: [&str; 5] = [
 pub const SCRATCH_MOUNT: &str = "/scratch";
 /// Where the shared read-only caches are mounted inside the view (`/caches/<name>`).
 pub const CACHES_MOUNT: &str = "/caches";
-/// The name of the Go module cache mount (`GOMODCACHE` = `/caches/gomod`).
-pub const GOMOD_CACHE: &str = "gomod";
 /// Deadline of the availability probe.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 /// The device paths included in the shared view and its mount-list self-check.

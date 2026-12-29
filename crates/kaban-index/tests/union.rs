@@ -132,7 +132,7 @@ fn union_is_order_independent() {
     let dump = |s: &ImplementsSet<'_>| {
         s.iter().fold(String::new(), |mut out, (x, y, t)| {
             use std::fmt::Write as _;
-            let _ = writeln!(out, "{x}\t{t}\t{y}");
+            let _ = writeln!(out, "{x}\t{}\t{y}", t.as_str());
             out
         })
     };
@@ -144,21 +144,13 @@ fn union_is_order_independent() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// RU1-4 and RU1-5: rejected identities and run-aware counts through the published snapshot
+// RU1-4 and RU1-5: rejected identities and run-aware counts through the derived rows
 
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
+use kaban_index::writer::Rows;
 use scip::types::symbol_information::Kind;
 
-fn edges_of_type(snap_path: &std::path::Path, ty: &str) -> i64 {
-    let conn = rusqlite::Connection::open_with_flags(
-        snap_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    conn.query_row("SELECT count(*) FROM edges WHERE type = ?1", [ty], |r| {
-        r.get(0)
-    })
-    .unwrap()
+fn edges_of_type(rows: &Rows, ty: EdgeType) -> usize {
+    rows.edges().iter().filter(|e| e.r#type == ty).count()
 }
 
 /// A: `S` is policy-skipped (a canary in `display_name`), `I` is clean. B: `S` is clean and `I`
@@ -189,22 +181,19 @@ fn rejected_identity_of_run_a_never_returns_through_run_b() {
             common::definition(&implementer, &[3, 5, 6]),
         ],
     )]);
-    let dir = common::Scratch::new();
-    let path = common::publish(
-        dir.path(),
-        &common::commit(0x14),
+    let rows = common::derive(
         &common::bytes(&run_a),
         Some(&common::bytes(&run_b)),
         &policy,
     );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
+    let commit = common::commit(0x14);
     assert!(
-        snap.node(&format!("scip:{iface}")).unwrap().is_none(),
+        common::node(&rows, &format!("scip:{iface}")).is_none(),
         "no placeholder for the rejected identity"
     );
-    assert!(snap.node(&format!("scip:{implementer}")).unwrap().is_some());
-    assert_eq!(edges_of_type(&path, "IMPLEMENTS"), 0);
-    let meta = snap.meta().unwrap();
+    assert!(common::node(&rows, &format!("scip:{implementer}")).is_some());
+    assert_eq!(edges_of_type(&rows, EdgeType::Implements), 0);
+    let meta = common::meta_map(&rows, &commit, &policy);
     assert_eq!(
         meta["counts:policy_skipped_row"], "3",
         "A: the row and its definition site; the union: the dropped triple"
@@ -251,29 +240,17 @@ fn run_b_counters_are_reported_under_their_own_keys() {
         vec![kaban_index::WarningClass::PolicyDropped],
         "B's drop is a warning of the run"
     );
-    let dir = common::Scratch::new();
-    let path = kaban_index::writer::publish(
-        dir.path(),
-        &rows,
-        &common::meta(&common::commit(0x15)),
-        &policy,
-    )
-    .unwrap();
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
-    let meta = snap.meta().unwrap();
+    let commit = common::commit(0x15);
+    let meta = common::meta_map(&rows, &commit, &policy);
     assert_eq!(meta["counts:policy_dropped"], "0", "A dropped nothing");
     assert_eq!(meta["counts:b_policy_dropped"], "1");
     assert_eq!(meta["counts:b_policy_skipped_row"], "0");
     assert_eq!(
-        edges_of_type(&path, "IMPLEMENTS"),
+        edges_of_type(&rows, EdgeType::Implements),
         1,
         "the clean relationship stays"
     );
-    assert!(
-        !common::read(&path)
-            .windows(13)
-            .any(|w| w == b"CANARY_B_ONLY")
-    );
+    assert!(!format!("{rows:?}").contains("CANARY_B_ONLY"));
 }
 
 /// Grammar failures outside `SymbolInformation` rows are counted (RU1-5): an occurrence-only
@@ -295,16 +272,9 @@ fn grammar_failures_of_occurrence_only_and_relationship_target_symbols_are_count
             common::occurrence(bad_occ, &[3, 1, 4]),
         ],
     )]);
-    let dir = common::Scratch::new();
-    let path = common::publish(
-        dir.path(),
-        &common::commit(0x16),
-        &common::bytes(&run_a),
-        None,
-        &policy,
-    );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
-    let meta = snap.meta().unwrap();
+    let rows = common::derive(&common::bytes(&run_a), None, &policy);
+    let commit = common::commit(0x16);
+    let meta = common::meta_map(&rows, &commit, &policy);
     assert_eq!(
         meta["counts:grammar_skipped_rows"], "2",
         "the occurrence-only symbol and the relationship target: one missing placeholder each"
@@ -314,10 +284,6 @@ fn grammar_failures_of_occurrence_only_and_relationship_target_symbols_are_count
         "the implementation towards the ungrammatical target"
     );
     assert_eq!(meta["counts:occurrences"], "1", "Good's definition only");
-    assert_eq!(edges_of_type(&path, "IMPLEMENTS"), 0);
-    assert!(
-        !common::read(&path)
-            .windows(12)
-            .any(|w| w == b"unterminated")
-    );
+    assert_eq!(edges_of_type(&rows, EdgeType::Implements), 0);
+    assert!(!format!("{rows:?}").contains("unterminated"));
 }

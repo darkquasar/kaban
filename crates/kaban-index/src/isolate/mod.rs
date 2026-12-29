@@ -299,7 +299,7 @@ impl Scratch {
     /// [`ScratchError::Io`].
     pub fn create(dir: &AdmittedDir) -> Result<Self, ScratchError> {
         use std::os::unix::fs::DirBuilderExt;
-        let _ = crate::gc::sweep_leftovers(dir);
+        let _ = sweep_leftovers(dir);
         let root = dir.path.join(format!("{RUN_PREFIX}{}", std::process::id()));
         if root.exists() {
             std::fs::remove_dir_all(&root).map_err(|_| ScratchError::Io("remove_leftover"))?;
@@ -580,4 +580,43 @@ fn remove_tree_inner(
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Remove the `run-<pid>` directories of killed runs (§7) whose pid is observed dead. Never
+/// recover another run's permissions: its producer group may still be alive. Inaccessible
+/// entries remain for later cleanup. Returns the number removed.
+pub fn sweep_leftovers(dir: &AdmittedDir) -> usize {
+    // Linux's admitted handle is O_PATH. Explicitly obtain a readable stream relative
+    // to that retained inode; Dir::read_from would retain O_PATH and fail iteration.
+    let Ok(readable) = rustix::fs::openat(
+        &dir.handle,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return 0;
+    };
+    let Ok(rd) = Dir::new(readable) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let raw_name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+        let Some(pid) = raw_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(RUN_PREFIX))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id()
+            || kaban_core::process::process_liveness(pid) != kaban_core::process::Liveness::Dead
+        {
+            continue;
+        }
+        if remove_leftover_tree(dir.handle.as_fd(), raw_name).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }

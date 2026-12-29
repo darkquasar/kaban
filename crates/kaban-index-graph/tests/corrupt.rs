@@ -148,7 +148,7 @@ fn fact_layout(bytes: &[u8]) -> (usize, usize, usize, usize) {
 
 #[test]
 fn a_well_formed_sparse_base_opens_and_reads() {
-    let bytes = build_base(&sparse(), 1000);
+    let bytes = build_base(&sparse(), 1000, &oracle::budget()).unwrap();
     let base = open_base(&bytes).unwrap();
     let v = view::<Records>(Some(&base), &[], &[]);
     assert_eq!(nodes(&v), [1, 2, 3, 5].map(LocalId).to_vec());
@@ -161,7 +161,7 @@ fn a_well_formed_sparse_base_opens_and_reads() {
 
 #[test]
 fn broken_invariants_with_unchanged_lengths_are_corrupt() {
-    let good = build_base(&sparse(), 1000);
+    let good = build_base(&sparse(), 1000, &oracle::budget()).unwrap();
     let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut case = |name, f: &dyn Fn(&mut Vec<u8>)| {
         let mut b = good.clone();
@@ -216,7 +216,7 @@ fn broken_invariants_with_unchanged_lengths_are_corrupt() {
 
 #[test]
 fn a_newer_tombstone_with_a_bad_kind_byte_is_corrupt_not_skipped() {
-    let base = open_base(&build_base(&sparse(), 1000)).unwrap();
+    let base = open_base(&build_base(&sparse(), 1000, &oracle::budget()).unwrap()).unwrap();
     let removal = Records {
         nodes: vec![node(1, OpKind::Remove)],
         facts: vec![FactOp {
@@ -227,7 +227,12 @@ fn a_newer_tombstone_with_a_bad_kind_byte_is_corrupt_not_skipped() {
         }],
         ..Records::default()
     };
-    let good = seal(&view::<Records>(Some(&base), &[], &[]), &removal);
+    let good = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &removal,
+        &oracle::budget(),
+    )
+    .unwrap();
     let layer = open_layer(&good).unwrap();
     let v = view::<Records>(Some(&base), std::slice::from_ref(&layer), &[]);
     assert!(!v.contains(LocalId(1)));
@@ -255,19 +260,28 @@ fn a_newer_tombstone_with_a_bad_kind_byte_is_corrupt_not_skipped() {
 /// 100: 5 * 30 > 100) with one padding bit set past the domain is corrupt.
 #[test]
 fn a_set_padding_bit_in_a_bitmap_union_is_corrupt() {
-    let base = open_base(&build_base(
-        &Records {
-            nodes: (0..10).map(|n| node(n, OpKind::Add)).collect(),
-            ..Records::default()
-        },
-        100,
-    ))
+    let base = open_base(
+        &build_base(
+            &Records {
+                nodes: (0..10).map(|n| node(n, OpKind::Add)).collect(),
+                ..Records::default()
+            },
+            100,
+            &oracle::budget(),
+        )
+        .unwrap(),
+    )
     .unwrap();
     let r = Records {
         edges: (0..5).map(|n| edge(n, 0, n + 1)).collect(),
         ..Records::default()
     };
-    let good = seal(&view::<Records>(Some(&base), &[], &[]), &r);
+    let good = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &r,
+        &oracle::budget(),
+    )
+    .unwrap();
     assert_eq!(good[4], 2, "version 2");
     open_layer(&good).unwrap();
     let u = section(&good, UNION_OUT);
@@ -294,9 +308,14 @@ fn a_set_padding_bit_in_a_bitmap_union_is_corrupt() {
 /// corrupt, for a base and for a layer: they must be rebuilt, not read.
 #[test]
 fn an_extent_of_another_version_is_refused() {
-    let base_bytes = build_base(&sparse(), 1000);
+    let base_bytes = build_base(&sparse(), 1000, &oracle::budget()).unwrap();
     let base = open_base(&base_bytes).unwrap();
-    let layer_bytes = seal(&view::<Records>(Some(&base), &[], &[]), &sparse());
+    let layer_bytes = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &sparse(),
+        &oracle::budget(),
+    )
+    .unwrap();
     open_layer(&layer_bytes).unwrap();
     for version in [1u8, 0, 3] {
         let mut bad = base_bytes.clone();
@@ -327,7 +346,9 @@ fn dense_pair() -> (Vec<u8>, Vec<u8>) {
             ..Records::default()
         },
         40,
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     let opened = open_base(&base).unwrap();
     let layer = seal(
         &view::<Records>(Some(&opened), &[], &[]),
@@ -335,7 +356,9 @@ fn dense_pair() -> (Vec<u8>, Vec<u8>) {
             nodes: vec![node(0, OpKind::Add), node(1, OpKind::Remove)],
             ..Records::default()
         },
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     (base, layer)
 }
 
@@ -409,7 +432,7 @@ fn dense_ranks_are_exact_across_word_and_sample_boundaries() {
             .map(|&n| fact(n, 0, &n.to_le_bytes()))
             .collect(),
     };
-    let base_bytes = build_base(&base_recs, domain);
+    let base_bytes = build_base(&base_recs, domain, &oracle::budget()).unwrap();
     bit_presence(&base_bytes);
     let base = open_base(&base_bytes).unwrap();
     // A dense layer removing every third node, so a wrong rank reads a wrong kind.
@@ -428,7 +451,12 @@ fn dense_ranks_are_exact_across_word_and_sample_boundaries() {
             .collect(),
         ..Records::default()
     };
-    let layer_bytes = seal(&view::<Records>(Some(&base), &[], &[]), &removal);
+    let layer_bytes = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &removal,
+        &oracle::budget(),
+    )
+    .unwrap();
     bit_presence(&layer_bytes);
     let layer = open_layer(&layer_bytes).unwrap();
     let b = view::<Records>(Some(&base), &[], &[]);
@@ -466,8 +494,8 @@ fn density_threshold_is_strict_at_equality() {
         ..Records::default()
     };
     // touched * 30 == domain keeps the sorted array; one id less of domain picks the bitvector.
-    let at = build_base(&two, 60);
-    let past = build_base(&two, 59);
+    let at = build_base(&two, 60, &oracle::budget()).unwrap();
+    let past = build_base(&two, 59, &oracle::budget()).unwrap();
     assert_eq!(presence_mode(&at), 0, "2 * 30 == 60 is sparse");
     assert_eq!(presence_mode(&past), 1, "2 * 30 > 59 is dense");
     for bytes in [at, past] {
@@ -480,11 +508,15 @@ fn density_threshold_is_strict_at_equality() {
 
 #[test]
 fn empty_base_layer_and_view_open_and_read_nothing() {
-    let base = open_base(&build_base(&Records::default(), 0)).unwrap();
-    let layer = open_layer(&seal(
-        &view::<Records>(Some(&base), &[], &[]),
-        &Records::default(),
-    ))
+    let base = open_base(&build_base(&Records::default(), 0, &oracle::budget()).unwrap()).unwrap();
+    let layer = open_layer(
+        &seal(
+            &view::<Records>(Some(&base), &[], &[]),
+            &Records::default(),
+            &oracle::budget(),
+        )
+        .unwrap(),
+    )
     .unwrap();
     let layers = [layer];
     for v in [
@@ -512,7 +544,7 @@ fn the_largest_id_round_trips_through_a_base() {
         edges: vec![edge(0, 9, max), edge(max, 9, 0)],
         facts: vec![fact(max, 255, b"top")],
     };
-    let base = open_base(&build_base(&recs, 0)).unwrap();
+    let base = open_base(&build_base(&recs, 0, &oracle::budget()).unwrap()).unwrap();
     let v = view::<Records>(Some(&base), &[], &[]);
     assert_eq!(nodes(&v), vec![LocalId(0), LocalId(max)]);
     let out = rows(&v, LocalId(0), &RelSelection::All, Direction::Out);
@@ -603,18 +635,22 @@ fn a_union_missing_a_touched_node_is_never_trusted() {
 }
 
 fn union_missing_a_touched_node(domain: u32) {
-    let base = open_base(&build_base(
-        &Records {
-            nodes: vec![
-                node(1, OpKind::Add),
-                node(2, OpKind::Add),
-                node(3, OpKind::Add),
-            ],
-            edges: vec![edge(1, 0, 2)],
-            ..Records::default()
-        },
-        domain,
-    ))
+    let base = open_base(
+        &build_base(
+            &Records {
+                nodes: vec![
+                    node(1, OpKind::Add),
+                    node(2, OpKind::Add),
+                    node(3, OpKind::Add),
+                ],
+                edges: vec![edge(1, 0, 2)],
+                ..Records::default()
+            },
+            domain,
+            &oracle::budget(),
+        )
+        .unwrap(),
+    )
     .unwrap();
     // Layer 1 removes 1 > 2; layer 2 adds an unrelated edge 3 > 3.
     let remove = Records {
@@ -624,7 +660,12 @@ fn union_missing_a_touched_node(domain: u32) {
         }],
         ..Records::default()
     };
-    let l1 = seal(&view::<Records>(Some(&base), &[], &[]), &remove);
+    let l1 = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &remove,
+        &oracle::budget(),
+    )
+    .unwrap();
     let first = [open_layer(&l1).unwrap()];
     let l2 = seal(
         &view::<Records>(Some(&base), &first, &[]),
@@ -632,7 +673,9 @@ fn union_missing_a_touched_node(domain: u32) {
             edges: vec![edge(3, 0, 3)],
             ..Records::default()
         },
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     // Sanity: the intact chains hide the removed edge.
     for layers in [
         vec![open_layer(&l1).unwrap()],

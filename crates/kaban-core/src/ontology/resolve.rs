@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::OntologyError;
 use super::meta::{
     ColumnWeights, Extract, GroupBy, KindBody, Ns, OnLink, OntologyFile, QuestionTemplate,
-    RankHints, RelBody, Rules, check_ranges,
+    RankHints, RelBody, Rules, check_ranges, file_error,
 };
 use crate::validator::{Schema, ValidatorLimits};
 
@@ -109,6 +109,10 @@ impl FromIterator<Ns> for NamespaceSet {
 /// A kind after inheritance and mixins.
 #[derive(Debug, Clone)]
 pub struct ResolvedKind {
+    /// Typed columns of this label.
+    pub columns: Vec<super::ColumnDecl>,
+    /// Named aggregates for this label.
+    pub rollups: Vec<super::RollupDecl>,
     /// Identity.
     pub id: Qualified,
     /// Human description (required on a kind).
@@ -136,6 +140,10 @@ pub struct ResolvedKind {
 /// A relationship type after resolution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedRel {
+    /// Declared relationship properties validated against the same subset as kind properties.
+    pub props_schema: Option<Value>,
+    /// Whether this relationship belongs exclusively to a commit graph.
+    pub per_commit: bool,
     /// Identity.
     pub id: Qualified,
     /// Allowed source kinds (empty = any).
@@ -219,12 +227,6 @@ fn conflict(name: &Qualified, detail: &str) -> OntologyError {
     OntologyError::Conflict {
         name: name.clone(),
         detail: detail.to_owned(),
-    }
-}
-
-fn file_error(path: &str) -> OntologyError {
-    OntologyError::SchemaInvalid {
-        rule: format!("file:{path}"),
     }
 }
 
@@ -430,6 +432,9 @@ pub fn resolve_with(
         if body.is_a.is_some() || !body.mixins.is_empty() {
             return Err(conflict(q, "mixin_is_a"));
         }
+        if !body.columns.is_empty() || !body.rollups.is_empty() {
+            return Err(conflict(q, "mixin_label_declaration"));
+        }
         if let Some(schema) = &body.props_schema {
             Schema::parse(schema, limits)?;
         }
@@ -456,9 +461,14 @@ pub fn resolve_with(
                 .map(|name| decl.lookup(&q.ns, name, &path(key), &decl.kinds))
                 .collect()
         };
+        if let Some(schema) = &body.props_schema {
+            Schema::parse(schema, limits)?;
+        }
         ontology.rels.insert(
             q.clone(),
             ResolvedRel {
+                props_schema: body.props_schema.clone(),
+                per_commit: body.per_commit,
                 id: q.clone(),
                 from: ends(from, "from")?,
                 to: ends(to, "to")?,
@@ -600,6 +610,8 @@ fn resolve_kind(
         .ok_or_else(|| file_error(&path("description")))?;
     let mut merged = MergedSchema::default();
     let mut resolved = ResolvedKind {
+        columns: body.columns.clone(),
+        rollups: body.rollups.clone(),
         id: q.clone(),
         description,
         is_a: None,

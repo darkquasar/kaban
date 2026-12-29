@@ -20,8 +20,7 @@ asserts the committed bytes still equal the builder's output):
 | `canary-sym.scip` | the §8.3 step 7 variant: `CANARY_SYM` as a struct and method identifier beside a clean `Plain#` | `writer_structural_hit_skips_row` |
 
 The goldens of the two producer fixtures live in `../go-drivers/goldens/` and `../ts-drivers/goldens/`
-(sorted row dumps of `files`, `symbols`, `edges`, `occurrences`, `edge_types`, `meta` and the snapshot
-byte size, written by `cargo test -p kaban-index --test goldens -- --ignored regen_goldens` under
+(sorted row dumps of `files`, `symbols`, `edges`, `occurrences` and `meta`, written by `cargo test -p kaban-index --test goldens -- --ignored regen_goldens` under
 `examples/policy-test-canaries.yaml`; compared byte for byte by `writer_golden_symbols_<fixture>`;
 `scripts/dev/regen_fixtures.sh` runs both regen tests after its `VERSIONS` guard).
 

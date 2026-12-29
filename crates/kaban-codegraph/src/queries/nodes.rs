@@ -1,113 +1,82 @@
-//! Node lookups (stage1-spec §6 `node`, `by_label_name`, `by_name`, `by_path_line`, `nodes_in_ranges`;
-//! cg-join-v1 §6 `symbol_unique`, §9 `nodes_in_file`) and the `meta` table.
+//! The node lookups as named statements (spec 11 T17, DEL-08, PC-3): each selects the ids of
+//! the code rows it asks for, then [`node_rows!`] projects every one present at the
+//! statement's code view with its per-commit facts (`code_node`), its file's path and
+//! language and its snippet, in `(path, ref)` order. Run one at `code@<sha>` through `query`
+//! for the rows the code tools read; `?1` is the page offset (`0` for the first page).
+//!
+//! A row's per-commit answer never reads the row's latest `path`: the file comes from the
+//! view's `code_node` fact, and a symbol's name and label are the ones the view recorded.
+//! Exact lookups use the key or name index for their kind.
 
-use std::fmt::Write as _;
+/// The symbol whose normalised key is `?2` and whose raw SCIP symbol at the view is `?3`
+/// (`node` for a `scip:` ref: the indexed key, then the view's exact raw).
+pub const NODE_BY_SCIP: &str = node_rows!(
+    "SELECT id FROM \"code:Symbol\" WHERE key = ?2",
+    "c.raw = ?3"
+);
 
-use rusqlite::types::ToSql;
-use rusqlite::{Connection, params};
+/// The document-local symbol of the file `?2` whose raw symbol at the view is `?3` (`node` for
+/// a `local:` ref: the file's locals by their key prefix `<path>:`, then the exact raw).
+pub const NODE_BY_LOCAL: &str = node_rows!(
+    "SELECT id FROM \"code:CodeLocal\" WHERE key > ?2 || ':' AND key < ?2 || ';' AND path = ?2",
+    "c.raw = ?3"
+);
 
-use super::select_nodes;
-use crate::error::ReadError;
-use crate::reader::{Meta, NodeRow};
-use crate::schema::{FileId, NodeId};
+/// The file at the path `?2` (`node` for a `file:` ref).
+pub const NODE_BY_FILE: &str =
+    node_rows!("SELECT id FROM \"code:CodeFile\" WHERE path = ?2", "TRUE");
 
-pub(super) fn meta(conn: &Connection) -> Result<Meta, ReadError> {
-    let mut stmt = conn.prepare_cached("SELECT key, value FROM meta")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    rows.collect::<Result<Meta, _>>().map_err(ReadError::from)
-}
+/// The row with the public id `?2`.
+pub const NODE_BY_ID: &str = node_rows!("SELECT ?2 AS id", "TRUE");
 
-pub(super) fn node(conn: &Connection, r#ref: &str) -> Result<Option<NodeRow>, ReadError> {
-    let mut rows = select_nodes(conn, "", "s.ref = ?1", params![r#ref])?;
-    Ok(rows.pop())
-}
+/// The symbols whose normalised key is `?2` and that the view defines in a file
+/// (`symbol_unique`): external at a commit is the view's fact, not the row's latest flag.
+pub const SYMBOL_BY_KEY: &str = node_rows!(
+    "SELECT id FROM \"code:Symbol\" WHERE key = ?2",
+    "c.file IS NOT NULL"
+);
 
-pub(super) fn node_by_id(conn: &Connection, id: NodeId) -> Result<Option<NodeRow>, ReadError> {
-    let mut rows = select_nodes(conn, "", "s.id = ?1", params![id.0])?;
-    Ok(rows.pop())
-}
+/// Every row whose display name is `?2`, whatever its kind, label or `external` flag. A
+/// symbol matches its indexed name at the view; locals and files match their indexed row name.
+pub const BY_NAME: &str = node_rows!(
+    "SELECT id FROM code_symbol_names WHERE name = ?2 \
+     UNION ALL SELECT id FROM \"code:CodeLocal\" WHERE name = ?2 \
+     UNION ALL SELECT id FROM \"code:CodeFile\" WHERE name = ?2",
+    "(src.s_id IS NULL OR c.name = ?2)"
+);
 
-/// `kind = 'symbol' AND external = 0` rows sharing `key`: none, one, or `Ambiguous`.
-pub(super) fn symbol_unique(conn: &Connection, key: &str) -> Result<Option<NodeRow>, ReadError> {
-    let mut rows = select_nodes(
-        conn,
-        "",
-        "s.key = ?1 AND s.kind = 'symbol' AND s.external = 0",
-        params![key],
-    )?;
-    match rows.len() {
-        0 => Ok(None),
-        1 => Ok(rows.pop()),
-        _ => Err(ReadError::Ambiguous),
-    }
-}
+/// The symbols and locals labelled `?2` and named `?3`, a symbol's name and label the ones its
+/// view recorded (as [`BY_NAME`]).
+pub const BY_LABEL_NAME: &str = node_rows!(
+    "SELECT id FROM code_symbol_names WHERE name = ?3 \
+     UNION ALL SELECT id FROM \"code:CodeLocal\" WHERE name = ?3 AND label = ?2",
+    "(src.s_id IS NULL OR (c.name = ?3 AND c.label = ?2))"
+);
 
-pub(super) fn nodes_in_file(conn: &Connection, path: &str) -> Result<Vec<NodeRow>, ReadError> {
-    select_nodes(conn, "", "f.path = ?1", params![path])
-}
+/// Every node defined in the file `?2` at the view.
+pub const NODES_IN_FILE: &str = node_rows!("SELECT id FROM code_nodes_in_file(?2)", "TRUE");
 
-pub(super) fn by_label_name(
-    conn: &Connection,
-    label: &str,
-    name: &str,
-) -> Result<Vec<NodeRow>, ReadError> {
-    select_nodes(
-        conn,
-        "",
-        "s.label = ?1 AND s.name = ?2",
-        params![label, name],
-    )
-}
+/// The nodes of the file `?2` whose definition range touches the inclusive 0-based lines `?3`
+/// to `?4` (`by_path_line` with `?3 = ?4`).
+pub const NODES_IN_LINES: &str =
+    node_rows!("SELECT id FROM code_nodes_in_ranges(?2, ?3, ?4)", "TRUE");
 
-/// Every row named `name` whatever its label, kind or `external` flag (the `symbols_name`
-/// index), by `(path, ref)`: the name selector's one read (kaban-api `code/selector.rs`).
-pub(super) fn by_name(conn: &Connection, name: &str) -> Result<Vec<NodeRow>, ReadError> {
-    select_nodes(conn, "", "s.name = ?1", params![name])
-}
+/// The innermost non-local nodes of the file row with the public id `?2` whose enclosing
+/// range touches the inclusive 0-based lines `?3` to `?4` (`nodes_in_enclosing_ranges`, one
+/// statement per interval; GIT-04: a candidate holding another's range is dropped).
+pub const NODES_ENCLOSING_FILE_LINES: &str = node_rows!(
+    "SELECT r.id FROM \"code:CodeFile\" AS cf \
+     JOIN code_nodes_enclosing(cf.path, ?3, ?4) AS r WHERE cf.id = ?2",
+    "TRUE"
+);
 
-/// The lines a definition range touches, as SQL over the `def_*` columns against the inclusive
-/// line interval `[?from, ?to]`: ranges are end-exclusive (`Range`), so `[sl:sc, el:ec)` touches
-/// `sl..=el` when `ec > 0` and `sl..el` when `ec == 0` (an end at column 0 is the end of the
-/// previous line); an empty range at `(l, c > 0)` touches line `l`, one at `(l, 0)` touches
-/// nothing (RG2-5).
-fn touches_lines(from: usize, to: usize) -> String {
-    format!("(s.def_sl <= ?{to} AND (s.def_el > ?{from} OR (s.def_el = ?{from} AND s.def_ec > 0)))")
-}
+/// The view's import meta: one row, its JSON object as text.
+pub const META: &str = "SELECT meta FROM code_meta()";
 
-/// Definition ranges touching `line` in the file at `path` (file nodes have no range), by the
-/// half-open rule of [`touches_lines`].
-pub(super) fn by_path_line(
-    conn: &Connection,
-    path: &str,
-    line: u32,
-) -> Result<Vec<NodeRow>, ReadError> {
-    let predicate = format!("f.path = ?1 AND {}", touches_lines(2, 2));
-    select_nodes(conn, "", &predicate, params![path, line])
-}
+/// A constant one-row statement that reads nothing: the fixed cost of one statement at the
+/// store's call boundary, measured beside a lookup.
+pub const CONSTANT: &str = "SELECT 1";
 
-/// Definition ranges touching any inclusive `(from, to)` line interval of `file`, by the
-/// half-open rule of [`touches_lines`]; an inverted interval (`from > to`) is empty and matches
-/// nothing.
-pub(super) fn nodes_in_ranges(
-    conn: &Connection,
-    file: FileId,
-    ranges: &[(u32, u32)],
-) -> Result<Vec<NodeRow>, ReadError> {
-    let ranges: Vec<&(u32, u32)> = ranges.iter().filter(|(from, to)| from <= to).collect();
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut predicate = String::from("s.file_id = ?1 AND (");
-    let mut params: Vec<&dyn ToSql> = vec![&file.0];
-    for (i, (from, to)) in ranges.iter().enumerate() {
-        if i > 0 {
-            predicate.push_str(" OR ");
-        }
-        let (a, b) = (2 + 2 * i, 3 + 2 * i);
-        let _ = write!(predicate, "{}", touches_lines(a, b));
-        params.push(from);
-        params.push(to);
-    }
-    predicate.push(')');
-    select_nodes(conn, "", &predicate, &params)
-}
+/// Whether the project holds any code file row at all (a statement at `main`): without one
+/// no code view can resolve.
+pub const ANY_CODE: &str = "SELECT 1 FROM \"code:CodeFile\" LIMIT 1";

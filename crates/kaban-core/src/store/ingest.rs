@@ -188,8 +188,15 @@ pub trait IngestStore: Send + Sync {
     /// # Errors
     /// `WorkspaceMismatch`, `UnknownKind`, `UnknownRel`, `EndpointNotAllowed`, `SelfLink`,
     /// `NotFound` (unknown, purged or other-workspace id), `KindMismatch`, `InvalidTransition`
-    /// or a backend error.
+    /// or a backend error. A node carrying the reserved `history` property is refused
+    /// with `InvalidName("history", "reserved")`, regardless of producer stamps.
     fn apply_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport>;
+    /// Apply a commit prepared by git-history ingest. Only this writer may insert
+    /// Documents, Sections and Chunks carrying the reserved `history: true` property.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::apply_batch`].
+    fn apply_history_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport>;
     /// Re-judge one batch of stored rows against `policy_version` in one write transaction
     /// (core-spec S4; core-plan C2.7), resuming at `at` (the previous batch's
     /// [`RescanReport::cursor`], [`RescanCursor::Start`] to begin a run); the caller loops
@@ -301,6 +308,38 @@ pub trait IngestStore: Send + Sync {
         kind: &str,
         workspace_id: &str,
     ) -> Result<DocumentIndexSummary>;
+    /// `forget --document <path>` in one write transaction (spec 11 T19, owner decision
+    /// 2026-12-29): apply `batch` (the live Document's forget, no ops when none is stored),
+    /// record the path's forget key and tombstone every history version of `path` in the
+    /// batch's workspace, whichever repository wrote it and whatever its lifecycle (a stored,
+    /// not purged Document the git history producer marked `history`), with the active and
+    /// archived Sections and Chunks of the path it marked, whatever became of their edges. The
+    /// transaction checks the non-purged revision of `live_id` against `expected_rev`,
+    /// including expected absence. Returns the report and the smallest surviving history
+    /// Document ID, or the owning Document ID recorded by surviving parts if only they remain.
+    ///
+    /// # Errors
+    /// `InvalidName("document", "stale")` if the revision changed. `NotFound` when no live
+    /// Document, history Document or history part remains. Both leave the path untouched.
+    /// `WorkspaceMismatch`, the batch's own errors, backend errors.
+    fn forget_path(
+        &self,
+        batch: WriteBatch,
+        path: &str,
+        live_id: &NodeId,
+        expected_rev: Option<i64>,
+        ctx: &WriteCtx,
+    ) -> Result<(BatchReport, Option<String>)>;
+    /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): the forget key that
+    /// [`Self::forget_path`] records is stored, whatever became of the forgotten rows (a live
+    /// Document ingested again does not unforget the path). The history producer writes no
+    /// version of a forgotten path. A batch that inserts a marked row for that path or
+    /// targets it with a `git_history` `CHANGES` edge (using the retained target path)
+    /// writes nothing and reports it in `stale_source`.
+    ///
+    /// # Errors
+    /// Backend errors.
+    fn path_forgotten(&self, workspace_id: &str, path: &str) -> Result<bool>;
 
     // C4.2 `kaban doctor` (core-spec §7; M4-19): the maintenance checks and the one maintenance
     // operation behind the diagnostic report. Busy and corrupt are outcomes, not errors, so

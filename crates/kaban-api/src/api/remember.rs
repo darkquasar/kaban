@@ -7,9 +7,11 @@ use crate::control::ControlPath;
 use crate::error::ApiError;
 use crate::ontology::validate_kind_props;
 use crate::types::{CodeRefWire, RememberRequest, RememberResponse, RememberStatus};
-use kaban_codegraph::{CodeGraphReader, HeadInput, Resolved};
+use kaban_codegraph::HeadInput;
 use kaban_core::ontology::resolve::normalise_stored;
-use kaban_core::{CodeRef, LinkReq, NewNode, NodeId, RememberOutcome, StoreScope, WorkspaceId};
+use kaban_core::{
+    CodeRef, LinkReq, NewNode, Node, NodeId, RememberOutcome, StoreScope, WorkspaceId,
+};
 use std::sync::Arc;
 
 const MAX_TAGS: usize = 32;
@@ -138,18 +140,16 @@ impl KabanApi {
         // refs: every wire field is gated (`info` included: scanned, then dropped), the symbol
         // grammar, the commit canonicalisation and the derivation run on the gated values
         // (G1-F9, G1-S4, SO-2), then the stored form is a CodeRef node whose text is its
-        // canonical fields (M3-2). The head and the snapshot are fetched once per call and only
-        // when a ref needs them.
-        let (head, resolved) = if p.refs.iter().any(needs_snapshot) {
-            self.snapshot_for_refs()
+        // canonical fields (M3-2). The head is fetched once per call and only when a ref needs it.
+        let head = if p.refs.iter().any(needs_head) {
+            self.head_for_refs()
         } else {
-            (None, None)
+            None
         };
         let mut refs: Vec<NewNode> = Vec::new();
         for w in &p.refs {
             let gated = self.gate_coderef(t, w, &mut red)?;
-            let gated =
-                self.verify_coderef(t, &mut red, gated, head.as_deref(), resolved.as_ref())?;
+            let gated = self.verify_coderef(t, &mut red, gated, head.as_deref(), &workspace_id)?;
             let stored = CodeRef::try_from(gated)?;
             refs.push(NewNode {
                 kind: "CodeRef".into(),
@@ -243,30 +243,11 @@ impl KabanApi {
         match outcome {
             RememberOutcome::Created(node) => {
                 let seq = ctx.terminal_seq();
-                // candidates are records of the same kind (the key is title and scope only)
-                let candidate_duplicates = match &node.dup_key {
-                    Some(k) => self
-                        .store
-                        .find_dup_key(&node.workspace_id, k)?
-                        .iter()
-                        .filter(|d| d.id != node.id && d.kind == node.kind)
-                        .filter_map(|d| self.project(d, false, None))
-                        .collect(),
-                    None => Vec::new(),
+                let duplicates = match &node.dup_key {
+                    Some(k) => self.store.find_dup_key(&node.workspace_id, k),
+                    None => Ok(Vec::new()),
                 };
-                let receipt = self.committed_receipt(seq);
-                Ok(RememberResponse {
-                    status: RememberStatus::Created,
-                    id: node.id,
-                    kind: node.kind,
-                    redactions: red,
-                    links: Some(links.len()),
-                    links_created: links.len(),
-                    links_ignored: false,
-                    fields_ignored: Vec::new(),
-                    candidate_duplicates,
-                    receipt,
-                })
+                Ok(self.created(node, duplicates, red, links.len(), seq))
             }
             RememberOutcome::Existing {
                 node,
@@ -285,6 +266,41 @@ impl KabanApi {
                 // a no-op write holds at the head like any other (SS-10)
                 receipt: self.committed_receipt(ctx.terminal_seq()),
             }),
+        }
+    }
+
+    /// The response of a committed create (`seq` its terminal position) from `read`, the
+    /// near-duplicate read that follows the commit: candidates are records of the same kind
+    /// (the key is title and scope only). The write stands when the read fails (SS-10): the
+    /// failure is logged and no candidate is listed.
+    fn created(
+        &self,
+        node: Node,
+        read: kaban_core::Result<Vec<Node>>,
+        redactions: Vec<String>,
+        links: usize,
+        seq: Option<u64>,
+    ) -> RememberResponse {
+        let read = read.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "near-duplicate candidates could not be read after a commit");
+            Vec::new()
+        });
+        let candidate_duplicates = read
+            .iter()
+            .filter(|d| d.id != node.id && d.kind == node.kind)
+            .filter_map(|d| self.project(d, false, None))
+            .collect();
+        RememberResponse {
+            status: RememberStatus::Created,
+            id: node.id,
+            kind: node.kind,
+            redactions,
+            links: Some(links),
+            links_created: links,
+            links_ignored: false,
+            fields_ignored: Vec::new(),
+            candidate_duplicates,
+            receipt: self.committed_receipt(seq),
         }
     }
 
@@ -327,12 +343,14 @@ impl KabanApi {
 
     /// The typed steps after the gate, on one gated ref (G1-F9, SO-2, §4.4): the `symbol`
     /// grammar (stored normalised), the 40-hex canonicalisation of `snapshot_commit`, the
-    /// derivation of `symbol` from `relative_path` and `name_path` through the resolved snapshot
-    /// (only for this process's repository, G1-S7; an explicit `symbol` is never looked up;
-    /// `snapshot_commit` is set to the resolved commit when derived and absent), and the
-    /// `observed_at` default. Without a snapshot the derivation is skipped and nothing fails.
+    /// derivation of `symbol` from `relative_path` and `name_path` at the head's code view,
+    /// kept only when the key's row is in `ws`, the workspace the ref is written to, which
+    /// also sets an absent `snapshot_commit` to that view's commit (only for this
+    /// process's repository, G1-S7; an explicit `symbol` is never looked up), and the
+    /// `observed_at` default. Without a code view at the head the derivation is skipped and
+    /// nothing fails.
     ///
-    /// The derived key comes from a snapshot admitted under the policy of its index time, so it
+    /// The derived key comes from an import admitted under the policy of its index time, so it
     /// is gated under the live policy exactly as an explicit `refs.symbol` is (G1-S1, RU3-1): a
     /// hit is the gate's own error, and a redaction that would change a structural key is a
     /// refusal, never a rewrite. The derived key also passes the key-form check an explicit
@@ -344,35 +362,39 @@ impl KabanApi {
         red: &mut Vec<String>,
         mut w: CodeRefWire,
         head: Option<&HeadInput>,
-        resolved: Option<&Resolved>,
+        ws: &str,
     ) -> Result<CodeRefWire, ApiError> {
         if let Some(s) = &w.symbol {
             w.symbol = Some(coderef::check_symbol(s)?);
         }
         if let Some(c) = &w.snapshot_commit {
-            w.snapshot_commit = Some(coderef::canonical_commit(c, resolved, head)?);
+            w.snapshot_commit = Some(coderef::canonical_commit(c, head)?);
         }
         if w.symbol.is_none()
             && let Some(name_path) = &w.name_path
-            && let Some(r) = resolved
             && w.repo == self.config.repo.as_deref().unwrap_or("")
         {
             let path = w.relative_path.replace('\\', "/");
-            match r.snapshot.nodes_in_file(&path) {
-                Ok(rows) => {
-                    let key = coderef::derive_symbol(&*r.snapshot, &rows, name_path)?;
-                    if self.gate(t, "refs.symbol", &key, red)? != key {
-                        return Err(coderef::symbol_invalid());
-                    }
-                    // the key-form rule of an explicit `symbol` (RU3-6), on the derived key too (RW1-3)
-                    coderef::check_derived_symbol(&key)?;
-                    w.symbol = Some(key);
-                    if w.snapshot_commit.is_none() {
-                        w.snapshot_commit = Some(r.r#ref.commit.clone());
-                    }
+            // no code view at the head (no code imported, no repository): nothing is derived
+            let head = self.resolve_current().ok();
+            if let Some(head) = head
+                && let Some(key) = coderef::derive_symbol(head.snapshot.as_ref(), &path, name_path)?
+                // the key's row must be the write workspace's: another workspace's import
+                // derives nothing here
+                && self
+                    .store
+                    .find_dup_key(ws, &key)?
+                    .iter()
+                    .any(|n| n.kind == kaban_core::CodeKind::Symbol.stored())
+            {
+                if self.gate(t, "refs.symbol", &key, red)? != key {
+                    return Err(coderef::symbol_invalid());
                 }
-                // a snapshot that cannot be read verifies nothing: the ref is stored as given
-                Err(e) => tracing::debug!(error = ?e, "symbol derivation skipped"),
+                // the key-form rule of an explicit `symbol` (RU3-6), on the derived key too (RW1-3)
+                coderef::check_derived_symbol(&key)?;
+                w.symbol = Some(key);
+                // the view the key was derived at, unless the caller named a commit
+                w.snapshot_commit.get_or_insert(head.r#ref.commit);
             }
         }
         match &w.observed_at {
@@ -382,42 +404,69 @@ impl KabanApi {
         Ok(w)
     }
 
-    /// The head of `repo_root` and the snapshot the provider resolves for it (cg-join-v1 §4,
-    /// SD-5: `ApiConfig.repo` is the join identity, `""` when unset), fetched once per
-    /// `remember` through the code side's one head-fetch path (`HeadSource::head_input`, the
-    /// shared `HeadCache`; RU3-5). `None` for either when there is no provider, no repository,
-    /// no readable head or no snapshot; the ref steps then skip what needs them.
-    fn snapshot_for_refs(&self) -> (Option<Arc<HeadInput>>, Option<Resolved>) {
-        let Some(provider) = self.snapshot_provider.as_ref() else {
-            return (None, None);
-        };
-        let Some(root) = self.config.repo_root.as_deref() else {
-            return (None, None);
-        };
-        let head = match self.head.head_input(&self.git, root) {
-            Ok(head) => head,
+    /// The head of `repo_root` and its ancestors, fetched once per `remember` through the code
+    /// side's one head-fetch path (`HeadSource::head_input`, the shared `HeadCache`; RU3-5).
+    /// `None` without a repository or a readable head; the commit step then refuses a short
+    /// `snapshot_commit`.
+    fn head_for_refs(&self) -> Option<Arc<HeadInput>> {
+        let root = self.config.repo_root.as_deref()?;
+        match self.head.head_input(&self.git, root) {
+            Ok(head) => Some(head),
             Err(e) => {
                 tracing::debug!(
                     class = e.class(),
                     "head not fetched; refs stored unverified"
                 );
-                return (None, None);
-            }
-        };
-        let resolved = match provider.resolve(self.config.repo.as_deref().unwrap_or(""), &head) {
-            Ok(r) => Some(r),
-            Err(reason) => {
-                tracing::debug!(?reason, "no snapshot for the refs of this remember");
                 None
             }
-        };
-        (Some(head), resolved)
+        }
     }
 }
 
-/// Whether a ref needs the head and the snapshot: a `name_path` without `symbol` (derivation)
-/// or a `snapshot_commit` shorter than 40 hex (canonicalisation).
-fn needs_snapshot(w: &CodeRefWire) -> bool {
-    (w.name_path.is_some() && w.symbol.is_none())
-        || w.snapshot_commit.as_deref().is_some_and(|c| c.len() < 40)
+/// Whether a ref needs the head: a `snapshot_commit` shorter than 40 hex (canonicalisation).
+fn needs_head(w: &CodeRefWire) -> bool {
+    w.snapshot_commit.as_deref().is_some_and(|c| c.len() < 40)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code: failures are the assertion
+
+    use super::*;
+    use crate::types::WriteOutcome;
+    use kaban_core::{MemoryStore, StoreError};
+    use kaban_policy::Policy;
+    use kaban_storage_engine::SqliteStore;
+
+    /// A create stands when the near-duplicate read after its commit fails (review M7): the
+    /// response is `created` with the committed receipt and no candidates, never the error a
+    /// transport answers with a `rejected` receipt; the failure is logged.
+    #[test]
+    fn a_failed_candidate_read_after_the_commit_keeps_the_created_outcome() {
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        let signer = store.signer();
+        let api = KabanApi::new(store.clone(), Policy::empty(), signer);
+        let made = api
+            .remember(RememberRequest {
+                kind: "Fact".into(),
+                text: "the wren nests low".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let node = store
+            .get(&NodeId::parse(&made.id).unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let refused = StoreError::QueryRefused {
+            construct: "generation".into(),
+            reason: "the memory graph changed while it was read".into(),
+        };
+
+        let r = api.created(node, Err(refused), Vec::new(), 0, made.receipt.seq);
+
+        assert_eq!(r.status, RememberStatus::Created);
+        assert_eq!(r.id, made.id);
+        assert_eq!(r.receipt.outcome, WriteOutcome::Committed);
+        assert!(r.candidate_duplicates.is_empty());
+    }
 }

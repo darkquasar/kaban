@@ -1,7 +1,7 @@
 //! Flags and modes whose milestone has not landed (M4-1, M4-4): `serve --http`, `--global-db`
-//! and `bench cg` without the `bench` feature are accepted by the parser and exit 4 with "not
-//! available in this build", so a hook or script that calls them fails loudly instead of
-//! succeeding silently (core-plan C4.1).
+//! and the spec 11 benches without the `bench` feature are accepted by the parser and exit 4
+//! with "not available in this build", so a hook or script that calls them fails loudly instead
+//! of succeeding silently (core-plan C4.1).
 
 use crate::cli::output::{EXIT_INVALID, print_error};
 use std::process::ExitCode;

@@ -17,7 +17,7 @@ use kaban_core::{
     ActorId, ForgetMode, GraphStore, NodeId, TraverseDirection, WorkspaceId, config::EngineConfig,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -608,7 +608,11 @@ pub(super) fn envelope(notes: usize, section: Value, kind: &str) -> Result<Value
     let mut machine = super::report::machine_profile();
     machine["rustc"] = json!(command("rustc", &["--version"])?);
     machine["cargo"] = json!(command("cargo", &["--version"])?);
-    machine["git_head"] = json!(command("git", &["rev-parse", "HEAD"])?);
+    let git = kaban_core::git::GitRunner {
+        timeout: Duration::from_secs(5),
+        ..kaban_core::git::GitRunner::default()
+    };
+    machine["git_head"] = json!(git.run(Path::new("."), &["rev-parse", "HEAD"])?.trim());
     machine["binary_sha256"] = json!(hash(&binary)?);
     machine["binary_bytes"] = json!(std::fs::metadata(binary)?.len());
     let mut result = json!({ "bench_schema": 3, "evaluation_kind": kind,
@@ -653,7 +657,8 @@ fn recall(
         !fixture.exists(),
         "recall bench requires a fresh fixture repository"
     );
-    let store = SqliteStore::open_as(db, keys, actor)?.with_recall_config(engine.recall.clone())?;
+    let store = SqliteStore::open_as(db, keys, actor, engine.catalog.clone())?
+        .with_recall_config(engine.recall.clone())?;
     let sqlite = Arc::new(store);
     let mut corpus = Corpus::new(SEED);
     fixture_repo(&fixture, &corpus)?;
@@ -731,7 +736,12 @@ fn edges(
     let entries: Vec<SourceIdentity> =
         serde_json::from_value(input["recall_evaluation"]["corpus"]["source_map"].clone())?;
     let map = SourceMap { entries };
-    let sqlite = Arc::new(SqliteStore::open_as(db, keys, actor)?);
+    let sqlite = Arc::new(SqliteStore::open_as(
+        db,
+        keys,
+        actor,
+        engine.catalog.clone(),
+    )?);
     let api = KabanApi::with_config(
         sqlite.clone(),
         policy,

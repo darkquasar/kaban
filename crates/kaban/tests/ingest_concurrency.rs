@@ -48,7 +48,7 @@ fn repo(s: &Scratch) -> std::path::PathBuf {
 }
 fn graph_rows(s: &Scratch) -> Value {
     let conn = rusqlite::Connection::open(s.db()).unwrap();
-    kaban_store_sqlite::register_body_reader(&conn).unwrap();
+    kaban_storage_engine::register_body_reader(&conn).unwrap();
     let nodes = conn
         .prepare(
             "SELECT id,kind,kaban_body(text),props,lifecycle,content_hash FROM node ORDER BY id",

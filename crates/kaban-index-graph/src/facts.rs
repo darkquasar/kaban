@@ -30,23 +30,33 @@ impl Facts {
         self.count
     }
 
-    /// Write `entries`, sorted by (node, key) and unique.
-    pub(crate) fn write(out: &mut Vec<u8>, entries: &[FactEntry<'_>]) {
+    /// Write `entries`, sorted by (node, key) and unique; each entry's node, key, kind and
+    /// offset columns and copying its payload are one unit of `t` each.
+    pub(crate) fn write(
+        out: &mut Vec<u8>,
+        entries: &[FactEntry<'_>],
+        t: &Ticker<'_>,
+    ) -> Result<(), GraphError> {
         put_len(out, entries.len());
-        for ((node, _), _, _) in entries {
-            out.extend_from_slice(&node.to_le_bytes());
+        for entry in t.each(Phase::Copy, entries) {
+            out.extend_from_slice(&entry?.0.0.to_le_bytes());
         }
-        out.extend(entries.iter().map(|((_, key), _, _)| *key));
-        out.extend(entries.iter().map(|(_, kind, _)| kind_byte(*kind)));
+        for entry in t.each(Phase::Copy, entries) {
+            out.push(entry?.0.1);
+        }
+        for entry in t.each(Phase::Copy, entries) {
+            out.push(kind_byte(entry?.1));
+        }
         let mut offset = 0u64;
         out.extend_from_slice(&offset.to_le_bytes());
-        for (_, _, payload) in entries {
-            offset += payload.len() as u64;
+        for entry in t.each(Phase::Copy, entries) {
+            offset += entry?.2.len() as u64;
             out.extend_from_slice(&offset.to_le_bytes());
         }
-        for (_, _, payload) in entries {
-            out.extend_from_slice(payload);
+        for entry in t.each(Phase::Copy, entries) {
+            out.extend_from_slice(entry?.2);
         }
+        Ok(())
     }
 
     /// Parse a fact section and validate it in one pass: (node, key) strictly ascend with every

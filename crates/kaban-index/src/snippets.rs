@@ -1,11 +1,11 @@
 //! Snippets (stage1-spec G1-F17, G1-F7, RS-3, RS-5; stage1-plan CG8.2): for every non-external
 //! symbol row with a definition range and a file, the committed lines `def.sl ..= min(def.el,
-//! def.sl + 7)` of its file, at most 1,024 bytes, read with `git show <sha>:<path>` through the
-//! pinned git of `identity_cli` (never the working tree), gated as a free field (G1-S1: redact
+//! def.sl + 7)` of its file, at most 1,024 bytes, read with `git cat-file blob <sha>:<path>`
+//! through the pinned git of `identity_cli` and `kaban_core::git::blob` (never the working tree), gated as a free field (G1-S1: redact
 //! keeps the masked text, a reject hit drops the row and counts `policy_dropped`).
 //!
 //! ```text
-//!   Rows (symbols, files) ==> group by file_id ==> identity_cli::git_show(repo, sha, path)  one per file
+//!   Rows (symbols, files) ==> group by file_id ==> git::blob(trusted_git, repo, sha, path)  one per file
 //!       ==> slice lines in memory ==> bounded(1,024) ==> Policy::scan (the Free rule)
 //!       ==> the ceiling again on the masked text (a mask can outgrow its match), cut outside every mask
 //!       ==> Collected { rows sorted by symbol_id, skipped, policy_dropped }; the file bytes are dropped
@@ -17,13 +17,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use kaban_codegraph::write::SnippetRow;
 use kaban_codegraph::{NodeId, NodeKind, Range};
 use kaban_core::process::InheritedFds;
 use kaban_policy::{Hit, Policy};
 
 use crate::derive::TRUNCATION_MARKER;
-use crate::writer::Rows;
+use crate::writer::{Rows, SnippetRow};
 use crate::{derive, identity_cli};
 
 /// Lines of one snippet: `def.sl ..= min(def.el, def.sl + 7)` (G1-F17).
@@ -35,9 +34,9 @@ pub const MAX_SNIPPET_BYTES: usize = 1024;
 /// What one collection produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Collected {
-    /// The rows, sorted by `symbol_id` (`write::insert_snippets` refuses another order).
+    /// The rows, sorted by `symbol_id` (`Rows::code_layer` attaches them by id).
     pub rows: Vec<SnippetRow>,
-    /// Symbols that got no snippet: the file's `git show` timed out, exited non-zero or
+    /// Symbols that got no snippet: the file's blob read timed out, exited non-zero or
     /// exceeded the cap, the blob held a NUL byte, the slice was not UTF-8 or started past the
     /// end of the blob, or the masked text outgrew the ceiling and its masks could not be
     /// located (`snippet_skipped`).
@@ -47,14 +46,14 @@ pub struct Collected {
 }
 
 /// Collect the snippets of `rows` at commit `sha` of the repository at `repo` under `policy`.
-/// One `git show` per file, never per symbol; a file whose blob cannot be read skips its
+/// One blob read per file, never per symbol; a file whose blob cannot be read skips its
 /// symbols and the collection continues.
 #[must_use]
 pub fn collect(repo: &Path, sha: &str, rows: &Rows, policy: &Policy) -> Collected {
     collect_with(repo, sha, rows, policy, InheritedFds::Refuse)
 }
 
-/// [`collect`] with an explicit descriptor policy for the git child (`identity_cli::git_with`'s
+/// [`collect`] with an explicit descriptor policy for the git child (`identity_cli::resolve_with`'s
 /// convention: an in-process test passes [`InheritedFds::Tolerate`], production uses
 /// [`collect`]).
 #[must_use]
@@ -88,9 +87,12 @@ pub fn collect_with(
             out.skipped += count;
             continue;
         };
-        // one bounded `git show` per file: a deadline, a non-zero exit (the path is not in the
+        // one bounded blob read per file: a deadline, a non-zero exit (the path is not in the
         // commit) or the cap skips the file's symbols; the run continues
-        let Ok(bytes) = identity_cli::git_show_with(repo, sha, path, inherited_fds) else {
+        let bytes = identity_cli::trusted_git()
+            .ok()
+            .and_then(|git| kaban_core::git::blob(git, inherited_fds, repo, sha, path).ok());
+        let Some(bytes) = bytes else {
             out.skipped += count;
             continue;
         };

@@ -162,7 +162,7 @@ fn startup_loads_the_directory_in_sorted_order_and_a_conflict_exits_4() {
         .iter()
         .map(|o| o["ns"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, ["core", "adr", "incidents"]);
+    assert_eq!(names, ["core", "adr", "code", "git", "incidents"]);
 
     // a second file with the same (ns, name) and another body: the conflict is reported by
     // every process start, and `schema describe` through the server is untouched
@@ -184,7 +184,7 @@ fn startup_loads_the_directory_in_sorted_order_and_a_conflict_exits_4() {
     // outside a repository the startup directory is the current directory's
     let out = run(&s, &s.0, &["--json", "ontology", "list"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(json(&out)["ontologies"].as_array().unwrap().len(), 2);
+    assert_eq!(json(&out)["ontologies"].as_array().unwrap().len(), 4);
 }
 
 /// Negatives: `extends: [missing]` exits 4 `unknown_namespace`; a file over the byte budget
@@ -272,7 +272,7 @@ fn invalid_files_exit_4_and_a_canary_exits_2_without_echo() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         json(&out)["ontologies"].as_array().unwrap().len(),
-        2,
+        4,
         "nothing was loaded"
     );
 }
@@ -318,7 +318,7 @@ fn a_malformed_file_carrying_a_canary_exits_2_before_the_parser_without_echo() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         json(&out)["ontologies"].as_array().unwrap().len(),
-        2,
+        4,
         "nothing was loaded"
     );
     // the same malformed shape without a hit is a plain file error
@@ -393,7 +393,7 @@ fn a_fifo_in_the_ontology_directory_does_not_block_startup_and_is_reported_as_sk
         .iter()
         .map(|o| o["ns"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names, ["core", "adr", "incidents"]);
+    assert_eq!(names, ["core", "adr", "code", "git", "incidents"]);
 }
 
 /// EN-F7 (E1.3a residual, error payloads): an invalid identifier carrying a canary that no

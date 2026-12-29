@@ -11,11 +11,14 @@
 pub(crate) mod compact;
 pub(crate) mod doctor;
 pub(crate) mod forget;
+#[cfg(feature = "ingest")]
+pub(crate) mod git_index;
 pub(crate) mod hook;
 #[cfg(feature = "ingest")]
 pub(crate) mod ingest;
 pub(crate) mod ontology;
 pub(crate) mod output;
+pub(crate) mod query;
 pub(crate) mod recall;
 pub(crate) mod reindex;
 pub(crate) mod remember;
@@ -25,7 +28,7 @@ pub(crate) mod seam;
 pub(crate) mod stats;
 pub(crate) mod stubs;
 
-use crate::{Cli, Cmd, OpenError};
+use crate::{Cli, Cmd, OpenError, OpenMode};
 use clap::error::ErrorKind;
 use output::{EXIT_FAILURE, EXIT_INVALID, Format};
 use serde_json::Value;
@@ -41,6 +44,8 @@ pub(crate) trait ToolArgs {
     /// Whether the subcommand writes: then the bounded checkpoint runs after its
     /// acknowledgement ([`compact::after_ack`], KER-09).
     const WRITES: bool = false;
+    /// Whether startup inspects an existing project or prepares it for service.
+    const OPEN_MODE: OpenMode = OpenMode::Service;
     /// Whether any argument was given (then `--stdin-json` is refused).
     fn any_given(&self) -> bool;
     /// The raw request as one JSON object. A missing required argument or a structured flag
@@ -111,10 +116,10 @@ fn load_policy(path: Option<&std::path::Path>) -> Result<kaban_policy::Policy, E
 /// Open the service for a subcommand ([`crate::open_api`]), reporting a failure with its
 /// outer message (RM-1) and choosing its exit code: a refused configuration or environment is
 /// 4, a store or key failure 5.
-fn open_or_exit(cli: Cli, policy: kaban_policy::Policy) -> Result<kaban_api::KabanApi, ExitCode> {
-    let db = cli.db.clone();
-    crate::open_api(cli, policy).map_err(|e| {
-        e.report(&db);
+fn open_service_for(cli: Cli, mode: OpenMode) -> Result<kaban_api::KabanApi, ExitCode> {
+    let policy = load_policy(cli.policy.as_deref())?;
+    crate::open_api(cli, policy, mode).map_err(|e| {
+        e.report();
         ExitCode::from(match e {
             OpenError::Config(_) | OpenError::Other(_) => EXIT_INVALID,
             OpenError::Rejected(_) => output::EXIT_REJECTED,
@@ -136,8 +141,7 @@ fn keys_dir() -> Result<std::path::PathBuf, ExitCode> {
 
 /// Load the policy, then open the service (the order the messages are most useful in).
 fn open_service(cli: Cli) -> Result<kaban_api::KabanApi, ExitCode> {
-    let policy = load_policy(cli.policy.as_deref())?;
-    open_or_exit(cli, policy)
+    open_service_for(cli, OpenMode::Service)
 }
 
 /// Run the parsed command line to completion and return the process exit code. Nothing here
@@ -178,7 +182,7 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                 let engine = match crate::load_engine() {
                     Ok(engine) => engine,
                     Err(error) => {
-                        error.report(&cli.db);
+                        error.report();
                         return ExitCode::from(EXIT_INVALID);
                     }
                 };
@@ -191,36 +195,17 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                     cg.as_ref(),
                 );
             }
-            // the code-graph bench (stage1-plan §18, CG7.3) lives behind the `bench` feature
             // the spec 11 benches (T6 registers all eight; each owning task fills its own)
             match &cg {
                 Some(crate::BenchCg::Catalog(args)) => return crate::bench::catalog::run(args),
                 Some(crate::BenchCg::Crash(args)) => return crate::bench::crash::run(args),
-                Some(crate::BenchCg::Text) => return crate::bench::text::run(),
+                Some(crate::BenchCg::Text(args)) => return crate::bench::text::run(args),
                 Some(crate::BenchCg::Graph(args)) => return crate::bench::graph::run(args),
-                Some(crate::BenchCg::Rollup) => return crate::bench::rollup::run(),
-                Some(crate::BenchCg::Query) => return crate::bench::query::run(),
-                Some(crate::BenchCg::Code) => return crate::bench::code::run(),
-                Some(crate::BenchCg::Git) => return crate::bench::git::run(),
+                Some(crate::BenchCg::Rollup(args)) => return crate::bench::rollup::run(args),
+                Some(crate::BenchCg::Query(args)) => return crate::bench::query::run(args),
+                Some(crate::BenchCg::Code(args)) => return crate::bench::code::run(args),
+                Some(crate::BenchCg::Git(args)) => return crate::bench::git::run(args),
                 _ => {}
-            }
-            if let Some(cg) = cg {
-                #[cfg(feature = "bench")]
-                {
-                    return crate::bench::cg::dispatch(
-                        &cli.db,
-                        &keys,
-                        &cli.actor_id,
-                        policy,
-                        cg,
-                        format,
-                    );
-                }
-                #[cfg(not(feature = "bench"))]
-                {
-                    let _ = cg;
-                    return stubs::not_available("bench cg", "feature bench");
-                }
             }
             finish(
                 crate::bench::run(
@@ -251,6 +236,7 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
         },
         Cmd::Remember(flags) => run_tool_command(cli, format, flags, remember::run),
         Cmd::Recall(flags) => run_tool_command(cli, format, flags, recall::run),
+        Cmd::Query(flags) => run_tool_command(cli, format, flags, query::run),
         Cmd::Stats(flags) => run_tool_command(cli, format, flags, stats::run),
         Cmd::Forget(flags) => run_tool_command(cli, format, flags, forget::run),
         Cmd::Serve { http: true } => stubs::not_available("serve --http", "M7"),
@@ -261,7 +247,6 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
                     workspace = %api.workspace(),
                     "kaban ready"
                 );
-                crate::codegraph::announce();
                 finish(
                     tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
@@ -293,6 +278,8 @@ pub(crate) fn run(mut cli: Cli) -> ExitCode {
         // every hook path exits 0 (M4-8); the module owns the open, the watchdog and the body
         Cmd::Hook { event, host } => hook::run(cli, event, host),
         Cmd::Reindex(flags) => reindex::run(cli, &flags, format),
+        #[cfg(feature = "ingest")]
+        Cmd::GitIndex(flags) => git_index::run(cli, &flags, format),
         // E1.3: the registry runs through the tool seam like every tool subcommand
         Cmd::Ontology { cmd } => match open_service(cli) {
             Ok(api) => compact::after_ack(&api, ontology::run(&api, cmd, format)),
@@ -355,7 +342,7 @@ fn run_tool_command<A: ToolArgs>(
             Err(code) => return code,
         }
     };
-    match open_service(cli) {
+    match open_service_for(cli, A::OPEN_MODE) {
         Ok(api) if A::WRITES => compact::after_ack(&api, run(&api, raw, format)),
         Ok(api) => run(&api, raw, format),
         Err(code) => code,

@@ -50,6 +50,28 @@ impl std::error::Error for BackendSource {}
 #[derive(Error)]
 #[non_exhaustive] // later milestones add variants (migrations, leases, governance); match with a fallback arm
 pub enum StoreError {
+    /// A query construct cannot be executed. Diagnostics contain no statement text or values.
+    #[error("query refused ({construct}): {reason}")]
+    QueryRefused {
+        /// Name of the refused construct.
+        construct: String,
+        /// Reason for refusing it.
+        reason: String,
+    },
+    /// A resource bound of the query was exceeded.
+    #[error("query limit {limit} exceeded ({value})")]
+    QueryLimit {
+        /// Name of the limit.
+        limit: &'static str,
+        /// Measured or requested value.
+        value: u64,
+    },
+    /// The body is stored in a cold extent and the cold tier is unavailable.
+    #[error("cold_tier_absent")]
+    ColdTierAbsent,
+    /// The aggregate exceeds its declared numeric range.
+    #[error("rollup numeric overflow")]
+    RollupOverflow,
     /// The node kind (label) is not registered in the schema. The text is the fixed class
     /// (RW3-6); the payload is the name looked up, kept for the callers that match on it and
     /// rendered by neither `Display` nor `Debug`.
@@ -193,12 +215,6 @@ pub enum StoreError {
         "the database is held for exclusive maintenance by another kaban process; retry once it is released"
     )]
     ExclusiveMaintenance,
-    /// A snapshot read named a commit other than the attached snapshot's, or nothing is
-    /// attached (CG-JOIN v1 §7 `snapshot_symbols`; engine E2.6); or an admitted handle was
-    /// presented for a file that no longer has the generation it was admitted at, so nothing
-    /// was attached (spec 05 SS-25). The text is the fixed class: no commit, no path.
-    #[error("snapshot_mismatch")]
-    SnapshotMismatch,
     /// A lifecycle transition the spec does not allow (core-spec §4).
     #[error(transparent)]
     InvalidTransition(#[from] crate::lifecycle::InvalidTransition),
@@ -248,6 +264,10 @@ pub enum StoreError {
     /// is not echoed.
     #[error("edge_set_refused")]
     EdgeSetRefused,
+    /// A code import or code fact refused by its fixed class (spec 11 T16: `foreign_repository`,
+    /// `unresolved_endpoint`, `parent_changed`, ...); nothing is written. Keys are not echoed.
+    #[error("code_refused: {0}")]
+    CodeRefused(&'static str),
     /// A fixed-point input is out of range (EN-F12a: a value above 10000); nothing is written.
     #[error(transparent)]
     Fixed(#[from] crate::FixedError),
@@ -259,6 +279,18 @@ impl std::fmt::Debug for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownKind(_) => f.write_str("UnknownKind(<name withheld>)"),
+            Self::QueryLimit { limit, value } => f
+                .debug_struct("QueryLimit")
+                .field("limit", limit)
+                .field("value", value)
+                .finish(),
+            Self::QueryRefused { construct, reason } => f
+                .debug_struct("QueryRefused")
+                .field("construct", construct)
+                .field("reason", reason)
+                .finish(),
+            Self::RollupOverflow => f.write_str("RollupOverflow"),
+            Self::ColdTierAbsent => f.write_str("ColdTierAbsent"),
             Self::UnknownRel(_) => f.write_str("UnknownRel(<name withheld>)"),
             Self::InvalidName(name, why) => {
                 f.debug_tuple("InvalidName").field(name).field(why).finish()
@@ -312,7 +344,6 @@ impl std::fmt::Debug for StoreError {
             }
             Self::SharedOpenUnsupported => f.write_str("SharedOpenUnsupported"),
             Self::ExclusiveMaintenance => f.write_str("ExclusiveMaintenance"),
-            Self::SnapshotMismatch => f.write_str("SnapshotMismatch"),
             Self::InvalidTransition(e) => f.debug_tuple("InvalidTransition").field(e).finish(),
             Self::InvalidId(e) => f.debug_tuple("InvalidId").field(e).finish(),
             Self::LeaseLost { name, fence } => f
@@ -332,6 +363,7 @@ impl std::fmt::Debug for StoreError {
             }
             Self::Ontology(e) => f.debug_tuple("Ontology").field(e).finish(),
             Self::EdgeSetRefused => f.write_str("EdgeSetRefused"),
+            Self::CodeRefused(class) => f.debug_tuple("CodeRefused").field(class).finish(),
             Self::Fixed(e) => f.debug_tuple("Fixed").field(e).finish(),
         }
     }

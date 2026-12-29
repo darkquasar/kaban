@@ -51,16 +51,18 @@ impl KabanApi {
         let target = self.gate_selector(TOOL, &req.target, &mut red)?;
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
-        let resolved = self.resolve_current()?;
+        ranking::check_limit(req.limit)?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let targets = selection.into_rows();
         let forms: Vec<TestsTarget> = targets
             .iter()
-            .map(|t| match (&t.kind, t.file_id) {
-                (NodeKind::File, Some(file)) => TestsTarget::File(file),
-                _ => TestsTarget::Symbol(t.id),
+            .map(|t| match (&t.kind, &t.file_id) {
+                (NodeKind::File, Some(file)) => TestsTarget::File(file.clone()),
+                _ => TestsTarget::Symbol(t.id.clone()),
             })
             .collect();
         // a tier is complete over every target before the next tier starts: with two targets,
@@ -69,14 +71,14 @@ impl KabanApi {
         let mut seen = BTreeSet::new();
         let mut direct = Vec::new();
         for form in &forms {
-            let links = reader.tests_for(*form).map_err(CodeError::from)?;
+            let links = reader.tests_for(form).map_err(CodeError::from)?;
             direct.extend(project(links, &mut seen, req.include_snippets));
         }
         let mut via = Vec::new();
         for form in &forms {
             if let TestsTarget::Symbol(id) = form {
                 let links = reader
-                    .tests_via(*id, VIA_INTERMEDIATES)
+                    .tests_via(id, VIA_INTERMEDIATES)
                     .map_err(CodeError::from)?;
                 via.extend(project(links, &mut seen, req.include_snippets));
             }
@@ -145,29 +147,14 @@ fn project(
         .collect()
 }
 
-/// The words of a symbol name the textual tier matches on: split at `_` and at a lower-to-upper
-/// case change (`ingest_finish` -> `ingest`, `finish`; `FromFullName` -> `from`, `full`,
-/// `name`), lowercased, words shorter than [`TEXTUAL_MIN_WORD`] dropped; empty when nothing
-/// qualifies (the tier then answers nothing).
+/// The textual tier uses the shared identifier parts, lowercased, whose length reaches
+/// [`TEXTUAL_MIN_WORD`].
 fn name_words(name: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut prev_lower = false;
-    for c in name.chars() {
-        let boundary = c == '_' || !c.is_alphanumeric() || (c.is_uppercase() && prev_lower);
-        if boundary && !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-        }
-        if c.is_alphanumeric() {
-            word.extend(c.to_lowercase());
-        }
-        prev_lower = c.is_lowercase() || c.is_ascii_digit();
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words.retain(|w| w.chars().count() >= TEXTUAL_MIN_WORD);
-    words
+    kaban_core::ident::split_terms(name)
+        .into_iter()
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= TEXTUAL_MIN_WORD)
+        .collect()
 }
 
 #[cfg(test)]
@@ -183,6 +170,7 @@ mod tests {
             ["admit", "inherited", "fds"]
         );
         assert_eq!(name_words("a_of_b"), Vec::<String>::new());
-        assert_eq!(name_words("HTTPServer2"), ["httpserver2"]);
+        assert_eq!(name_words("ÜberHTTP2Adapter"), ["über", "http2", "adapter"]);
+        assert_eq!(name_words("HTTPServer2"), ["http", "server2"]);
     }
 }

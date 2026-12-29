@@ -515,7 +515,7 @@ impl Run {
 
     /// This run written as a layer over the chain of `parent`: its rows as they are, its
     /// removals as barriers over the chain.
-    fn seal(&self, parent: &View<'_>) -> Vec<u8> {
+    fn seal(&self, parent: &View<'_>, budget: &QueryBudget) -> Result<Vec<u8>, GraphError> {
         let rows = |side: &[SedEdge]| side.iter().map(|e| (e.key, e.kind, e.attr)).collect();
         let own = Sections {
             nodes: self.nodes.iter().map(|n| (n.id, n.kind)).collect(),
@@ -527,7 +527,7 @@ impl Run {
                 .map(|f| (f.key, f.kind, self.payload(f)))
                 .collect(),
         };
-        seal_over(parent, &self.removed, own)
+        seal_over(parent, &self.removed, own, budget)
     }
 
     /// The merge weight the weight-tier rule compares.
@@ -744,11 +744,12 @@ impl PreparedSediment {
     /// The merge of the sealed runs and the leftover run list are reserved on `budget`,
     /// metered and cancellable; the merge's charge is released when this returns. The layer
     /// bytes and the section rows copied into them are writer memory, unbudgeted like
-    /// [`crate::seal`].
+    /// [`crate::seal`], but writing them (the removals' tombstones included) is polled.
     ///
     /// # Errors
     /// [`GraphError::BudgetExceeded`] when `budget` refuses a reservation, already refuses at
-    /// entry or is cancelled or past its deadline while merging; nothing stays charged.
+    /// entry or is cancelled or past its deadline while merging or writing; nothing stays
+    /// charged.
     pub fn seal(
         &self,
         parent: &View<'_>,
@@ -760,9 +761,9 @@ impl PreparedSediment {
         let next = self.runs.get(count).map_or(self.batches, |r| r.span.start);
         let through = upto.min(next);
         let layer = match &self.runs[..count] {
-            [] => seal_over(parent, &[], Sections::default()),
-            [one] => one.seal(parent),
-            many => Run::merge(many, budget)?.seal(parent),
+            [] => seal_over(parent, &[], Sections::default(), budget)?,
+            [one] => one.seal(parent, budget)?,
+            many => Run::merge(many, budget)?.seal(parent, budget)?,
         };
         let mut charge = Charge::new(budget)?;
         let mut rest: Vec<Arc<Run>> = charge.vec(self.runs.len() - count)?;

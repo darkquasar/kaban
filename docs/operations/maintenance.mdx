@@ -25,9 +25,10 @@ refusal text ("no upgrade path exists; create a fresh project and re-ingest") an
 exits `0`, leaving the files unchanged. This is not a forensic promise of zero
 writes to a database that opens.
 
-`stats` reports counters, policy information, and the producers with their budgets. It
-uses the normal service open path, so do not substitute it for diagnostic opening
-when investigating an absent or older database.
+`stats` reports counters, policy information, and the producers with their budgets.
+On an existing project it reads the canonical counts even if the text projection
+is stale or the index container is missing. A missing container adds
+`"index_container": "missing"` to the report. On first use, `stats` creates the project.
 
 ## Full-text maintenance
 
@@ -47,6 +48,44 @@ re-ingestion.
 `doctor --vacuum` is a separate, explicit database rewrite to reclaim free pages.
 Schedule it with enough free disk and a backup; do not treat it as a guaranteed
 secure erase of storage media or external copies.
+
+## Compaction and code layers
+
+```bash
+kaban compact
+```
+
+`compact` seals, folds and reclaims the catalog by its policy, then vacuums and
+checkpoints, and prints one JSON report. Retention runs in the same pass when the
+database's code was imported from the repository `kaban` runs in. A code layer whose
+commit a branch, tag or worktree of that repository points at is kept; of the others,
+the `catalog.view_retention` (default 200) most recently used stay and the older ones
+are marked `needs_reimport` and listed in `views_retired`. When `kaban` runs outside a
+git repository, the repository's refs cannot be read, the database holds no code, or
+its code came from another repository, the pass skips retention rather than treating
+every layer as unprotected, and `retention_skipped` says why; it is `null` when
+retention ran.
+
+A code import (`kaban-index index --db`) runs under its own upper limit,
+`catalog.code_import_deadline_ms` (default 300000, five minutes), not the 30-second
+`catalog.maintenance_deadline_ms` that bounds the other maintenance work. Before the
+import starts, `kaban-index` prints one line on stderr with the repository, the short
+commit, the file and symbol counts and that limit. An import that runs past it imports
+nothing and its error names the key; raise it for a larger repository:
+
+```yaml
+catalog:
+  code_import_deadline_ms: 900000
+```
+
+A purge (`kaban forget --mode purge`) also removes the record from every code layer
+that holds it, and compaction never brings it back.
+
+The catalog container `kaban.kbx` beside the database is derived. When it is missing,
+the next open rebuilds it from the database: memory results are unchanged, but the
+code layers cannot be rebuilt from rows, so each is marked `needs_reimport`.
+`doctor` lists them on its `catalog_verify` row; run `kaban-index index --db` again
+on those commits to restore them.
 
 ## Re-ingestion
 
@@ -87,8 +126,8 @@ procedure, not a live copy of just `kaban.db`:
    that quiescent state. Uncheckpointed committed data can be in the WAL. Do not
    delete sidecars to make a backup look simpler.
 3. Preserve the matching `KABAN_HOME/keys/<db-id>.key`, policy, engine config, and
-   relevant repository data. Preserve code-graph snapshots and `codegraph.key`
-   too if you need that separate index. Keep permissions restrictive and use a
+   relevant repository data. Preserve `kaban.kbx` (and `kaban.kbx.alloc`) too:
+   without it the code layers need a re-import. Keep permissions restrictive and use a
    protected/encrypted backup destination.
 4. Restore into an isolated location while clients are stopped. Restore the
    matching keys and use explicit paths; do not overwrite the only surviving

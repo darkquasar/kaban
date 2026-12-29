@@ -6,7 +6,7 @@ use crate::code::{
     CodeContextRequest, CodeContextResponse, CodeDefinitionRequest, CodeDefinitionResponse,
     CodeImplementersRequest, CodeIndexResponse, CodeListResponse, CodeMembersRequest,
     CodeNeighboursRequest, CodeNeighboursResponse, CodeReferencesRequest, CodeReferencesResponse,
-    CodeTestsForRequest, CodeTestsForResponse,
+    CodeTestsForRequest, CodeTestsForResponse, HistoryRequest, HistoryResponse,
 };
 use kaban_codegraph::SCIP_KIND_NAMES;
 
@@ -26,7 +26,7 @@ pub const ISOLATION_VALUES: &[&str] = &["namespaces", "container", "none"];
 pub const KIND_VALUES: &[&str] = &["symbol", "local", "file"];
 
 /// `label` of a `CodeNode` and of a selector (stage1-spec §6.1): the SCIP kind names plus
-/// `File`, pinned in `kaban_codegraph::schema` (CG7.1 default 5).
+/// `File`, pinned in `kaban_core` (CG7.1 default 5).
 pub const LABEL_VALUES: &[&str] = SCIP_KIND_NAMES;
 
 /// `language` of a `CodeNode` and `languages[]` of the `kaban://code-index` body (stage1-spec
@@ -396,7 +396,42 @@ pub(super) const ROWS: &[ControlEntry] = &[
         "last_change.commit",
         SNAPSHOT_COMMIT,
     ),
+    // spec 11 T19 `intro` and `blame`: the selector's `label` on the way in, the snapshot and
+    // each row's commit (40 hex, RU3-8 allowance) on the way out; the subject stays content
+    entry(
+        "intro",
+        Direction::Request,
+        "target.label",
+        Shape::Enum(LABEL_VALUES),
+    ),
+    entry(
+        "blame",
+        Direction::Request,
+        "target.label",
+        Shape::Enum(LABEL_VALUES),
+    ),
+    HISTORY_SNAPSHOT_INTRO[0],
+    HISTORY_SNAPSHOT_INTRO[1],
+    HISTORY_SNAPSHOT_INTRO[2],
+    HISTORY_SNAPSHOT_BLAME[0],
+    HISTORY_SNAPSHOT_BLAME[1],
+    HISTORY_SNAPSHOT_BLAME[2],
+    entry(
+        "intro",
+        Direction::Response,
+        "results[].commit",
+        SNAPSHOT_COMMIT,
+    ),
+    entry(
+        "blame",
+        Direction::Response,
+        "results[].commit",
+        SNAPSHOT_COMMIT,
+    ),
 ];
+
+const HISTORY_SNAPSHOT_INTRO: [ControlEntry; 3] = snapshot_rows("intro");
+const HISTORY_SNAPSHOT_BLAME: [ControlEntry; 3] = snapshot_rows("blame");
 
 /// The code-graph tools' entries of [`super::tool_schemas`].
 pub(super) fn schemas() -> Vec<ToolSchemas> {
@@ -414,5 +449,8 @@ pub(super) fn schemas() -> Vec<ToolSchemas> {
         super::schemas::<Empty, CodeIndexResponse>("code_index"),
         // code graph CG9.1
         super::schemas::<CodeContextRequest, CodeContextResponse>("code_context"),
+        // spec 11 T19
+        super::schemas::<HistoryRequest, HistoryResponse>("intro"),
+        super::schemas::<HistoryRequest, HistoryResponse>("blame"),
     ]
 }

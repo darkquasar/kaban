@@ -7,7 +7,7 @@
 
 use kaban_core::{Actor, IngestStore, NewNode, Op, WorkspaceId, WriteBatch, WriteCtx};
 use kaban_ingest::{documents_resource, index_status};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
 

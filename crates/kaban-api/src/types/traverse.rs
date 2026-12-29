@@ -18,7 +18,8 @@ pub struct TraverseRequest {
     /// Which edges to follow: `out`, `in` or `both` (default both). A closed set: any other
     /// value is refused.
     pub direction: Option<TraverseDirection>,
-    /// 1..4 (default 1)
+    /// Hops from the starts (default 1); 0, or above the server's maximum (shipped ceiling 4),
+    /// is refused.
     pub max_depth: Option<u8>,
     /// Keep only these node kinds. A kind the loaded ontology does not declare is refused
     /// (`unknown_kind`), as is an undeclared relationship type in `rels` (`unknown_rel`).
@@ -30,7 +31,9 @@ pub struct TraverseRequest {
     /// every edge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_filter: Option<EdgeFilter>,
-    /// Max nodes (default 100, max 500).
+    /// The most nodes returned, the starts among them (shipped default 50, ceiling 1500; a
+    /// server may configure lower); above the server's maximum, or 0, is refused. A cut sets
+    /// `truncated`.
     pub limit: Option<usize>,
     /// Workspace to traverse (default: the server's bound workspace; `"*"` for all).
     pub workspace_id: Option<String>,
@@ -63,4 +66,6 @@ pub struct TraverseResponse {
     pub nodes: Vec<Card>,
     /// Edges among the returned nodes.
     pub edges: Vec<EdgeCard>,
+    /// The node limit left reached nodes out: the lowest row ids of the cut depth are kept.
+    pub truncated: bool,
 }

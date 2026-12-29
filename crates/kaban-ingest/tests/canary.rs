@@ -140,7 +140,7 @@ use kaban_ingest::{
     gate_document, gate_path, stream_text,
 };
 use kaban_policy::AuditSigner;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;

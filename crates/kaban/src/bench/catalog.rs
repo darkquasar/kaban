@@ -108,7 +108,7 @@ mod writers {
     use anyhow::{Context, Result, bail};
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::{Actor, MemoryStore, NewNode, RememberOutcome, WorkspaceId, WriteCtx};
-    use kaban_store_sqlite::{SqliteStore, WorkKind, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, WorkKind, catalog_testing};
     use serde_json::{Value, json};
 
     use super::Args;
@@ -364,7 +364,7 @@ mod memory {
     use anyhow::{Context, Result};
     use kaban_core::query_budget::QueryBudget;
     use kaban_index_graph::{Base, Layer, PreparedSediment, Records, View, build_base, fold, seal};
-    use kaban_store_sqlite::{SqliteStore, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, catalog_testing};
     use serde_json::json;
 
     use super::Op;
@@ -398,10 +398,10 @@ mod memory {
     type Ran = (u64, usize, f64);
 
     /// `op`'s run from just after a peak reset.
-    fn timed(op: impl FnOnce() -> Vec<u8>) -> Result<Ran> {
+    fn timed(op: impl FnOnce() -> Result<Vec<u8>>) -> Result<Ran> {
         let before = reset_peak()?;
         let started = Instant::now();
-        let output = op().len();
+        let output = op()?.len();
         Ok((before, output, started.elapsed().as_secs_f64() * 1e3))
     }
 
@@ -412,13 +412,17 @@ mod memory {
         let empty = PreparedSediment::empty();
         let store = SqliteStore::open(&dir.join("kaban.db"), &dir.join("keys"))?;
         let _observed = catalog_testing::install_edge_sediment_class(&store);
-        let base_id = catalog_testing::append_and_publish(&store, &build_base(&base, n))?;
+        let base_id = catalog_testing::append_and_publish(&store, &build_base(&base, n, &budget)?)?;
         drop(base);
         let layer_bytes = {
             let pin = catalog_testing::pin(&store, &budget)?;
             let bytes = pin.view().bytes(base_id)?.context("the base extent")?;
             let base = Base::open(bytes, &budget)?;
-            seal(&View::new(Some(&base), &[], &empty, &budget)?, &layer)
+            seal(
+                &View::new(Some(&base), &[], &empty, &budget)?,
+                &layer,
+                &budget,
+            )?
         };
         drop(layer);
         let layer_id = catalog_testing::append_and_publish(&store, &layer_bytes)?;
@@ -431,7 +435,7 @@ mod memory {
             &budget,
         )?];
         let chain = View::new(Some(&base), &layers, &empty, &budget)?;
-        timed(|| fold(&chain, &[]))
+        timed(|| Ok(fold(&chain, &[], None)?))
     }
 
     /// The child: generate the layer, run `op` once, print one JSON line with the peak.
@@ -441,10 +445,10 @@ mod memory {
         let budget = QueryBudget::new(u64::MAX, None);
         let empty = PreparedSediment::empty();
         let (rss_before, output, elapsed_ms) = match op {
-            Op::BuildBase => timed(|| build_base(&records, n))?,
+            Op::BuildBase => timed(|| Ok(build_base(&records, n, &budget)?))?,
             Op::Seal => {
                 let parent = View::new(None, &[], &empty, &budget)?;
-                timed(|| seal(&parent, &records))?
+                timed(|| Ok(seal(&parent, &records, &budget)?))?
             }
             Op::Fold => {
                 let dir = std::env::temp_dir().join(format!("kaban-memory-{}", std::process::id()));

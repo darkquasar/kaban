@@ -778,29 +778,6 @@ pub const RUST_INTERNAL: TrustedInternal = TrustedInternal(&[
     ("CARGO_PROFILE_TEST_DEBUG", "0"),
 ]);
 
-/// The constants of the pinned git's metadata queries (U2 RU2-4; `identity_cli::git`): no
-/// system and no global configuration (the repository's own configuration is still read, with
-/// every execution-capable key overridden on the command line), no optional locks, no terminal
-/// prompt. `GIT_*` names can only enter through a runner's trusted-internal list (RV-1).
-pub const GIT_QUERY_INTERNAL: TrustedInternal = TrustedInternal(&[
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_OPTIONAL_LOCKS", "0"),
-    ("GIT_TERMINAL_PROMPT", "0"),
-]);
-
-/// The whole environment of one metadata query through the pinned git: [`GIT_QUERY_INTERNAL`]
-/// and `LC_ALL=C`; neither the caller's `PATH` nor `HOME` (git finds no user configuration and
-/// no helper through them).
-///
-/// # Errors
-/// [`ProcessError::Env`] from the allowlist (unreachable with these constant names).
-pub fn git_query_env() -> Result<EnvAllowlist, ProcessError> {
-    let mut env = EnvAllowlist::with_trusted(GIT_QUERY_INTERNAL);
-    env.insert("LC_ALL", "C")?;
-    Ok(env)
-}
-
 /// The S5.3 environment table for `lang`: `PATH` = `tool_dirs` joined (the pinned tool path,
 /// never the caller's), `HOME`, `TMPDIR`, `LANG=C.UTF-8`, `LC_ALL=C`, `CARGO_HOME`, then the
 /// language block: Go `GOCACHE` (scratch build cache), `GOMODCACHE` (the admitted module cache

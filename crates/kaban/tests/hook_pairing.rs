@@ -10,7 +10,7 @@ mod hook_common;
 
 use hook_common::{HookScratch, fixture, hook, session_rows, set};
 use kaban_core::{MemoryStore, NodeId};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 
 const SESSION: &str = "sess-claude-0003";

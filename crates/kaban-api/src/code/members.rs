@@ -45,6 +45,7 @@ impl KabanApi {
         }
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         if labels
             .iter()
             .any(|l| !SCIP_KIND_NAMES.contains(&l.as_str()))
@@ -52,7 +53,8 @@ impl KabanApi {
             return Err(ApiError::Invalid(LABELS_INVALID.to_owned()));
         }
         let inputs = ranking::RankInputs::checked(current_path)?;
-        let resolved = self.resolve_current()?;
+        ranking::check_limit(req.limit)?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let targets = selection.into_rows();
@@ -61,7 +63,7 @@ impl KabanApi {
         // top-level symbols in range order, which the `(distance, path, ref)` ranking would undo
         if let [file] = targets.as_slice()
             && file.kind == NodeKind::File
-            && let Some(file_id) = file.file_id
+            && let Some(file_id) = &file.file_id
         {
             let rows = reader
                 .file_members(file_id, &label_refs)
@@ -85,7 +87,10 @@ impl KabanApi {
         let mut seen = BTreeSet::new();
         let mut rows = Vec::new();
         for t in &targets {
-            for row in reader.members(t.id, &label_refs).map_err(CodeError::from)? {
+            for row in reader
+                .members(&t.id, &label_refs)
+                .map_err(CodeError::from)?
+            {
                 if seen.insert(row.r#ref.clone()) {
                     rows.push(row);
                 }

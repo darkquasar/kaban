@@ -321,16 +321,24 @@ pdf() {
 # M4/M5. Linux owns the complete generic/feature/namespace matrices.
 macos() {
   local selection
-  selection='binary_id(=kaban-core::process) | binary_id(=kaban-codegraph::open) | binary_id(=kaban-codegraph::discover) | binary_id(=kaban-index::writer) | binary_id(=kaban-index::runner) | binary_id(=kaban-index::trust)'
+  selection='binary_id(=kaban-core::process) | binary_id(=kaban-codegraph::open) | binary_id(=kaban-index::writer) | binary_id(=kaban-index::runner) | binary_id(=kaban-index::trust)'
   selection="$selection | (binary_id(=kaban-index::cli) & (test(=cli_index_required_without_isolating_tier_is_exit_8) | test(=rust_required_unavailable_never_runs_native_producer_probes) | test(=trust_revalidated_before_each_spawn) | test(=indexer_replaced_after_admission_is_refused) | test(=checkout_replaced_between_revalidation_and_spawn_is_refused)))"
   selection="$selection | (package(kaban-ingest) & (binary(golden_markdown) | binary(chunk) | binary(golden_pdf)))"
   selection="$selection | (package(kaban) & (binary(walkthrough) | binary(recall_determinism) | binary(code_smoke) | binary(mcp_control) | binary(mcp_scrub) | binary(mcp_docs) | binary(hook_hosts) | binary(hooks_roundtrip)))"
+  selection="$selection | binary_id(=kaban-storage-engine::rollup) | binary_id(=kaban-storage-engine::declared_label) | binary_id(=kaban-api::ontology_load) | binary_id(=kaban-api::traverse_bounds)"
+  selection="$selection | binary_id(=kaban-storage-engine::query_surface) | binary_id(=kaban-storage-engine::query_guard) | binary_id(=kaban-storage-engine::query_plan) | binary_id(=kaban-storage-engine::query_s1) | binary_id(=kaban::query_tool)"
+  selection="$selection | binary_id(=kaban-index::code_layers) | binary_id(=kaban::no_cg_db) | binary_id(=kaban::visible_at_commit) | binary_id(=kaban::kbx_rebuild) | binary_id(=kaban-storage-engine::code_purge)"
+  selection="$selection | (binary_id(=kaban-core) & test(/^git::/))"
   step rust_runner "${CARGO:-cargo}" nextest run --locked \
     -p kaban-core -p kaban-codegraph -p kaban-index -p kaban-ingest -p kaban \
-    --test process --test open --test discover --test writer --test runner --test trust --test cli \
+    -p kaban-storage-engine -p kaban-api \
+    --test process --test open --test writer --test runner --test trust --test cli \
     --test golden_markdown --test chunk --test golden_pdf --test walkthrough \
     --test recall_determinism --test code_smoke --test mcp_control --test mcp_scrub --test mcp_docs \
     --test hook_hosts --test hooks_roundtrip \
+    --test rollup --test declared_label --test ontology_load --test traverse_bounds \
+    --test query_surface --test query_guard --test query_plan --test query_s1 --test query_tool \
+    --test code_layers --test no_cg_db --test visible_at_commit --test kbx_rebuild --test code_purge --lib \
     --features kaban-ingest/pdf,kaban-ingest/md-splitter \
     -E "$selection" -j 1 --no-fail-fast --success-output immediate
   if [ "${KABAN_MACOS_PRODUCER_QUALIFY:-0}" = 1 ]; then
@@ -428,7 +436,7 @@ quality() {
   step "${CARGO:-cargo}" deny check
 
   # store-boundary dependency check (engine-spec EN-E10a hygiene, engine-plan E1.0, SO-5):
-  #   no workspace member other than kaban-store-sqlite, kaban-codegraph and kaban-vtab (spec 11
+  #   no workspace member other than kaban-storage-engine, kaban-codegraph and kaban-vtab (spec 11
   #   QRY-07) declares a normal `rusqlite` dependency, counting optional entries behind any feature
   #   and `[target.'cfg(...)'.dependencies]` entries for any platform (dev-only is fine). The inverse
   #   normal tree of rusqlite under kaban-api is empty (today) or names kaban-codegraph as the only
@@ -439,12 +447,12 @@ quality() {
     # --no-deps lists only workspace members, each with every declared dependency regardless of
     # features or target; `.name` is the package name, so a renamed rusqlite is still caught
     direct=$(printf '%s' "$meta" | jq -r '.packages[]
-      | select(.name as $n | ["kaban-store-sqlite", "kaban-codegraph", "kaban-vtab"] | index($n) | not)
+      | select(.name as $n | ["kaban-storage-engine", "kaban-codegraph", "kaban-vtab"] | index($n) | not)
       | .name as $pkg | .dependencies[]
       | select(.name == "rusqlite" and .kind == null)
       | "\($pkg) -> rusqlite (normal\(if .optional then ", optional" else "" end)\(if .target then ", target \(.target)" else "" end))"') || return 1
     if [ -n "$direct" ]; then
-      echo "FAILED: normal rusqlite dependency outside kaban-store-sqlite, kaban-codegraph, kaban-vtab:" >&2
+      echo "FAILED: normal rusqlite dependency outside kaban-storage-engine, kaban-codegraph, kaban-vtab:" >&2
       echo "$direct" >&2
       return 1
     fi
@@ -473,13 +481,13 @@ quality() {
       return 1
     }
     all_parents=$(printf '%s\n' "$tree" | awk '/^1[^0-9]/ { sub(/^1/, ""); print $1 }' | sort -u)
-    unexpected=$(printf '%s\n' "$all_parents" | grep -vxE 'kaban-store-sqlite|kaban-codegraph|kaban-vtab' || true)
+    unexpected=$(printf '%s\n' "$all_parents" | grep -vxE 'kaban-storage-engine|kaban-codegraph|kaban-vtab' || true)
     if [ -n "$unexpected" ]; then
-      echo "FAILED: rusqlite has a direct parent outside kaban-store-sqlite, kaban-codegraph, kaban-vtab:" >&2
+      echo "FAILED: rusqlite has a direct parent outside kaban-storage-engine, kaban-codegraph, kaban-vtab:" >&2
       echo "$unexpected" >&2
       return 1
     fi
-    echo "store boundary: no normal rusqlite outside kaban-store-sqlite, kaban-codegraph, kaban-vtab; kaban-api inverse tree parents: ${parents:-none}; workspace rusqlite parents: $(printf '%s' "$all_parents" | tr '\n' ' ')"
+    echo "store boundary: no normal rusqlite outside kaban-storage-engine, kaban-codegraph, kaban-vtab; kaban-api inverse tree parents: ${parents:-none}; workspace rusqlite parents: $(printf '%s' "$all_parents" | tr '\n' ' ')"
   }
   if command -v jq >/dev/null 2>&1; then
     step store_boundary_deps
@@ -639,10 +647,10 @@ musl() {
   step build_artifacts musl "$target/release" 'kaban kaban-index' build --release --target "$target" -p kaban -p kaban-index
   size_index=$(artifact_size musl kaban-index) || return $?
   size_kaban=$(artifact_size musl kaban) || return $?
-  echo "size: kaban-index (musl ${target}) ${size_index} (gate: < 12000000, G1-N4)"
+  echo "size: kaban-index (musl ${target}) ${size_index} (gate: < 14500000, G1-N4)"
   echo "size: kaban (musl ${target}) ${size_kaban} (informational; N1 is the default gnu gate)"
-  if [ "$size_index" -ge 12000000 ]; then
-    echo "N4 MISS (reported, OWN-13; budget set by owner decision 2026-11-04): kaban-index musl size ${size_index} >= 12000000 (G1-N4)" >&2
+  if [ "$size_index" -ge 14500000 ]; then
+    echo "N4 MISS (reported, OWN-13; budget set by owner decision 2026-12-29): kaban-index musl size ${size_index} >= 14500000 (G1-N4)" >&2
     missing=1
   fi
 }

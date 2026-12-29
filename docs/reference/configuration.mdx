@@ -82,6 +82,16 @@ Reading configuration or reporting budgets does not build an optional index.
 | `index.quota.run_dir_bytes` | 4,294,967,296 bytes | Combined indexer run-directory quota |
 | `index.quota.tmp_bytes` | 536,870,912 bytes | Temporary-directory quota |
 | `index.policy_scan` | `false` | Whether the denylist policy scans the code-graph output; when on, a hit is masked and counted, never a refusal |
+| `traverse.default_limit` | 50 nodes | Nodes a `traverse` returns when the caller sets no `limit`; the starts count |
+| `traverse.max_limit` | 1500 nodes | Largest `traverse` `limit`; a larger one is refused by name (ceiling 1500) |
+| `traverse.max_depth` | 4 hops | Largest `traverse` depth; a deeper one is refused by name (ceiling 4) |
+| `recall.expand_cap` | 1500 nodes | Distinct nodes one graph-expansion statement of a `recall` hop reaches (ceiling 1500) |
+
+A cut sets `truncated` in the result: `traverse` keeps the lowest row ids of the
+depth it cuts, and the expansion cap keeps the lowest row ids it reaches. `recall`'s
+own `limit` (default 10) counts cards; above 1500 it is refused by name, and at most
+300 ranked candidates are ever materialized. These four keys may only lower their
+ceilings; zero or a value above the ceiling is a configuration error.
 
 The **64 MiB L0 allowance is not an allocator cap**: setting it does not reserve,
 limit, or reduce process memory. It was raised from 48 MiB using a prior observed

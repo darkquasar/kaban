@@ -14,7 +14,7 @@ mod coderef;
 pub mod control;
 pub mod enrich;
 mod error;
-mod git;
+use kaban_core::git;
 pub mod hooks;
 mod inventory;
 pub mod ontology;
@@ -23,7 +23,6 @@ pub mod producers;
 mod project;
 mod rescan;
 mod sanitize;
-mod snapshot; // the CG-JOIN v1 §2/§4 adapter: the one `SnapshotAttach` constructor (E2.6)
 mod types;
 
 pub use api::doctor::{DoctorCheck, DoctorContext, DoctorReport};
@@ -33,8 +32,9 @@ pub use code::{
     CodeError, CodeImplementersRequest, CodeIndexResponse, CodeListResponse, CodeMembersRequest,
     CodeNeighboursRequest, CodeNeighboursResponse, CodeNode, CodeRange, CodeReferencesRequest,
     CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse, CoverageIndex,
-    CoverageSummary, CrateCoverage, Edge, Hint, LastChange, ReferenceGroup, ReferenceSite,
-    SnapshotRefWire, SymbolCandidate, SymbolSelector, TargetNote, TestLink, TestTier,
+    CoverageSummary, CrateCoverage, Edge, Hint, HistoryChunk, HistoryRequest, HistoryResponse,
+    HistoryRow, LastChange, ReferenceGroup, ReferenceSite, SnapshotRefWire, SymbolCandidate,
+    SymbolSelector, TargetNote, TestLink, TestTier,
 };
 pub use coderef::coderefs_from_serena;
 pub use enrich::{EnrichBudget, Enricher, Enrichment, FollowUp, FollowUpTool, NoopEnricher};

@@ -215,16 +215,9 @@ fn writer_gate_precedes_parse() {
         "no admitted value carries the canary"
     );
 
-    // derivation and publication: the grammar runs now, over admitted values only
+    // derivation: the grammar runs now, over admitted values only
     let rows = kaban_index::writer::Rows::derive(&admitted, None, &policy);
-    let dir = common::Scratch::new();
-    let path = kaban_index::writer::publish(
-        dir.path(),
-        &rows,
-        &common::meta(&common::commit(0x2a)),
-        &policy,
-    )
-    .expect("publishes");
+    let meta = rows.meta_rows(&common::meta(&common::commit(0x2a)), &policy);
     let seen = recorder.inputs();
     assert!(
         !seen.is_empty(),
@@ -237,12 +230,9 @@ fn writer_gate_precedes_parse() {
     for s in &seen {
         assert!(!s.contains(CANARY), "the parser hook saw an ungated value");
     }
-    let file_bytes = std::fs::read(&path).expect("read snapshot");
     assert!(
-        !file_bytes
-            .windows(CANARY.len())
-            .any(|w| w == CANARY.as_bytes()),
-        "the canary is on no byte of the snapshot"
+        !format!("{rows:?}{meta:?}").contains(CANARY),
+        "the canary is in no derived row"
     );
     assert_eq!(
         rows.symbols().iter().filter(|r| r.name == "Conn").count(),

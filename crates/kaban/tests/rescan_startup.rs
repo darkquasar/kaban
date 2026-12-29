@@ -10,7 +10,7 @@ mod common;
 
 use common::{Scratch, Server};
 use kaban_core::{Actor, IndexMeta, IngestStore, MemoryStore, NewNode, WorkspaceId, WriteCtx};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

@@ -13,7 +13,7 @@ use kaban_api::{
 use kaban_core::ActorId;
 use kaban_core::{MemoryStore, WorkspaceId};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 fn api_bound_to(store: &Arc<SqliteStore>, workspace: &str) -> KabanApi {
@@ -360,7 +360,7 @@ fn an_inline_remember_link_cannot_supersede_a_node_in_another_workspace() {
 
 /// Rows written before workspaces existed (NULL) belong to `default`. Since schema version 2
 /// `node.workspace_id` is `NOT NULL` (F17) and migration 0002 moves legacy NULL rows to
-/// `default`; the regression lives in `kaban-store-sqlite/tests/migrate.rs`
+/// `default`; the regression lives in `kaban-storage-engine/tests/migrate.rs`
 /// (`legacy_null_workspace_rows_and_their_edges_land_in_the_default_workspace`). A fresh v2
 /// store cannot hold a NULL workspace at all:
 #[test]

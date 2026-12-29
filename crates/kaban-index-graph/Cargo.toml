@@ -1,6 +1,6 @@
 [package]
 name = "kaban-index-graph"
-description = "kaban graph index: in-memory adjacency over the unified store (scaffold, spec 11)"
+description = "kaban graph index: in-memory adjacency over the unified store (spec 11)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

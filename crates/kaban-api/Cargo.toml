@@ -10,7 +10,7 @@ authors.workspace = true
 [dependencies]
 kaban-core.workspace = true
 kaban-policy.workspace = true
-kaban-codegraph.workspace = true # `SnapshotProvider`, `Resolved`, `SnapshotRef` behind `KabanApi` (cg-join-v1 §2, §4; CG5.2)
+kaban-codegraph.workspace = true # `SqliteCodeReader`, `Resolved`, `SnapshotRef` behind `KabanApi` (spec 11 T17)
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
@@ -22,8 +22,9 @@ yaml_serde.workspace = true # `.kaban/*.md` frontmatter (C5.1, M5-1, M5-21)
 blake3.workspace = true       # `index_meta.ontology_hash:<ns>` of a loaded ontology file (EN-F2, E1.3; already locked)
 
 [dev-dependencies]
-kaban-store-sqlite.workspace = true
-kaban-codegraph = { workspace = true, features = ["test-support", "instrumented"] } # `testing::FixedSnapshot` (CG5.2); `symbol::testing` recorder (CG5.1)
+kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # store query tests initialize the allocator before the first SQLite call
+kaban-storage-engine.workspace = true
+kaban-codegraph = { workspace = true, features = ["instrumented"] } # `symbol::testing` recorder (CG5.1)
 kaban-index.workspace = true  # publishes the go-drivers and ts-drivers fixture snapshots for `tests/code_tools.rs` (CG7.1)
 scip.workspace = true         # invented Rust publication-to-query regression, test only
 protobuf.workspace = true

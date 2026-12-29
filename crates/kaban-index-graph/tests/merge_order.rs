@@ -60,11 +60,16 @@ fn spread() -> (Base, Vec<Layer>, Vec<Records>, Oracle) {
         ..Records::default()
     }];
     let base = Base::open(
-        OwnedBytes::new(build_base(&base_recs, 0)),
+        OwnedBytes::new(build_base(&base_recs, 0, &oracle::budget()).unwrap()),
         &oracle::budget(),
     )
     .unwrap();
-    let layer = seal(&view::<Records>(Some(&base), &[], &[]), &layer_recs);
+    let layer = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &layer_recs,
+        &oracle::budget(),
+    )
+    .unwrap();
     let mut oracle = Oracle::default();
     for r in [&base_recs, &layer_recs, &sediment[0]] {
         oracle.apply(r);

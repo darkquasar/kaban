@@ -14,7 +14,7 @@ use kaban_api::{
 };
 use kaban_core::WorkspaceId;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 use std::time::Duration;
 

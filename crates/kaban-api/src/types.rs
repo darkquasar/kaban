@@ -8,6 +8,7 @@ mod card;
 mod forget;
 mod ingest;
 pub mod ingest_jobs;
+mod query;
 mod recall;
 mod receipt;
 mod remember;
@@ -23,6 +24,7 @@ pub use remember::{
 
 pub use card::{Card, EdgeCard, Provenance};
 
+pub use query::{QueryRequest, QueryResponse};
 pub use recall::{RecallRequest, RecallResponse};
 
 pub use traverse::{EdgeFilter, TraverseRequest, TraverseResponse};
@@ -41,8 +43,8 @@ pub use receipt::{ReceiptIdentities, WriteOutcome, WriteReceipt};
 pub use rescan::{RescanOutcome, RescanStatus};
 
 pub use ingest::{
-    DocumentSummary, DocumentsResource, FailedDocument, GazetteerTelemetry, IndexDocsRequest,
-    IndexDocsResponse, IndexStatus,
+    DocumentSummary, DocumentsResource, FailedDocument, FoldPolicy, GazetteerTelemetry,
+    IndexDocsRequest, IndexDocsResponse, IndexStatus,
 };
 
 pub use ingest_jobs::{IngestFinishReport, IngestFinishRequest};

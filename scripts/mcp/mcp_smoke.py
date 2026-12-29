@@ -115,28 +115,42 @@ check("Failure" in [l["name"] for l in schema["labels"]], "schema resource reada
 # `no_snapshot` sentence) and the operational `serve_children_are_git_only` check. Every message
 # is prefixed `cg:`. The one edit outside this section is the `children_ok()` line in `call()`.
 NO_SNAPSHOT = "no_snapshot: no code-graph snapshot for this repository and commit; run `kaban-index index`"
-CODE_TOOLS = ["code_context", "code_definition", "code_implementers", "code_members", "code_neighbours", "code_references", "code_tests_for"]
-# (a) a subset check beside the exact list above: the seven `code_*` tools are listed,
+CODE_TOOLS = ["blame", "code_context", "code_definition", "code_implementers", "code_members", "code_neighbours", "code_references", "code_tests_for", "intro"]
+# (a) a subset check beside the exact list above: the seven `code_*` tools and `intro`/`blame` are listed,
 # `code_impact` is not in 3.0.0 (OWN-68 SC-09)
 cg_missing = [n for n in CODE_TOOLS if n not in names]
-check(cg_missing == [] and "code_impact" not in names, f"cg: tools/list has the seven code_* tools, no code_impact (missing: {cg_missing})")
+check(cg_missing == [] and "code_impact" not in names, f"cg: tools/list has the seven code_* tools, intro and blame, no code_impact (missing: {cg_missing})")
 # (d) serve_children_are_git_only (G1-S3): while the smoke drives the server, a daemon thread
 # reads /proc/<pid>/task/*/children every 100 ms and `call()` reads them after every tool call;
 # each child's /proc/<child>/comm must be `git`; the first other comm fails the smoke by name.
-# Darwin samples the native process table; Docker observes the client, not the server.
+# A child still named like the server (`kaban`) may be caught between fork and exec, so its pid
+# is re-read 3 times over ~300 ms: it passes if it becomes `git` or exits, and fails as before if
+# it keeps the server's name. Darwin samples the native process table; Docker observes the
+# client, not the server.
 import threading
-cg_children = {"samples": 0, "comms": set(), "bad": [], "enabled": False}
+cg_children = {"samples": 0, "comms": set(), "bad": [], "enabled": False, "self": None}
+def comm_of(pid):
+    """The pid's short command name, or None once it has exited."""
+    if sys.platform == "darwin":
+        result = subprocess.run(["/bin/ps", "-o", "ucomm=", "-p", str(pid)],
+                                capture_output=True, text=True, timeout=2)
+        return result.stdout.strip() or None
+    try:
+        return open(f"/proc/{pid}/comm").read().strip()
+    except OSError:
+        return None
 def children_comms(pid):
+    """(child pid, comm) for every child of pid."""
     comms = []
     if sys.platform == "darwin":
         # ucomm is the kernel's short command name, matching Linux /proc/comm.
         # Darwin's executable-path field comm may print an exiting git as (git).
-        result = subprocess.run(["/bin/ps", "-ww", "-axo", "ppid=,ucomm="],
+        result = subprocess.run(["/bin/ps", "-ww", "-axo", "ppid=,pid=,ucomm="],
                                 capture_output=True, text=True, timeout=2, check=True)
         for line in result.stdout.splitlines():
-            parent, comm = line.strip().split(None, 1)
+            parent, kid, comm = line.strip().split(None, 2)
             if int(parent) == pid:
-                comms.append(comm.strip())
+                comms.append((int(kid), comm.strip()))
         return comms
     for f in glob.glob(f"/proc/{pid}/task/*/children"):
         try:
@@ -144,11 +158,18 @@ def children_comms(pid):
         except OSError:
             continue
         for kid in kids:
-            try:
-                comms.append(open(f"/proc/{kid}/comm").read().strip())
-            except OSError:
-                pass  # the child exited between the two reads
+            comm = comm_of(kid)
+            if comm is not None:  # None: the child exited between the two reads
+                comms.append((int(kid), comm))
     return comms
+def settled_comm(kid, comm):
+    """A child named like the server may not have exec'd yet: re-read it 3 times over ~300 ms."""
+    for _ in range(3):
+        if comm != cg_children["self"]:
+            break
+        time.sleep(0.1)
+        comm = comm_of(kid)
+    return comm
 def children_ok():
     """Sample the server's children once; the first non-git comm fails the smoke by name (once)."""
     if not cg_children["enabled"]:
@@ -156,12 +177,15 @@ def children_ok():
     cg_children["samples"] += 1
     try:
         comms = children_comms(p.pid)
+        comms = [(kid, settled_comm(kid, comm)) for kid, comm in comms]
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if "observation failed" not in cg_children["bad"]:
             cg_children["bad"].append("observation failed")
             check(False, f"cg: child observation failed: {type(error).__name__}")
         return
-    for comm in comms:
+    for _, comm in comms:
+        if comm is None:
+            continue  # exited before exec was observed
         cg_children["comms"].add(comm)
         if comm != "git" and comm not in cg_children["bad"]:
             cg_children["bad"].append(comm)
@@ -175,6 +199,7 @@ if docker_image:
 elif not (sys.platform.startswith("linux") or sys.platform == "darwin"):
     print("not-run: serve_children (unsupported host)")
 else:
+    cg_children["self"] = comm_of(p.pid)
     cg_children["enabled"] = True
     cg_sampler = threading.Thread(target=children_sampler, daemon=True)
     cg_sampler.start()
@@ -496,14 +521,14 @@ rels:
     r = in_tmp("ontology", "list")
     v = one_json(r) or {}
     onts = {o["ns"]: o for o in v.get("ontologies", [])}
-    check(r.returncode == 0 and list(onts) == ["core", "adr", "ops"] and onts.get("ops", {}).get("builtin") is False and onts["ops"].get("kinds") == 2 and onts["ops"].get("rels") == 1, f"e1: ontology list shows the shipped namespaces and the loaded one: {list(onts)}")
+    check(r.returncode == 0 and list(onts) == ["core", "adr", "code", "git", "ops"] and onts.get("ops", {}).get("builtin") is False and onts["ops"].get("kinds") == 2 and onts["ops"].get("rels") == 1, f"e1: ontology list shows the shipped namespaces and the loaded one: {list(onts)}")
     # EN-S8: a credential-shaped value in a kind description fails the load with exit 2, rule ids only
     canary_ont = ont_file("canary.yaml", f"ontology: canary\nversion: 1\nkinds:\n  Secret:\n    description: \"deploy password = {CANARY} for staging\"\nrels: {{}}\n")
     r = in_tmp("ontology", "load", "canary.yaml")
     check(r.returncode == 2 and r.stdout == "" and "REJECTED" in r.stderr and "generic-credential-assignment" in r.stderr and CANARY not in r.stderr and "Sup3r" not in r.stderr, f"e1: a canary in an ontology file fails the load with exit 2 and rule ids only (exit {r.returncode})")
     os.remove(canary_ont)
     r = in_tmp("ontology", "list")
-    check(r.returncode == 0 and [o["ns"] for o in (one_json(r) or {}).get("ontologies", [])] == ["core", "adr", "ops"], "e1: nothing of the refused file was loaded")
+    check(r.returncode == 0 and [o["ns"] for o in (one_json(r) or {}).get("ontologies", [])] == ["core", "adr", "code", "git", "ops"], "e1: nothing of the refused file was loaded")
     # EN-F7: the three texts a user is most likely to hit, exit 4, fixed text, no stdout
     ont_file("ident.yaml", "ontology: shop\nversion: 1\nkinds:\n  vendor-thing: {description: \"lowercase\"}\nrels: {}\n")
     r = in_tmp("ontology", "load", "ident.yaml")
@@ -556,7 +581,7 @@ rels:
     # server over the same database (the main server exited before the CLI sections) and the same
     # CLI binding. Every message starts `e2:`. Not reachable black-box in 3.0.0 and therefore not
     # asserted here: a layer assertion on a human-linked edge (no CLI or MCP surface submits a
-    # producer claim; `kaban-store-sqlite/tests/protection.rs` holds the property).
+    # producer claim; `kaban-storage-engine/tests/protection.rs` holds the property).
     class E2Server:
         """One stdio server for the section: `tools/list` and `tools/call` over the smoke's db."""
         def __init__(self):

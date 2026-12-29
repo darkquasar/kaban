@@ -1,8 +1,8 @@
 //! CG8.2 snippets (stage1-spec G1-F17, G1-F7, G1-S1, RS-3): the committed lines through the
-//! pinned `git show <sha>:<path>`, never the working tree; the 8-line and 1,024-byte bounds; a
-//! NUL blob, a blob over the 1 MiB cap and a removed file yield no row and count
+//! pinned `git cat-file blob <sha>:<path>`, never the working tree; the 8-line and 1,024-byte
+//! bounds; a NUL blob, a blob over the 1 MiB cap and a removed file yield no row and count
 //! `snippet_skipped`; the canary is masked under a redact rule and dropped (counted
-//! `policy_dropped`) under the fixture's credential rule, and never reaches the `.cg.db`.
+//! `policy_dropped`) under the fixture's credential rule, and never reaches a stored row.
 //!
 //! Each test builds a small git repository under a scratch directory and a synthetic index
 //! whose definition ranges point at the committed lines; the collection runs in-process with
@@ -21,11 +21,11 @@ use common::{
     Scratch, bytes, canary_policy, definition, document, gated, go_sym, index, meta, rows,
     sym_info, test_policy,
 };
-use kaban_codegraph::{CodeGraphReader, NodeId, SqliteSnapshot};
+use kaban_codegraph::NodeId;
 use kaban_core::process::InheritedFds;
 use kaban_index::derive::TRUNCATION_MARKER;
 use kaban_index::snippets::{self, Collected, MAX_SNIPPET_BYTES};
-use kaban_index::writer::{self, Rows};
+use kaban_index::writer::Rows;
 use kaban_index::{WarningClass, admit_index};
 use kaban_policy::Policy;
 
@@ -159,10 +159,6 @@ rules:
     Policy::from_file(file, "test".into()).expect("redact policy compiles")
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 // ---------------------------------------------------------------------------------------------
 // [red] the source and the bounds (G1-F17, G1-F7)
 
@@ -266,19 +262,19 @@ fn snippet_canary_redacted_or_dropped() {
         "the drop surfaces as the existing policy_dropped warning"
     );
     assert_eq!(rows_r.counts().snippet_skipped, 0);
-    let path = writer::publish(s.path(), &rows_r, &meta(&sha), &reject).expect("publish");
-    let db = fs::read(&path).unwrap();
     assert!(
-        !contains(&db, b"CANARY_SNIPPET"),
-        "the canary is on no byte of the snapshot"
+        !format!("{rows_r:?}").contains("CANARY_SNIPPET"),
+        "the canary is in no row"
     );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
-    let m: BTreeMap<String, String> = snap.meta().unwrap();
+    let m: BTreeMap<String, String> = rows_r
+        .meta_rows(&meta(&sha), &reject)
+        .rows
+        .into_iter()
+        .collect();
     assert_eq!(
         m["counts:policy_dropped"], "1",
         "the drop is persisted under the existing counter"
     );
-    drop(snap);
 
     // redact: the row stays with the masked text, the canary itself is absent
     let redact = redact_policy();
@@ -353,19 +349,18 @@ fn snippet_redacted_within_ceiling() {
         "every row keeps a snippet under a redact-only rule"
     );
     rows.set_snippets(c);
-    let path = writer::publish(s.path(), &rows, &meta(&sha), &policy).expect("publish");
-    let db = fs::read(&path).unwrap();
     assert!(
-        !contains(&db, b"TOKEN"),
-        "the matched text is on no byte of the snapshot"
+        !format!("{:?}", rows.snippets()).contains("TOKEN"),
+        "the matched text is in no snippet row"
     );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
     let stored = |descriptors: &str| -> String {
-        snap.node_by_id(id_of(&rows, descriptors))
-            .unwrap()
-            .expect("the symbol is a node of the snapshot")
-            .snippet
+        let id = id_of(&rows, descriptors);
+        rows.snippets()
+            .iter()
+            .find(|s| s.symbol_id == id)
             .expect("the node has a stored snippet")
+            .text
+            .clone()
     };
 
     // the property: the stored masked text is within the ceiling, cut outside every mask
@@ -434,7 +429,7 @@ fn snippet_show_timeout_skips_and_continues() {
     let c = collect(&repo, &sha, &rows, &policy);
     assert_eq!(
         c.skipped, 1,
-        "the bounded `git show` skips its file's symbol and the run continues"
+        "the bounded blob read skips its file's symbol and the run continues"
     );
     expect_text(
         &c,

@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::lease::Lease;
 
-/// Fenced leases for consumers (core-spec F15). Used by the `LeaseKeeper`.
+/// Fenced leases for consumers (core-spec F15).
 pub trait LeaseStore: Send + Sync {
     /// Take the lease `name` for `owner` for `ttl_s` seconds of database time when it is free
     /// or expired, incrementing its fence in one write transaction (core-spec F15). `None` when

@@ -2,13 +2,9 @@
 //!
 //! Every variant is a class, never a carrier of input bytes: `Display` prints the class name
 //! and nothing else, so a value that failed the grammar, a refused path or a snapshot file name
-//! can never leak through an error message (G1-S4 "no echo", G1-S8). A driver failure
-//! (`ReadError::Sql`, `WriteError::Sql`) keeps the `rusqlite::Error` behind the core
-//! [`BackendSource`] holder (M4 MT-8a, `GM2a` RG2-1): SQLite's own message may quote a function
-//! or object name from the snapshot, so `Display`, `Debug` and the `source()` chain all stop at
-//! the holder's fixed text; a test or an operator downcasts through [`BackendSource::driver`].
+//! can never leak through an error message (G1-S4 "no echo", G1-S8). The reader reads through
+//! the store (`ReadError::Store`), whose errors carry classes, never statement text.
 
-use kaban_core::BackendSource;
 use thiserror::Error;
 
 /// Why a string is not a SCIP symbol under the grammar of G1-S4 (`symbol::parse`).
@@ -74,80 +70,6 @@ pub enum RefError {
     Symbol(#[from] SymbolError),
 }
 
-/// Why a snapshot file is not admitted by `SqliteSnapshot::open_ro` or `validate_for_attach`
-/// (cg-join-v1 §2, closed; `Display` is the class, never a path).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
-#[non_exhaustive]
-pub enum SnapshotError {
-    /// `symlink_metadata` is not a regular file (directory, device, socket).
-    #[error("snapshot not a regular file")]
-    NotRegularFile,
-    /// The final path component is a symbolic link (followed or dangling).
-    #[error("snapshot symlink refused")]
-    SymlinkRefused,
-    /// Mode bits `group|other` are not zero.
-    #[error("snapshot mode refused")]
-    ModeRefused,
-    /// The file name is not a final name `<commit40>.cg.db` (a `.tmp-<pid>` name, anything else).
-    #[error("snapshot temp name refused")]
-    TempNameRefused,
-    /// `meta.schema_version` has a major above the reader's `SCHEMA_VERSION`: re-index or upgrade.
-    #[error("snapshot too new: schema major {major} is above the supported {supported}")]
-    SnapshotTooNew {
-        /// The file's schema major.
-        major: u32,
-        /// This reader's `SCHEMA_VERSION`.
-        supported: u32,
-    },
-    /// The file is not a readable snapshot: `PRAGMA quick_check` failed, `meta` is unreadable or
-    /// malformed, or SQLite reported a corrupt image.
-    #[error("snapshot corrupt")]
-    Corrupt,
-    /// An operating-system failure before SQLite saw the file, by `std::io::ErrorKind` class.
-    #[error("snapshot io: {class}")]
-    Io {
-        /// The I/O error class (`not_found`, `permission_denied`, ...).
-        class: &'static str,
-    },
-}
-
-/// Why a write helper refused or failed (`write::*`; the writer side, `kaban-index`).
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum WriteError {
-    /// The rows are not in the order of stage1-spec §4.1 (the helper writes nothing).
-    #[error("rows not sorted in the §4.1 order")]
-    Unsorted,
-    /// The ids are not the 1-based positions of the rows (the helper writes nothing).
-    #[error("row ids are not 1-based positions")]
-    Ids,
-    /// `write::open_existing` was given a name that is not the publisher's temporary-file shape
-    /// (`<commit40>.cg.db.tmp-<pid>`): a published `<commit40>.cg.db` is never reopened for
-    /// writing (RU1-3). The name is not part of the text.
-    #[error("not a temporary snapshot file name")]
-    NotTempFile,
-    /// SQLite refused (a read-only connection, a constraint, a full disk); the driver error is
-    /// behind the redacting holder.
-    #[error("sqlite failed")]
-    Sql(#[source] BackendSource),
-    /// Copying the finalized image to the created file failed. Backend diagnostics stay
-    /// behind the same redacting boundary as SQLite diagnostics.
-    #[error("snapshot output failed")]
-    Output(#[source] BackendSource),
-}
-
-impl From<rusqlite::Error> for WriteError {
-    fn from(e: rusqlite::Error) -> Self {
-        Self::Sql(BackendSource::new(e))
-    }
-}
-
-impl From<std::io::Error> for WriteError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Output(BackendSource::new(error))
-    }
-}
-
 /// Why a reader query failed (`CodeGraphReader`).
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -167,13 +89,13 @@ pub enum ReadError {
         /// The argument's name.
         argument: &'static str,
     },
-    /// SQLite failed; the driver error is behind the redacting holder.
-    #[error("sqlite failed")]
-    Sql(#[source] BackendSource),
-}
-
-impl From<rusqlite::Error> for ReadError {
-    fn from(e: rusqlite::Error) -> Self {
-        Self::Sql(BackendSource::new(e))
-    }
+    /// The code view is not live in the project database (never imported, or dropped).
+    #[error("code view unavailable")]
+    Unavailable,
+    /// The view's meta names a schema newer than this reader reads (positive evidence only).
+    #[error("code view written by a newer schema")]
+    TooNew,
+    /// The store refused or failed a named statement.
+    #[error("store refused the statement")]
+    Store(#[source] kaban_core::StoreError),
 }

@@ -7,8 +7,10 @@
 //!   Code*Request
 //!     | gate every content string under the tool name (S1), flush the audit entries
 //!     v
-//!   KabanApi::resolve_current  (head.rs: rev-parse HEAD ==> HeadCache by sha ==> SnapshotProvider)
-//!     | NoSnapshot | SnapshotTooNew
+//!   KabanApi::resolve_at(commit)  (head.rs)
+//!     | no commit: rev-parse HEAD ==> HeadCache by sha ==> the head's or an ancestor's view
+//!     | commit:    rev-parse --verify <commit>^{commit} ==> exactly that commit's view
+//!     | NoSnapshot | SnapshotTooNew | CommitUnknown | CommitNotIndexed
 //!     v
 //!   selector::resolve(target, reader)  ==> One(row) | Many(rows)        (selector.rs)
 //!     v
@@ -32,6 +34,7 @@ mod context;
 mod coverage;
 mod definition;
 mod head;
+mod history;
 mod implementers;
 mod index;
 mod members;
@@ -50,6 +53,7 @@ use crate::control::ControlPath;
 use crate::enrich::FollowUp;
 use crate::error::ApiError;
 use kaban_codegraph::{CodeGraphReader, ReadError, Resolved, SnapshotRef};
+use kaban_core::StoreError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -95,7 +99,7 @@ pub struct CodeImplementersRequest {
     /// Include implementers defined outside the repository (default false).
     #[serde(default)]
     pub include_external: bool,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: results are ranked by path
@@ -105,6 +109,12 @@ pub struct CodeImplementersRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_members` input (stage1-spec §6): direct `CONTAINS` children.
@@ -115,7 +125,7 @@ pub struct CodeMembersRequest {
     /// Keep only members with these labels (SCIP kind names; empty keeps every member).
     #[serde(default)]
     pub labels: Vec<String>,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: results are ranked by path
@@ -125,6 +135,12 @@ pub struct CodeMembersRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_definition` input (stage1-spec §6): one node with its definition range, signature
@@ -137,6 +153,12 @@ pub struct CodeDefinitionRequest {
     /// from it (content; G1-F16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_path: Option<String>,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_references` input (stage1-spec §6): the reference sites of the target, grouped by
@@ -148,7 +170,7 @@ pub struct CodeReferencesRequest {
     /// Include sites in test files (default false).
     #[serde(default)]
     pub include_tests: bool,
-    /// Max sites (default 50, max 200); `truncated: true` says more existed.
+    /// Max sites (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: groups are ranked by the path
@@ -158,6 +180,12 @@ pub struct CodeReferencesRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// `code_tests_for` input (stage1-spec §6, G1-F6): the `TESTED_BY` targets of a symbol (the
@@ -166,7 +194,7 @@ pub struct CodeReferencesRequest {
 pub struct CodeTestsForRequest {
     /// The symbol under test, or the file (`path`) whose test file is wanted.
     pub target: SymbolSelector,
-    /// Max rows (default 50, max 200); `truncated: true` says more existed.
+    /// Max rows (default 50, max 1500); `truncated: true` says more existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// The caller's current file, a repository-relative path: links are ranked by the path
@@ -176,6 +204,12 @@ pub struct CodeTestsForRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// The `depth` of a `code_neighbours` call that names none: one hop.
@@ -201,7 +235,7 @@ pub struct CodeNeighboursRequest {
     /// id); by default they are hidden and counted in `locals_hidden` (G4).
     #[serde(default)]
     pub include_locals: bool,
-    /// Max nodes after the start (default 50, max 200); an edge is kept when both of its ends
+    /// Max nodes after the start (default 50, max 1500); an edge is kept when both of its ends
     /// survive the cut, `truncated: true` says the cut or a traversal bound dropped something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
@@ -212,6 +246,12 @@ pub struct CodeNeighboursRequest {
     /// Include each card's snippet (G1-F17).
     #[serde(default)]
     pub include_snippets: bool,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 impl Default for CodeNeighboursRequest {
@@ -224,6 +264,7 @@ impl Default for CodeNeighboursRequest {
             limit: None,
             current_path: None,
             include_snippets: false,
+            commit: None,
         }
     }
 }
@@ -238,6 +279,12 @@ pub struct CodeContextRequest {
     /// measured from it and the legs are ranked by it (content; G1-F16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_path: Option<String>,
+    /// Read the code view of this commit instead of the current head's: a commit id (full or
+    /// abbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own
+    /// view answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a
+    /// commit with no imported view `commit_not_indexed` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// A source range in SCIP coordinates: 0-based lines and columns, end exclusive
@@ -525,7 +572,7 @@ pub struct CodeNeighboursResponse {
     pub nodes: Vec<CodeNode>,
     /// Every edge between two returned nodes, once, in expansion order.
     pub edges: Vec<Edge>,
-    /// The limit or a traversal bound (200 per hub, 500 in total) dropped something.
+    /// The limit or a traversal bound (1500 per hub, 1500 in total) dropped something.
     pub truncated: bool,
     /// Edges to document-local symbols left out because `include_locals` was not set (G4);
     /// 0 when it was.
@@ -574,6 +621,70 @@ pub struct CodeContextResponse {
     pub last_change: Option<LastChange>,
     /// Suggested next calls (none are synthesised in 3.0.0, OWN-68 SC-09).
     pub follow_ups: Vec<FollowUp>,
+}
+
+/// `intro` and `blame` input (spec 11 T19, GIT-02): the symbol whose history is wanted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryRequest {
+    /// The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or
+    /// {path, line}; {path, line} names the innermost symbols whose enclosing range holds the
+    /// 0-based line, not the symbol defined there. Nothing matching answers no rows (code the
+    /// indexing host cannot see has no history); several matches are `ambiguous_symbol`.
+    pub target: SymbolSelector,
+    /// Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`
+    /// says more existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Resolve the target at this commit's code view instead of the current head's (the
+    /// history itself is every indexed commit's); as the other code tools' `commit` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// One commit of an `intro` or `blame` answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryRow {
+    /// The commit, 40 lowercase hex.
+    pub commit: String,
+    /// The committer time, seconds since the epoch.
+    pub committed_at: i64,
+    /// The subject line (empty when the policy dropped it).
+    pub subject: String,
+    /// `blame` only: a document chunk that mentions the symbol and that a hunk of this commit
+    /// (`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<HistoryChunk>,
+}
+
+/// The explaining chunk of a `blame` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryChunk {
+    /// The chunk's node id (read its text with `query` and `body(id)`).
+    pub id: String,
+    /// 0: touched by the same commit; 1: by a parent or child commit.
+    pub distance: u8,
+    /// The `MENTIONS` score (ranked, not trusted: GIT-05).
+    pub score: Option<f64>,
+}
+
+/// `intro` and `blame` result.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryResponse {
+    /// The snapshot the target was resolved at.
+    pub snapshot: SnapshotRefWire,
+    /// What the name selector did beyond an exact match (Q-2); absent when the target matched
+    /// as asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_note: Option<TargetNote>,
+    /// The refs of the symbols the target resolved to (none: no history).
+    pub symbols: Vec<String>,
+    /// Rows returned.
+    pub count: usize,
+    /// `intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,
+    /// commits earliest first, a commit's chunks by distance, score descending, then id.
+    pub results: Vec<HistoryRow>,
+    /// Rows beyond the limit existed.
+    pub truncated: bool,
 }
 
 /// The `ranking` value when the complete candidate set was ordered before the cut.
@@ -650,11 +761,15 @@ const HINT_WITHHELD: &str = "withheld (a row contains a value the denylist polic
 /// stands and is for the hint-free classes.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CodeError {
-    /// No snapshot resolves for this repository: no provider, no repository, git failed, or
-    /// `NoSnapshot::{NoDirectory, NoFile, CorruptOnly}`.
+    /// No code view resolves for this repository: no repository, git failed, or no live view
+    /// at the head or an ancestor.
     NoSnapshot,
-    /// Every candidate snapshot was written by a newer `kaban-index` (`NoSnapshot::TooNewOnly`).
+    /// Every candidate view was written by a newer `kaban-index`.
     SnapshotTooNew,
+    /// The request's `commit` names a commit git knows, but no code view of it was imported.
+    CommitNotIndexed,
+    /// Git cannot resolve the request's `commit` to a commit.
+    CommitUnknown,
     /// The selector sets no form, several forms, or a form the tool does not allow.
     SelectorInvalid,
     /// `target.symbol` fails the SCIP grammar.
@@ -675,7 +790,13 @@ pub enum CodeError {
         /// Every matched row, counted.
         total: usize,
     },
-    /// The reader failed (a driver error, a malformed column); the class only, never a value.
+    /// The request reaches past a reader bound (a one-step walk wider than one page, a depth
+    /// above its maximum); the bound's fixed name, never a value.
+    OutOfRange {
+        /// The exceeded bound's name (`rows`, `depth`).
+        argument: &'static str,
+    },
+    /// The reader failed (a store refusal, a malformed column); the class only, never a value.
     Read {
         /// The reader's failure class.
         class: &'static str,
@@ -690,6 +811,12 @@ impl std::fmt::Display for CodeError {
             ),
             Self::SnapshotTooNew => f.write_str(
                 "snapshot_too_new: the code-graph snapshot was written by a newer kaban-index; upgrade kaban or re-index",
+            ),
+            Self::CommitNotIndexed => f.write_str(
+                "commit_not_indexed: no code-graph snapshot of the requested commit; run `kaban-index index` at that commit",
+            ),
+            Self::CommitUnknown => f.write_str(
+                "commit_unknown: git cannot resolve the requested commit in this repository",
             ),
             Self::SelectorInvalid => f.write_str(
                 "selector_invalid: target must set exactly one of symbol, ref, {label, name} (with an optional path), {path, line} or path",
@@ -714,6 +841,9 @@ impl std::fmt::Display for CodeError {
                 }
                 Ok(())
             }
+            Self::OutOfRange { argument } => {
+                write!(f, "out_of_range: the request exceeds the {argument} bound; narrow it")
+            }
             Self::Read { class } => write!(f, "code graph read failed ({class})"),
         }
     }
@@ -735,9 +865,16 @@ fn hint_line(f: &mut std::fmt::Formatter<'_>, key: &str, hint: &Hint) -> std::fm
 
 impl From<CodeError> for ApiError {
     /// Every class is a request-shaped failure for the adapters (`cli/output.rs` matches
-    /// `ApiError` exhaustively: no new variant); `NotFound` echoes and is not used.
+    /// `ApiError` exhaustively: no new variant); `NotFound` echoes and is not used. A code view
+    /// that changed while it was read stays the store's typed, retryable `generation` refusal.
     fn from(e: CodeError) -> Self {
-        Self::Invalid(e.to_string())
+        match e {
+            CodeError::Read { class: GENERATION } => Self::Store(StoreError::QueryRefused {
+                construct: GENERATION.to_owned(),
+                reason: "the code view changed while it was read".to_owned(),
+            }),
+            other => Self::Invalid(other.to_string()),
+        }
     }
 }
 
@@ -805,9 +942,15 @@ impl KabanApi {
     }
 }
 
+/// The refusal class of a code view that changed while it was read (the reader's paging
+/// check): retryable, unlike a backend failure.
+const GENERATION: &str = "generation";
+
 impl From<ReadError> for CodeError {
-    /// `Ambiguous` is the `ambiguous_symbol` class (cg-join-v1 §6); everything else is a read
-    /// failure named by class.
+    /// `Ambiguous` is the `ambiguous_symbol` class (cg-join-v1 §6) and `OutOfRange` keeps the
+    /// bound's name; everything else is a read failure named by class: a store refusal by its
+    /// own name (`parent_needs_reimport` apart from a malformed `fact_format`), an exceeded
+    /// limit by the limit's.
     fn from(e: ReadError) -> Self {
         match e {
             ReadError::Ambiguous => Self::AmbiguousSymbol {
@@ -815,10 +958,17 @@ impl From<ReadError> for CodeError {
                 total: 0,
             },
             ReadError::Malformed { .. } => Self::Read { class: "malformed" },
-            ReadError::OutOfRange { .. } => Self::Read {
-                class: "out_of_range",
-            },
-            ReadError::Sql(_) => Self::Read { class: "sqlite" },
+            ReadError::OutOfRange { argument } => Self::OutOfRange { argument },
+            ReadError::Unavailable => Self::NoSnapshot,
+            ReadError::TooNew => Self::SnapshotTooNew,
+            ReadError::Store(StoreError::CodeRefused(class)) => Self::Read { class },
+            ReadError::Store(StoreError::QueryLimit { limit, .. }) => Self::Read { class: limit },
+            ReadError::Store(StoreError::QueryRefused { construct, .. })
+                if construct == GENERATION =>
+            {
+                Self::Read { class: GENERATION }
+            }
+            ReadError::Store(_) => Self::Read { class: "store" },
             _ => Self::Read { class: "unknown" },
         }
     }
@@ -857,7 +1007,8 @@ impl KabanApi {
     /// The wire form of a resolved snapshot: `policy` compares the snapshot's policy version
     /// with the live one (cg-join-v1 §4; `off` when the scan was off at index time).
     fn snapshot_wire(&self, r#ref: &SnapshotRef) -> SnapshotRefWire {
-        let policy = crate::snapshot::policy_of(r#ref, &self.policy_version());
+        let policy =
+            kaban_codegraph::Policy::of(Some(&r#ref.policy_version), &self.policy_version());
         SnapshotRefWire {
             commit: r#ref.commit.clone(),
             exact: r#ref.exact,

@@ -499,7 +499,7 @@ fn subagent_stop_records_an_episode_from_last_assistant_message() {
     assert_eq!(run.json(), Value::Object(serde_json::Map::new()));
     let episodes: Vec<(String, Option<String>)> = {
         use kaban_core::IngestStore;
-        let store = kaban_store_sqlite::SqliteStore::open(&s.db(), &s.keys()).unwrap();
+        let store = kaban_storage_engine::SqliteStore::open(&s.db(), &s.keys()).unwrap();
         store
             .list_nodes("Episode", hook_common::REPO, 0, 10)
             .unwrap()

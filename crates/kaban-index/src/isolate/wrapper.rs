@@ -12,16 +12,6 @@ use thiserror::Error;
 /// The fixed `unshare` candidates of the `namespaces` tier.
 pub const UNSHARE_CANDIDATES: [&str; 2] = ["/usr/bin/unshare", "/bin/unshare"];
 
-/// The fixed container CLI candidates (docker, then podman).
-pub const CONTAINER_CLI_CANDIDATES: [&str; 6] = [
-    "/usr/bin/docker",
-    "/usr/local/bin/docker",
-    "/opt/homebrew/bin/docker",
-    "/usr/bin/podman",
-    "/usr/local/bin/podman",
-    "/opt/podman/bin/podman",
-];
-
 /// Why no wrapper resolved. The candidate path is not part of the text (the list is fixed and
 /// the caller knows it); the handle class is.
 #[derive(Debug, Error)]

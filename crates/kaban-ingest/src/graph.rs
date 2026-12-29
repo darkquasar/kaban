@@ -630,32 +630,68 @@ pub struct ForgottenDocument {
 /// `kaban forget --document <path>` (docs-ingest-spec D10): gate the path (PR-2), find the
 /// stored Document and tombstone it with its sections and chunks in one transaction. The
 /// placeholder of a link target and a blocked document are documents too and are forgotten
-/// the same way; the next `ingest` of the file re-creates the ids (same identities).
+/// the same way; the next `ingest` of the file re-creates the ids (same identities). Every
+/// history version of the path (the git history producer's Documents, any repository's,
+/// whatever their lifecycle) is forgotten in the same transaction, with all its sections and
+/// chunks; their edges stay stored, hidden with their endpoint, and no later history run of
+/// any repository writes a version of the path again. A purged live row is skipped. A live
+/// Document that changed between its read and the transaction is read again (three tries).
+/// Returns the live Document id when one is stored, else the id of a history Document
+/// forgotten.
 ///
 /// # Errors
-/// `Invalid` when the path hits the denylist, `NotFound` when no document is stored under
-/// the path, store errors from the batch.
+/// `Invalid` when the path hits the denylist, `NotFound` when neither a document nor a
+/// history version is stored under the path, `Store(InvalidName(.., "stale"))` when the live
+/// Document changed under every try, store errors from the batch.
 pub fn forget_document(
     store: &dyn kaban_core::GraphStore,
     policy: &Policy,
     ctx: &kaban_core::WriteCtx,
     path: &str,
 ) -> Result<ForgottenDocument, kaban_api::ApiError> {
+    // a live Document changed between its read and the forget's transaction is read again
+    const TRIES: usize = 3;
     let gated = gate_path(policy, path)
         .map_err(|_| kaban_api::ApiError::Invalid("path rejected by the denylist".to_owned()))?;
-    let id = document_id(&SourceId::new(&ctx.workspace_id, &gated));
-    let node = store
-        .get(&id, true)?
-        .ok_or_else(|| kaban_api::ApiError::NotFound(id.to_string()))?;
-    let previous = ExistingDocument::from_node(&node);
-    let report = store.apply_batch(
-        forget_document_batch(&previous, &node, &ctx.workspace_id),
-        ctx,
-    )?;
-    Ok(ForgottenDocument {
-        document_id: id.to_string(),
-        tombstoned: report.tombstoned,
-    })
+    let ws = &ctx.workspace_id;
+    let id = document_id(&SourceId::new(ws, &gated));
+    for _ in 0..TRIES {
+        // a purged row keeps its id, not its content: nothing of it is left to forget
+        let live = store.get(&id, true)?.filter(|n| {
+            n.workspace_id == ws.as_str() && n.lifecycle != kaban_core::Lifecycle::Purged
+        });
+        let ops = live.as_ref().map_or_else(Vec::new, |node| {
+            forget_document_batch(&ExistingDocument::from_node(node), node, ws).ops
+        });
+        // every history version of the path goes in the same transaction, whichever
+        // repository wrote it (spec 11 T19, owner decision 2026-12-29); no history run writes
+        // one again
+        let forgotten = store.forget_path(
+            ingest_batch(ws, ops),
+            gated.relative_path(),
+            &id,
+            live.as_ref().map(|n| n.rev),
+            ctx,
+        );
+        let (report, version) = match forgotten {
+            Err(kaban_core::StoreError::NotFound(_)) if live.is_none() => {
+                return Err(kaban_api::ApiError::NotFound(id.to_string()));
+            }
+            Err(kaban_core::StoreError::InvalidName(field, "stale")) if field == "document" => {
+                continue;
+            }
+            result => result?,
+        };
+        return Ok(ForgottenDocument {
+            // the live id when stored, else the id of a history Document forgotten
+            document_id: match (&live, version) {
+                (None, Some(version)) => version,
+                _ => id.to_string(),
+            },
+            tombstoned: report.tombstoned,
+        });
+    }
+    Err(kaban_core::StoreError::InvalidName("document".to_owned(), "stale").into())
 }
 
 /// Build the one-transaction batch of a prepared document (docs-ingest-plan.md DI1.5): node

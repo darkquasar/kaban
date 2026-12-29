@@ -14,9 +14,10 @@ use std::time::Duration;
 
 /// Tools that only read (`readOnlyHint: true`).
 #[cfg(all(feature = "ingest", feature = "code-graph"))]
-const READS: [&str; 12] = [
+const READS: [&str; 15] = [
     "recall",
     "traverse",
+    "query",
     "schema_describe",
     "stats",
     "index_status",
@@ -27,6 +28,8 @@ const READS: [&str; 12] = [
     "code_tests_for",
     "code_neighbours",
     "code_context",
+    "intro",
+    "blame",
 ];
 
 /// The one tool that can destroy data (`forget`, through its `purge` mode).

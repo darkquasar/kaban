@@ -1,6 +1,6 @@
 //! [`MemoryStore`]: the memory graph role trait.
 
-use super::anchors::{AnchorPredicates, SnapshotAttach, SnapshotSymbol, SymbolPage};
+use super::anchors::AnchorPredicates;
 use crate::audit::WriteCtx;
 use crate::error::Result;
 use crate::ids::NodeId;
@@ -15,6 +15,32 @@ use serde_json::Value;
 /// `stats` tool. Used by the service layer's remember/query/mutate paths, the MCP adapter and
 /// the bench.
 pub trait MemoryStore: Send + Sync {
+    /// Evaluate a single read-only statement at its selected view.
+    ///
+    /// # Errors
+    /// Returns a refusal when the store cannot execute the statement.
+    fn query(
+        &self,
+        statement: &super::Statement,
+        limits: &super::QueryLimits,
+    ) -> Result<super::RowSet> {
+        self.query_with_execution(statement, super::QueryExecution::new(*limits))
+    }
+    /// Evaluate a one-use request with caller-controlled cancellation.
+    ///
+    /// # Errors
+    /// As [`Self::query`], including cancellation before admission.
+    fn query_with_execution(
+        &self,
+        statement: &super::Statement,
+        request: super::QueryExecution,
+    ) -> Result<super::RowSet>;
+    /// Read a declared aggregate for the ordered, typed group key.
+    /// A group with no members counts zero and sums to NULL.
+    ///
+    /// # Errors
+    /// An unknown rollup, an invalid key, or a storage error.
+    fn rollup(&self, name: &str, key: &[crate::SqlValue]) -> Result<crate::SqlValue>;
     /// Store a node and its inline links atomically; exact duplicates return
     /// `Existing`.
     ///
@@ -63,33 +89,36 @@ pub trait MemoryStore: Send + Sync {
         props: Option<Value>,
         ctx: &WriteCtx,
     ) -> Result<Edge>;
-    /// Hybrid recall (BM25 + graph expansion + RRF), deterministic order. Lifecycle is
+    /// Hybrid recall (BM25 + graph expansion + RRF), deterministic order, the hits of
+    /// [`Self::recall_eligible`] with every record eligible. Lifecycle is
     /// enforced while every hop frontier is built (R2-4): expansion runs through active nodes,
     /// through archived ones only when `include_archived` opts in, never through tombstoned
     /// or purged ones, so a hidden node never bridges to an otherwise unreachable one.
     ///
     /// # Errors
-    /// Backend errors.
+    /// `QueryLimit` for a `limit` above 1500 (QRY-09); backend errors.
     fn recall(&self, q: &RecallQuery) -> Result<Vec<Hit>>;
     /// [`Self::recall`] whose results all satisfy `eligible` (the caller's read gate: a
     /// record it hides is no deliverable result), with retrieval continued until the limit
     /// is filled with eligible results or the candidates are exhausted (spec 05 SS-11). The
     /// default filters a plain recall's page; a store that pages its seed index refills
     /// through one pinned generation instead, and then runs `eligible` under its own lock:
-    /// the predicate must not call back into the store.
+    /// the predicate must not call back into the store. With the hits comes `truncated`
+    /// (QRY-09): a cut (the expansion cap, the ranked candidates or `limit`) dropped one; the
+    /// default, over a plain recall's page, reports none.
     ///
     /// # Errors
-    /// Backend errors.
+    /// `QueryLimit` for a `limit` above 1500 (QRY-09); backend errors.
     fn recall_eligible(
         &self,
         q: &RecallQuery,
         eligible: &dyn Fn(&Node) -> bool,
-    ) -> Result<Vec<Hit>> {
-        Ok(self
-            .recall(q)?
-            .into_iter()
-            .filter(|hit| eligible(&hit.node))
-            .collect())
+    ) -> Result<(Vec<Hit>, bool)> {
+        let hits = self.recall(q)?;
+        Ok((
+            hits.into_iter().filter(|hit| eligible(&hit.node)).collect(),
+            false,
+        ))
     }
     /// Bounded traversal over active nodes only (core-spec §4, F6): a start id that is not
     /// active in the queried workspace is `NotFound`, and every frontier expands through
@@ -124,28 +153,6 @@ pub trait MemoryStore: Send + Sync {
     /// # Errors
     /// Backend errors; an unknown owner has no pointers.
     fn linked_refs(&self, owners: &[NodeId], limit: usize) -> Result<Vec<Node>>;
-    /// Attach the admitted code-graph snapshot `attach` as the `cg` schema of the store's
-    /// dedicated read connection (CG-JOIN v1 §2, SO-4; engine-plan E2.6): opened lazily on the
-    /// first call, read-only, re-attached when `commit` or `generation` differs from the
-    /// current attachment, left attached across requests until [`Self::detach_snapshot`] or
-    /// the store closes. The main write connection never attaches anything. The argument is
-    /// the core-owned struct only: no path, no caller-typed string.
-    ///
-    /// ```compile_fail
-    /// # fn attach(store: &dyn kaban_core::MemoryStore) -> kaban_core::Result<()> {
-    /// store.attach_snapshot("file:/tmp/x.cg.db")
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    /// `Backend` for a store without a file (an in-memory store has no second connection to
-    /// open) or a driver failure; nothing is attached on error.
-    fn attach_snapshot(&self, attach: &SnapshotAttach) -> Result<()>;
-    /// Detach the current snapshot, if any, and close the read connection.
-    ///
-    /// # Errors
-    /// Backend errors.
-    fn detach_snapshot(&self) -> Result<()>;
     /// The active `CodeRef` nodes whose `symbol` anchor is byte-equal to `key` under the
     /// CG-JOIN v1 §3 predicates (`p`): the workspace filter, `repo = ApiConfig.repo`, and a
     /// `snapshot_scope` that is `NULL` or equal to the resolved commit (only `NULL` when no
@@ -155,19 +162,6 @@ pub trait MemoryStore: Send + Sync {
     /// # Errors
     /// Backend errors.
     fn coderefs_by_symbol(&self, p: &AnchorPredicates<'_>, key: &str) -> Result<Vec<Node>>;
-    /// One page of the attached snapshot's `kind = 'symbol' AND external = 0` rows joined with
-    /// their file path (CG-JOIN v1 §7, SO-10: the gazetteer's one symbol source), ordered by
-    /// id, `page.after_id` exclusive, at most `page.limit` rows; the second value is the next
-    /// `after_id` when the page was full. `commit` must equal the attached snapshot's commit.
-    ///
-    /// # Errors
-    /// `SnapshotMismatch` when nothing is attached or the attached commit differs (no rows);
-    /// backend errors.
-    fn snapshot_symbols(
-        &self,
-        commit: &str,
-        page: SymbolPage,
-    ) -> Result<(Vec<SnapshotSymbol>, Option<i64>)>;
     /// Counts by kind/rel inside `workspace_id` (`None` = every workspace; legacy NULL rows
     /// count as `default`) and the global database size, as JSON.
     ///

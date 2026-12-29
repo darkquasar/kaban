@@ -109,6 +109,56 @@ pub fn chunk_id(
     derive("chunk", &fields)
 }
 
+/// The `Commit` node of `sha` (spec 11 T19 amendment 3): scoped to the workspace and the bound
+/// repository, so two repositories (or workspaces) holding the same commit never share a row.
+pub(crate) fn commit_id(workspace: &WorkspaceId, repo: &str, sha: &str) -> NodeId {
+    derive(
+        "git-commit",
+        &[
+            workspace.as_str().as_bytes(),
+            repo.as_bytes(),
+            sha.as_bytes(),
+        ],
+    )
+}
+
+/// The `Hunk` node of one diff range of `commit` (a [`commit_id`]) in the gated `path`:
+/// `ranges` is `[old_start, old_len, new_start, new_len]` as the hunk header states them.
+pub(crate) fn hunk_id(commit: &NodeId, path: &crate::GatedPath, ranges: [u32; 4]) -> NodeId {
+    let ranges = ranges.map(u32::to_be_bytes);
+    derive(
+        "git-hunk",
+        &[
+            commit.as_str().as_bytes(),
+            path.relative_path().as_bytes(),
+            &ranges[0],
+            &ranges[1],
+            &ranges[2],
+            &ranges[3],
+        ],
+    )
+}
+
+/// The source of a path's history documents (spec 11 T19 Q5, amendment 3): its own hash domain
+/// over the workspace, the bound repository and the gated path. A history run never writes
+/// under the live document's [`SourceId::new`], and one source spans every commit, so a chunk
+/// unchanged between two versions keeps its id.
+pub(crate) fn history_source_id(
+    workspace: &WorkspaceId,
+    repo: &str,
+    path: &crate::GatedPath,
+) -> SourceId {
+    let digest = blake3::hash(&preimage(
+        "history-source",
+        &[
+            workspace.as_str().as_bytes(),
+            repo.as_bytes(),
+            path.relative_path().as_bytes(),
+        ],
+    ));
+    SourceId::from_hex(digest.to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

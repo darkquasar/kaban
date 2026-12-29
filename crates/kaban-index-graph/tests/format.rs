@@ -129,7 +129,7 @@ fn fold_omitting_a_node_drops_it_its_edges_and_its_facts() {
                 .is_empty(),
             "seed {seed}: the omitted node has edges"
         );
-        let folded = open_base(fold(&v, &[n]));
+        let folded = open_base(fold(&v, &[n], None).unwrap());
         let mut purged = f.oracle.clone();
         purged.purge(n);
         let ctx = format!("fold seed {seed}");
@@ -203,8 +203,13 @@ fn truncated_or_padded_bytes_are_corrupt() {
         "records trailing byte"
     );
 
-    let base_bytes = build_base(&f.all[0], 200);
-    let layer_bytes = seal(&view::<Records>(Some(&f.base), &[], &[]), &f.all[1]);
+    let base_bytes = build_base(&f.all[0], 200, &oracle::budget()).unwrap();
+    let layer_bytes = seal(
+        &view::<Records>(Some(&f.base), &[], &[]),
+        &f.all[1],
+        &oracle::budget(),
+    )
+    .unwrap();
     for (name, bytes) in [("base", &base_bytes), ("layer", &layer_bytes)] {
         assert!(bytes.len() > 64, "{name} has content");
         for len in (0..bytes.len()).step_by(7).chain([bytes.len() - 1]) {
@@ -268,8 +273,13 @@ fn without_section(bytes: &[u8], tag: u32) -> Vec<u8> {
 #[test]
 fn an_extent_without_presence_is_corrupt() {
     let f = fixture(4);
-    let base_bytes = build_base(&f.all[0], 200);
-    let layer_bytes = seal(&view::<Records>(Some(&f.base), &[], &[]), &f.all[1]);
+    let base_bytes = build_base(&f.all[0], 200, &oracle::budget()).unwrap();
+    let layer_bytes = seal(
+        &view::<Records>(Some(&f.base), &[], &[]),
+        &f.all[1],
+        &oracle::budget(),
+    )
+    .unwrap();
     // Sanity: dropping nothing keeps the bytes valid.
     assert!(
         Base::open(

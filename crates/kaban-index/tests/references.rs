@@ -15,45 +15,48 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use kaban_codegraph::reader::{MatchedBy, TestsTarget};
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
+use kaban_codegraph::EdgeType;
 use kaban_index::derive::test_file_for;
+use kaban_index::writer::Rows;
 
 const GO: &str = "scip:scip-go gomod example.com/drivers 730da842221a844e8c2c82891dda9094f6428858 `example.com/drivers/drivers`/";
 const TS: &str = "scip:scip-typescript npm @example/drivers 1.0.0 src/";
 
-fn go_snapshot(dir: &common::Scratch) -> SqliteSnapshot {
+fn go_snapshot() -> Rows {
     let policy = common::test_policy();
     let a = common::fixture_bytes("go-drivers/index.scip");
     let b = common::fixture_bytes("go-drivers/index-notest.scip");
-    let p = common::publish(dir.path(), common::GO_DRIVERS_COMMIT, &a, Some(&b), &policy);
-    SqliteSnapshot::open_ro(&p).unwrap()
+    common::derive(&a, Some(&b), &policy)
 }
 
-fn ts_snapshot(dir: &common::Scratch) -> SqliteSnapshot {
-    let policy = common::test_policy();
-    let a = common::fixture_bytes("ts-drivers/index.scip");
-    let p = common::publish(dir.path(), &common::commit(0xab), &a, None, &policy);
-    SqliteSnapshot::open_ro(&p).unwrap()
+fn ts_snapshot() -> Rows {
+    common::derive(
+        &common::fixture_bytes("ts-drivers/index.scip"),
+        None,
+        &common::test_policy(),
+    )
 }
 
 /// `(enclosing ref, site count)` groups of the references of `ref`, tests included.
-fn reference_groups(snap: &SqliteSnapshot, r#ref: &str) -> BTreeSet<(String, usize)> {
-    let node = snap
-        .node(r#ref)
-        .unwrap()
-        .unwrap_or_else(|| panic!("node {ref}"));
-    snap.references(node.id, true)
-        .unwrap()
+fn reference_groups(snap: &Rows, r#ref: &str) -> BTreeSet<(String, usize)> {
+    common::references(snap, r#ref)
+}
+
+fn meta(snap: &Rows) -> std::collections::BTreeMap<String, String> {
+    common::meta_map(snap, &common::commit(0xab), &common::test_policy())
+}
+
+/// The refs a `TESTED_BY` edge leads to from the row whose ref is `r`.
+fn tested_by(snap: &Rows, r: &str) -> Vec<String> {
+    common::edges_from(snap, r, EdgeType::TestedBy)
         .into_iter()
-        .map(|g| (g.enclosing.r#ref, g.sites.len()))
+        .map(|(t, _)| t)
         .collect()
 }
 
 #[test]
 fn writer_golden_references_go_drivers() {
-    let dir = common::Scratch::new();
-    let snap = go_snapshot(&dir);
+    let snap = go_snapshot();
     let iface = format!("{GO}DatabaseDriver#");
     // expected per §8.2: {Wrapped#}; observed: the file node of wrapped.go (see the module doc)
     assert_eq!(
@@ -81,7 +84,7 @@ fn writer_golden_references_go_drivers() {
     );
     assert!(conn_groups.contains(&(format!("{GO}MemDriver#Open()."), 1)));
     // weights are site counts: an occurrence outside every enclosing range goes to the file node
-    let meta = snap.meta().unwrap();
+    let meta = meta(&snap);
     assert_eq!(
         meta["scip_range_form"], "legacy",
         "scip-go 0.2.7 emits legacy ranges only"
@@ -94,62 +97,28 @@ fn writer_golden_references_go_drivers() {
 
 #[test]
 fn tests_for_reference_form() {
-    let dir = common::Scratch::new();
-    let snap = go_snapshot(&dir);
-    let open = snap
-        .node(&format!("{GO}PostgresDriver#Open()."))
-        .unwrap()
-        .unwrap();
-    let links = snap.tests_for(TestsTarget::Symbol(open.id)).unwrap();
-    let got: Vec<(String, MatchedBy, bool)> = links
-        .iter()
-        .map(|l| (l.test.r#ref.clone(), l.matched_by, l.heuristic))
-        .collect();
+    let snap = go_snapshot();
     assert_eq!(
-        got,
-        vec![(
-            format!("{GO}TestPostgresOpen()."),
-            MatchedBy::Reference,
-            false
-        )]
+        tested_by(&snap, &format!("{GO}PostgresDriver#Open().")),
+        vec![format!("{GO}TestPostgresOpen().")]
     );
     // a symbol no test references has no reference-form link
-    let http = snap
-        .node(&format!("{GO}HttpDriver#Open()."))
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        snap.tests_for(TestsTarget::Symbol(http.id)).unwrap().len(),
-        0
+        tested_by(&snap, &format!("{GO}HttpDriver#Open().")),
+        Vec::<String>::new()
     );
 }
 
 #[test]
 fn tests_for_naming_form() {
-    let dir = common::Scratch::new();
-    let snap = go_snapshot(&dir);
-    let file = snap.node("file:drivers/postgres.go").unwrap().unwrap();
-    let links = snap
-        .tests_for(TestsTarget::File(file.file_id.unwrap()))
-        .unwrap();
-    let got: Vec<(String, MatchedBy, bool)> = links
-        .iter()
-        .map(|l| (l.test.r#ref.clone(), l.matched_by, l.heuristic))
-        .collect();
+    let snap = go_snapshot();
     assert_eq!(
-        got,
-        vec![(
-            "file:drivers/postgres_test.go".to_owned(),
-            MatchedBy::Naming,
-            true
-        )]
+        tested_by(&snap, "file:drivers/postgres.go"),
+        vec!["file:drivers/postgres_test.go".to_owned()]
     );
-    let other = snap.node("file:drivers/http.go").unwrap().unwrap();
     assert_eq!(
-        snap.tests_for(TestsTarget::File(other.file_id.unwrap()))
-            .unwrap()
-            .len(),
-        0
+        tested_by(&snap, "file:drivers/http.go"),
+        Vec::<String>::new()
     );
 }
 
@@ -158,8 +127,7 @@ fn tests_for_naming_form() {
 
 #[test]
 fn writer_golden_references_ts_drivers() {
-    let dir = common::Scratch::new();
-    let snap = ts_snapshot(&dir);
+    let snap = ts_snapshot();
     let iface = format!("{TS}`driver.ts`/DatabaseDriver#");
     // scip-typescript emits an enclosing range for classes and a whole-file module symbol
     // (`src/`mem.ts`/`), so the `implements` clause attributes to the class and the import to
@@ -176,7 +144,7 @@ fn writer_golden_references_ts_drivers() {
         "{groups:?}"
     );
     assert!(!groups.iter().any(|(e, _)| e.contains("mock")));
-    let meta = snap.meta().unwrap();
+    let meta = meta(&snap);
     assert_eq!(
         meta["scip_range_form"], "legacy",
         "scip-typescript 0.4.0 emits legacy ranges"
@@ -187,44 +155,27 @@ fn writer_golden_references_ts_drivers() {
 
 #[test]
 fn tests_for_reference_form_ts() {
-    let dir = common::Scratch::new();
-    let snap = ts_snapshot(&dir);
-    let open = snap
-        .node(&format!("{TS}`postgres.ts`/PostgresDriver#open()."))
-        .unwrap()
-        .unwrap();
+    let snap = ts_snapshot();
+    let open = format!("{TS}`postgres.ts`/PostgresDriver#open().");
     // expected per §8.2: the test function of src/postgres.test.ts by reference; observed: the
     // fixture's `test` is an ambient `declare function` and the call sits at module level, so
     // the reference is enclosed by scip-typescript's whole-file module symbol (a Namespace
     // descriptor, neither Function nor Method) and no reference-form link exists (spec
     // correction requested); the site itself is recorded against the module symbol
-    let links = snap.tests_for(TestsTarget::Symbol(open.id)).unwrap();
-    assert_eq!(links.len(), 0, "{links:?}");
+    let links = tested_by(&snap, &open);
+    assert!(links.is_empty(), "{links:?}");
     assert_eq!(
-        reference_groups(&snap, &open.r#ref),
+        reference_groups(&snap, &open),
         BTreeSet::from([(format!("{TS}`postgres.test.ts`/"), 1)])
     );
 }
 
 #[test]
 fn tests_for_naming_form_ts() {
-    let dir = common::Scratch::new();
-    let snap = ts_snapshot(&dir);
-    let file = snap.node("file:src/postgres.ts").unwrap().unwrap();
-    let links = snap
-        .tests_for(TestsTarget::File(file.file_id.unwrap()))
-        .unwrap();
-    let got: Vec<(String, MatchedBy, bool)> = links
-        .iter()
-        .map(|l| (l.test.r#ref.clone(), l.matched_by, l.heuristic))
-        .collect();
+    let snap = ts_snapshot();
     assert_eq!(
-        got,
-        vec![(
-            "file:src/postgres.test.ts".to_owned(),
-            MatchedBy::Naming,
-            true
-        )]
+        tested_by(&snap, "file:src/postgres.ts"),
+        vec!["file:src/postgres.test.ts".to_owned()]
     );
     // the three TypeScript naming rules on invented paths
     assert_eq!(
@@ -244,10 +195,15 @@ fn tests_for_naming_form_ts() {
 fn determinism_index_twice_ts_drivers() {
     let policy = common::test_policy();
     let a = common::fixture_bytes("ts-drivers/index.scip");
-    let (d1, d2) = (common::Scratch::new(), common::Scratch::new());
-    let p1 = common::publish(d1.path(), &common::commit(0xab), &a, None, &policy);
-    let p2 = common::publish(d2.path(), &common::commit(0xab), &a, None, &policy);
-    assert_eq!(common::read(&p1), common::read(&p2));
+    let (r1, r2) = (
+        common::derive(&a, None, &policy),
+        common::derive(&a, None, &policy),
+    );
+    assert_eq!(r1.files(), r2.files());
+    assert_eq!(r1.symbols(), r2.symbols());
+    assert_eq!(r1.edges(), r2.edges());
+    assert_eq!(r1.occurrences(), r2.occurrences());
+    assert_eq!(meta(&r1), meta(&r2));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -272,15 +228,7 @@ fn occurrence_outside_every_enclosing_range_attributes_to_the_file_node() {
             common::occurrence(&g, &[9, 0, 1]), // outside every range
         ],
     )]);
-    let dir = common::Scratch::new();
-    let p = common::publish(
-        dir.path(),
-        &common::commit(7),
-        &common::bytes(&idx),
-        None,
-        &policy,
-    );
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
+    let snap = common::derive(&common::bytes(&idx), None, &policy);
     assert_eq!(
         reference_groups(&snap, &format!("scip:{g}")),
         BTreeSet::from([
@@ -308,33 +256,19 @@ fn occurrence_of_a_gate_skipped_symbol_is_dropped() {
             common::occurrence(&bad, &[3, 2, 12]), // inside F: would be a REFERENCES edge
         ],
     )]);
-    let dir = common::Scratch::new();
-    let p = common::publish(
-        dir.path(),
-        &common::commit(8),
-        &common::bytes(&idx),
-        None,
-        &policy,
-    );
-    let bytes = common::read(&p);
-    assert!(!bytes.windows(10).any(|w| w == b"CANARY_SYM"));
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
-    let f_node = snap.node(&format!("scip:{f}")).unwrap().unwrap();
-    let graph = snap
-        .neighbours(
-            f_node.id,
-            kaban_codegraph::Depth::new(1, snap.limits()).unwrap(),
-            &[],
-        )
-        .unwrap();
+    let snap = common::derive(&common::bytes(&idx), None, &policy);
     assert!(
-        graph
-            .edges
-            .iter()
-            .all(|e| e.r#type != kaban_codegraph::EdgeType::References),
-        "{graph:?}"
+        !format!("{snap:?}").contains("CANARY_SYM"),
+        "the skipped symbol is in no row"
     );
-    let meta = snap.meta().unwrap();
+    assert!(
+        snap.edges()
+            .iter()
+            .all(|e| e.r#type != EdgeType::References),
+        "{:?}",
+        snap.edges()
+    );
+    let meta = meta(&snap);
     assert_eq!(
         meta["counts:policy_skipped_row"], "3",
         "row, its definition, its reference"
@@ -368,31 +302,18 @@ fn references_weight_equals_the_deduplicated_site_count() {
             common::occurrence(&g, &[4, 2, 3]),
         ],
     )]);
-    let dir = common::Scratch::new();
-    let p = common::publish(
-        dir.path(),
-        &common::commit(0x66),
-        &common::bytes(&idx),
-        None,
-        &policy,
-    );
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
+    let snap = common::derive(&common::bytes(&idx), None, &policy);
     let groups = reference_groups(&snap, &format!("scip:{g}"));
     assert_eq!(groups, BTreeSet::from([(format!("scip:{f}"), 2)]));
-    let conn =
-        rusqlite::Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let weight: i64 = conn
-        .query_row(
-            "SELECT weight FROM edges WHERE type = 'REFERENCES'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(weight, 2, "weight = distinct sites, not producer records");
-    let occurrences: i64 = conn
-        .query_row("SELECT count(*) FROM occurrences", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(occurrences, 4, "F def, G def, two distinct sites");
-    assert_eq!(snap.meta().unwrap()["counts:occurrences"], "4");
+    assert_eq!(
+        common::edges_from(&snap, &format!("scip:{f}"), EdgeType::References),
+        vec![(format!("scip:{g}"), 2)],
+        "weight = distinct sites, not producer records"
+    );
+    assert_eq!(
+        snap.occurrences().len(),
+        4,
+        "F def, G def, two distinct sites"
+    );
+    assert_eq!(meta(&snap)["counts:occurrences"], "4");
 }

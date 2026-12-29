@@ -21,7 +21,7 @@ use kaban_core::ActorId;
 use kaban_core::{
     Actor, MemoryStore, NewNode, NodeId, RememberOutcome, StoreError, WorkspaceId, WriteCtx,
 };
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,34 +31,32 @@ struct VirtualTable {
     table: &'static str,
 }
 
-/// The virtual tables that exist today, frozen (spec 05 SS-24): the SQLite adapter's
-/// `node_fts` in the three historical migrations that (re)create it (retired by 0011, spec 05
-/// SS-16, together with the runtime `node_fts_tri` no source creates any more), and
-/// `kaban-codegraph`'s `symbols_fts`. All are FTS5. A new virtual table is a new named line
-/// here, and only an FTS5 table of the SQLite adapter (its sources or its migrations) may be
-/// added. No `WITHOUT ROWID` and no production `WITH RECURSIVE` exist today, so those two
-/// rules have no allowance at all.
-const VIRTUAL_TABLES: [VirtualTable; 4] = [
+/// The virtual tables of the frozen historical migrations (spec 05 SS-24): the SQLite
+/// adapter's `node_fts` (retired by 0011, spec 05 SS-16, together with the runtime
+/// `node_fts_tri` no source creates any more). All are FTS5. `kaban-codegraph`'s
+/// `symbols_fts` went with the code DB snapshots (spec 11 T16): code reads are kaban-owned
+/// table functions at the statement's view, which supersede SS-24's virtual-table allowance
+/// for them, so no source outside the adapter may declare one. A new virtual table is a new
+/// named line here, and only an FTS5 table of the SQLite adapter (its sources or its
+/// migrations) may be added. No `WITHOUT ROWID` and no production `WITH RECURSIVE` exist
+/// today, so those two rules have no allowance at all.
+const VIRTUAL_TABLES: [VirtualTable; 3] = [
     VirtualTable {
-        path: "crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql",
+        path: "crates/kaban-storage-engine/migrations/0001_spike_baseline.sql",
         table: "node_fts",
     },
     VirtualTable {
-        path: "crates/kaban-store-sqlite/migrations/0004_engine.sql",
+        path: "crates/kaban-storage-engine/migrations/0004_engine.sql",
         table: "node_fts",
     },
     VirtualTable {
-        path: "crates/kaban-store-sqlite/migrations/0005_fts_kind.sql",
+        path: "crates/kaban-storage-engine/migrations/0005_fts_kind.sql",
         table: "node_fts",
-    },
-    VirtualTable {
-        path: "crates/kaban-codegraph/src/schema.rs",
-        table: "symbols_fts",
     },
 ];
 
 /// The SQLite adapter: the only crate that may gain an FTS5 allowance.
-const ADAPTER: &str = "crates/kaban-store-sqlite/";
+const ADAPTER: &str = "crates/kaban-storage-engine/";
 
 /// The workspace root: this crate's manifest directory is `<root>/crates/kaban`.
 fn workspace_root() -> PathBuf {
@@ -478,15 +476,15 @@ fn violations(relative: &Path, source: &str) -> Vec<String> {
 #[test]
 fn no_new_non_portable_sql_in_production_sources_or_migrations() {
     // planted violations, on invented sources, before the tree is read
-    let migration = Path::new("crates/kaban-store-sqlite/migrations/0009_new.sql");
+    let migration = Path::new("crates/kaban-storage-engine/migrations/0009_new.sql");
     assert_eq!(
         violations(
             migration,
             "-- WITHOUT ROWID in a comment\nCREATE TABLE t(a INTEGER PRIMARY KEY) without  rowid;\nCREATE VIRTUAL TABLE pack_fts USING fts5(text);\n"
         ),
         [
-            "crates/kaban-store-sqlite/migrations/0009_new.sql:2: WITHOUT ROWID: CREATE TABLE t(a INTEGER PRIMARY KEY) without  rowid;",
-            "crates/kaban-store-sqlite/migrations/0009_new.sql:3: VIRTUAL TABLE: CREATE VIRTUAL TABLE pack_fts USING fts5(text);",
+            "crates/kaban-storage-engine/migrations/0009_new.sql:2: WITHOUT ROWID: CREATE TABLE t(a INTEGER PRIMARY KEY) without  rowid;",
+            "crates/kaban-storage-engine/migrations/0009_new.sql:3: VIRTUAL TABLE: CREATE VIRTUAL TABLE pack_fts USING fts5(text);",
         ],
         "a new migration's WITHOUT ROWID and its unnamed FTS5 table are rejected"
     );
@@ -498,9 +496,9 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
             "CREATE TABLE t(a INTEGER PRIMARY KEY)\n  WITHOUT /* kept\n  rowid-less */\n  ROWID;\nWITH -- recursion\n  RECURSIVE r(i) AS (VALUES(1)) SELECT i FROM r;\nCREATE VIRTUAL\n  TABLE pack_fts\n  USING fts5(text);\n"
         ),
         [
-            "crates/kaban-store-sqlite/migrations/0009_new.sql:2: WITHOUT ROWID: WITHOUT /* kept",
-            "crates/kaban-store-sqlite/migrations/0009_new.sql:5: WITH RECURSIVE: WITH -- recursion",
-            "crates/kaban-store-sqlite/migrations/0009_new.sql:7: VIRTUAL TABLE: CREATE VIRTUAL",
+            "crates/kaban-storage-engine/migrations/0009_new.sql:2: WITHOUT ROWID: WITHOUT /* kept",
+            "crates/kaban-storage-engine/migrations/0009_new.sql:5: WITH RECURSIVE: WITH -- recursion",
+            "crates/kaban-storage-engine/migrations/0009_new.sql:7: VIRTUAL TABLE: CREATE VIRTUAL",
         ],
         "a multiline migration construct is found at its first token"
     );
@@ -518,16 +516,16 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
     );
     // Rust string literals spanning lines (c-3): a literal newline, a `\` continuation and a
     // raw string; the finding names the line of the first token
-    let adapter = Path::new("crates/kaban-store-sqlite/src/x.rs");
+    let adapter = Path::new("crates/kaban-storage-engine/src/x.rs");
     assert_eq!(
         violations(
             adapter,
             "const A: &str = \"CREATE TABLE t(a)\n    WITHOUT\n    ROWID\";\nconst B: &str = \"WITH \\\n    RECURSIVE r(i) AS (VALUES(1))\";\nlet c = r#\"CREATE VIRTUAL\n    TABLE other USING fts5(x)\"#;\n"
         ),
         [
-            "crates/kaban-store-sqlite/src/x.rs:2: WITHOUT ROWID: WITHOUT",
-            "crates/kaban-store-sqlite/src/x.rs:4: WITH RECURSIVE: const B: &str = \"WITH \\",
-            "crates/kaban-store-sqlite/src/x.rs:6: VIRTUAL TABLE: let c = r#\"CREATE VIRTUAL",
+            "crates/kaban-storage-engine/src/x.rs:2: WITHOUT ROWID: WITHOUT",
+            "crates/kaban-storage-engine/src/x.rs:4: WITH RECURSIVE: const B: &str = \"WITH \\",
+            "crates/kaban-storage-engine/src/x.rs:6: VIRTUAL TABLE: let c = r#\"CREATE VIRTUAL",
         ],
         "a construct split across the lines of one Rust string is found at its first token"
     );
@@ -540,66 +538,54 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
         Vec::<String>::new(),
         "comments and char literals are lexed past"
     );
-    let baseline = Path::new("crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql");
+    let baseline = Path::new("crates/kaban-storage-engine/migrations/0001_spike_baseline.sql");
     assert_eq!(
         violations(
             baseline,
             "CREATE VIRTUAL TABLE node_fts USING fts5(text,summary,tokenize='porter unicode61');\nCREATE VIRTUAL TABLE node_fts USING rtree(id, a, b);\nCREATE VIRTUAL TABLE node_fts USING rtree(id, a, b); -- USING fts5\n"
         ),
         [
-            "crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql:2: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id, a, b);",
-            "crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql:3: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id, a, b); -- USING fts5",
+            "crates/kaban-storage-engine/migrations/0001_spike_baseline.sql:2: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id, a, b);",
+            "crates/kaban-storage-engine/migrations/0001_spike_baseline.sql:3: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id, a, b); -- USING fts5",
         ],
         "a named allowance admits its FTS5 table only; a trailing comment names no module"
     );
     // the retired runtime table has no allowance left: a source that recreated it would fail
     assert_eq!(
         violations(
-            Path::new("crates/kaban-store-sqlite/src/trigram.rs"),
+            Path::new("crates/kaban-storage-engine/src/trigram.rs"),
             "\"CREATE VIRTUAL TABLE node_fts_tri USING fts5(text,summary,tokenize='trigram');\"\n"
         ),
         [
-            "crates/kaban-store-sqlite/src/trigram.rs:1: VIRTUAL TABLE: \"CREATE VIRTUAL TABLE node_fts_tri USING fts5(text,summary,tokenize='trigram');\""
+            "crates/kaban-storage-engine/src/trigram.rs:1: VIRTUAL TABLE: \"CREATE VIRTUAL TABLE node_fts_tri USING fts5(text,summary,tokenize='trigram');\""
         ],
         "node_fts_tri was retired with FTS5 (spec 05 SS-16)"
     );
     // every declaration is judged on its own (c-4): the allowed one does not cover the next
-    let engine = Path::new("crates/kaban-store-sqlite/migrations/0005_fts_kind.sql");
+    let engine = Path::new("crates/kaban-storage-engine/migrations/0005_fts_kind.sql");
     assert_eq!(
         violations(
             engine,
             "CREATE VIRTUAL TABLE node_fts USING fts5(text); CREATE VIRTUAL TABLE extra USING rtree(id,min_x,max_x);\nCREATE VIRTUAL TABLE node_fts USING rtree(id,min_x,max_x); -- USING fts5\n"
         ),
         [
-            "crates/kaban-store-sqlite/migrations/0005_fts_kind.sql:1: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING fts5(text); CREATE VIRTUAL TABLE extra USING rtree(id,min_x,max_x);",
-            "crates/kaban-store-sqlite/migrations/0005_fts_kind.sql:2: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id,min_x,max_x); -- USING fts5",
+            "crates/kaban-storage-engine/migrations/0005_fts_kind.sql:1: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING fts5(text); CREATE VIRTUAL TABLE extra USING rtree(id,min_x,max_x);",
+            "crates/kaban-storage-engine/migrations/0005_fts_kind.sql:2: VIRTUAL TABLE: CREATE VIRTUAL TABLE node_fts USING rtree(id,min_x,max_x); -- USING fts5",
         ],
         "two declarations on one line are two judgements; the module is the declaration's own"
     );
-    let codegraph = Path::new("crates/kaban-codegraph/src/schema.rs");
     assert_eq!(
         violations(
-            codegraph,
-            "\"CREATE VIRTUAL TABLE symbols_fts USING fts5(name, key);\"\n\"CREATE VIRTUAL TABLE symbols_tri USING fts5(name);\"\n"
-        ),
-        [
-            "crates/kaban-codegraph/src/schema.rs:2: VIRTUAL TABLE: \"CREATE VIRTUAL TABLE symbols_tri USING fts5(name);\""
-        ],
-        "codegraph keeps symbols_fts and gains nothing else"
-    );
-    assert_eq!(
-        violations(
-            Path::new("crates/kaban-store-sqlite/migrations/0001_spike_baseline.sql"),
+            Path::new("crates/kaban-storage-engine/migrations/0001_spike_baseline.sql"),
             "CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(\n"
         ),
         Vec::<String>::new(),
         "a frozen historical migration keeps its node_fts"
     );
-    // the allowlist itself stays narrow: FTS5 in the adapter, plus codegraph's symbols_fts
+    // the allowlist itself stays narrow: FTS5 in the adapter only
     for a in &VIRTUAL_TABLES {
         assert!(
-            a.path.starts_with(ADAPTER)
-                || (a.path == "crates/kaban-codegraph/src/schema.rs" && a.table == "symbols_fts"),
+            a.path.starts_with(ADAPTER),
             "{} names a virtual table outside the SQLite adapter",
             a.path
         );
@@ -608,9 +594,8 @@ fn no_new_non_portable_sql_in_production_sources_or_migrations() {
     let root = workspace_root();
     let files = sources(&root);
     for reached in [
-        "crates/kaban-store-sqlite/schema.sql",
-        "crates/kaban-codegraph/src/schema.rs",
-        "crates/kaban-store-sqlite/src/sqlite.rs",
+        "crates/kaban-storage-engine/schema.sql",
+        "crates/kaban-storage-engine/src/sqlite.rs",
     ] {
         assert!(
             files.iter().any(|p| p == Path::new(reached)),

@@ -385,6 +385,8 @@ fn host_registry_is_an_input_of_the_rust_run(isolation_off: bool) {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",
@@ -527,6 +529,8 @@ fn checkout_cc_is_never_the_linker(isolation_off: bool) {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",
@@ -540,21 +544,16 @@ fn checkout_cc_is_never_the_linker(isolation_off: bool) {
         !marker.exists(),
         "index: the checkout cc must never execute"
     );
-    let snapshot = home
-        .join("codegraph")
-        .join(&id)
-        .join(format!("{}.cg.db", head(&repo)));
+    // the project database is opened only to import a finished run
+    let db = home.with_file_name("kaban.db");
     if refused {
         assert_eq!(code(&out), 4, "{}", stderr(&out));
         assert_eq!(json(&out)["class"], "rust_linker_refused");
-        assert!(!snapshot.exists(), "nothing ran, nothing published");
+        assert!(!db.exists(), "nothing ran, nothing imported");
         return;
     }
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(
-        snapshot.is_file(),
-        "the run proceeded with the system linker"
-    );
+    assert!(db.is_file(), "the run proceeded with the system linker");
     let log = fs::read_to_string(
         home.join("codegraph")
             .join(&id)
@@ -747,6 +746,8 @@ fn producer_answering_protocol_1_is_refused_through_doctor_and_index() {
         &home,
         &[
             "index",
+            "--db",
+            &home.with_file_name("kaban.db").display().to_string(),
             "--repo",
             repo.to_str().unwrap(),
             "--lang",

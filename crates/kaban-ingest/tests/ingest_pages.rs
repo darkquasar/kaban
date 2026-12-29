@@ -474,7 +474,7 @@ async fn current_policy_rejection_does_not_mark_unchanged_source_stale() {
 async fn next_survives_store_close_and_reopen_without_a_process_cache() {
     use kaban_api::KabanApi;
     use kaban_ingest::jobs::next::next;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     let (rig, api, job) = tokio::task::spawn_blocking(|| {
         persisted_fixture_with(
             "restart",

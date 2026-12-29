@@ -1,88 +1,142 @@
-//! Snapshot assembly and deterministic publication (stage1-spec §4.1 file protocol, G1-N5;
-//! stage1-plan CG3.2, CG3.3). [`Rows::derive`] composes the derivation modules into the row
-//! tables of one snapshot (rows, structural edges, occurrences and `REFERENCES`, `TESTED_BY` in
-//! both forms, `ident_terms` re-scanned by the formed-string gate, `symbols_fts` rebuilt);
-//! [`publish_admitted`] re-scans every `meta` value (the `indexer:<lang>` text and the
-//! caller-supplied strings included, RU1-1) and refuses before any file exists, then creates
-//! `<commit40>.cg.db.tmp-<pid>` through the admitted directory handle (`O_CREAT|O_EXCL|
-//! O_NOFOLLOW`, 0600, U1 residual 1), writes the tables through `kaban_codegraph::write` into
-//! that very inode (the finalized SQLite image is copied to the retained descriptor: no path
-//! of the directory is ever spelled, U2 RU2-10), confirms the name still points at it,
-//! fsyncs the file, publishes it with a no-overwrite rename relative to the
-//! handle and fsyncs the directory through the same handle. A directory `fsync` failure
-//! after the rename is [`PublishError::Unsynced`] (`published_unsynced`, U1 residual 3): the
-//! snapshot is present at its final name, a `<commit40>.cg.db.unsynced` marker (0600) beside it
-//! tells the next `status`/`index` run to re-verify it rather than trust it, and the exit is
-//! non-zero. The directory fsync is injectable ([`DirFsync`]) so the failure is testable.
-//! [`publish`] is the path-spelled convenience: it canonicalises and re-walks `dir` into a
-//! handle (a symlink component refuses) and calls `publish_admitted`. `meta` carries no
-//! timestamp and no random value; `VACUUM` runs last inside `write::finish`. `Rows` has no
-//! public field (RU1-2): it is built by [`Rows::derive`] and read through accessors.
+//! One commit's code graph (stage1-plan CG3.2, CG3.3; spec 11 T16). [`Rows::derive`] composes
+//! the derivation modules into the rows of one commit (rows, structural edges, occurrences and
+//! `REFERENCES`, `TESTED_BY` in both forms); [`Rows::meta_rows`] re-scans every `meta` value
+//! (the `indexer:<lang>` text and the caller-supplied strings included, RU1-1) and masks a
+//! hit; [`Rows::code_layer`] maps the rows to the `CodeLayerInput` that `apply_batch` imports.
+//! `meta` carries no timestamp and no random value. `Rows` has no public field (RU1-2): it is
+//! built by [`Rows::derive`] and read through accessors.
 //!
 //! ```text
 //!   Admitted A, Option<Admitted B>  ==> Rows::derive ==> Rows { files, symbols, edges, ... }
-//!                                                             |
-//!   publish_admitted(&DirHandle, &rows, &meta, &policy, dir_fsync)
 //!       ==> meta_rows (formed meta scan, a hit is masked and counted)
-//!       ==> fd = openat(handle, tmp, EXCL|NOFOLLOW|RDWR, 0600) ==> write::* (retained fd)
-//!       ==> statat(handle, tmp, NOFOLLOW) has the same (dev, ino) as fd, else TempSwapped
-//!       ==> fsync(fd) ==> renameat_with(handle, tmp, handle, final, NOREPLACE)
-//!       ==> dir_fsync(handle) ok ==> Published { name, bytes } | err ==> Unsynced { name } + marker
+//!       ==> code_layer ==> WriteBatch.code_layer ==> apply_batch (the project database)
 //! ```
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use kaban_codegraph::identity::DirHandle;
-use kaban_codegraph::schema::{Confidence, EdgeType, NodeId, SCHEMA_VERSION, SYMBOLS_FTS_VERSION};
 use kaban_codegraph::symbol::{self, Descriptor};
-use kaban_codegraph::write::{
-    self, EdgeRow, EdgeTypeRow, FileRow, OccurrenceRow, SnippetRow, SymbolRow,
-};
-use kaban_codegraph::{IdentityError, IsolationTier, WriteError};
+use kaban_codegraph::{EdgeType, FileId, IsolationTier, NodeId, NodeKind, Range};
 use kaban_policy::Policy;
-use rustix::fs::{Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
-use std::os::fd::{AsFd, BorrowedFd};
 use thiserror::Error;
 
-use crate::derive::{self, Counts, Dangling};
+use crate::derive::{self, Counts};
 use crate::gate::{self, Admitted, GateCounts, WarningClass};
-use crate::ident_terms;
 use crate::ranges::{RangeForm, RangeForms};
 use crate::union::{self, UNION_REASON};
+use std::borrow::Cow;
+
+/// Why [`Rows::from_scip`] failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DeriveError {
+    /// Decode or committed-source classification failed.
+    #[error("index decode or classification failed")]
+    Gate(crate::IndexError),
+    /// An index names another project root.
+    #[error("project root mismatch")]
+    ProjectRoot,
+}
 
 /// The `scip` crate pin the schema was read from (`meta.scip_version`).
 pub const SCIP_VERSION: &str = "0.10.0";
 
-/// The snapshot's suffixes (stage1-spec §4.1).
-const FINAL_SUFFIX: &str = ".cg.db";
-const TMP_INFIX: &str = ".tmp-";
-/// The marker beside a snapshot whose directory fsync failed (U1 residual 3).
-const UNSYNCED_SUFFIX: &str = ".cg.db.unsynced";
-
-/// The directory `fsync` after the rename, injectable for the `published_unsynced` test
-/// (U1 residual 3); production passes [`dir_fsync`].
-pub type DirFsync = fn(BorrowedFd<'_>) -> Result<(), Errno>;
-
-/// The production directory fsync: the admitted handle is `O_PATH` (no I/O through it), so the
-/// directory is reopened as `.` relative to the handle (`O_RDONLY|O_DIRECTORY`, still never
-/// through a path string) and that descriptor is fsynced.
-///
-/// # Errors
-/// The errno of the reopen or of `fsync`.
-pub fn dir_fsync(fd: BorrowedFd<'_>) -> Result<(), Errno> {
-    let dir = rustix::fs::openat(
-        fd,
-        ".",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    rustix::fs::fsync(&dir)
-}
-
 /// A 40-hex commit id, validated once: the one commit type of the workspace (spec 11 T5).
 pub use kaban_core::CommitSha as Commit;
+
+/// `meta.schema_version` of the rows' shape (stage1-spec §7).
+const SCHEMA_VERSION: u32 = 1;
+
+/// `meta.symbols_fts_version` (cg-join-v1 §8).
+const SYMBOLS_FTS_VERSION: u32 = 1;
+
+/// One file row; `id` is the 1-based position in `path` byte order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    /// The 1-based position.
+    pub id: FileId,
+    /// Repository-relative path (gated, byte order is the sort key).
+    pub path: String,
+    /// Language name (closed set, `kaban-index`'s detection).
+    pub language: String,
+    /// Test file by the per-language rule (stage1-spec §4.3).
+    pub is_test: bool,
+    /// Line count.
+    pub lines: u32,
+}
+
+/// One symbol row; `id` is the 1-based position in `ref` byte order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolRow {
+    /// The 1-based position.
+    pub id: NodeId,
+    /// `symbol | local | file`.
+    pub kind: NodeKind,
+    /// Exact row identity (`scip:`, `local:`, `file:`), the sort key.
+    pub r#ref: String,
+    /// The raw SCIP symbol; `None` for a file node.
+    pub scip: Option<String>,
+    /// The normalised key; `kind = symbol` only.
+    pub key: Option<String>,
+    /// SCIP `SymbolInformation.Kind` name, or `File`.
+    pub label: String,
+    /// The last descriptor's identifier (G1-F1), or the file name.
+    pub name: String,
+    /// The defining file.
+    pub file_id: Option<FileId>,
+    /// Definition range.
+    pub def: Option<Range>,
+    /// Enclosing range.
+    pub enc: Option<Range>,
+    /// Signature text, gated.
+    pub signature: Option<String>,
+    /// Documentation text, gated.
+    pub doc: Option<String>,
+    /// Defined outside the repository (placeholder rows are external).
+    pub external: bool,
+    /// Defined in a test file.
+    pub is_test: bool,
+    /// The deterministic identifier split of cg-join-v1 §8 (built by CG3.3; empty allowed).
+    pub ident_terms: String,
+}
+
+/// One edge row; sorted by `(src, type, dst)` which equals `(src ref, type text, dst ref)`
+/// because ids are `ref`-order positions (`type` compares as its stored text, §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeRow {
+    /// Source node.
+    pub src: NodeId,
+    /// Target node.
+    pub dst: NodeId,
+    /// The edge type.
+    pub r#type: EdgeType,
+    /// Site count for `REFERENCES`, 1 otherwise.
+    pub weight: u32,
+}
+
+/// One occurrence row; sorted by `(file_id, sl, sc, el, ec, symbol_id, roles)` which equals
+/// the `(file path, sl, sc, el, ec, symbol ref, roles)` order of §4.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OccurrenceRow {
+    /// The occurring symbol.
+    pub symbol_id: NodeId,
+    /// The document.
+    pub file_id: FileId,
+    /// The site.
+    pub range: Range,
+    /// SCIP `SymbolRole` bits.
+    pub roles: u32,
+    /// The enclosing symbol by `enclosing_range`, `None` when attributed to the file.
+    pub enclosing_id: Option<NodeId>,
+}
+
+/// One snippet row; sorted by `symbol_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetRow {
+    /// The symbol.
+    pub symbol_id: NodeId,
+    /// Bounded, scanned text (G1-S1).
+    pub text: String,
+}
 
 /// The provenance facts of G1-S5 (OWN-29), recorded verbatim in `meta`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +228,156 @@ impl Rows {
             commit,
             kaban_core::process::InheritedFds::Refuse,
         )
+    }
+
+    /// The one pipeline from `index.scip` bytes to rows (S0 7 I-8, DEL-06: SCIP is decoded
+    /// here only): decode and gate run A (and run B), check the project root, admit, derive
+    /// with the committed-source test classification, then collect the snippets.
+    ///
+    /// # Errors
+    /// [`DeriveError::Gate`] for decode or classification, [`DeriveError::ProjectRoot`] when an
+    /// index names another root.
+    pub fn from_scip(
+        a: &[u8],
+        b: Option<&[u8]>,
+        policy: &Policy,
+        repo: &Path,
+        commit: &Commit,
+    ) -> Result<Self, DeriveError> {
+        let a = crate::scip_read::decode_and_gate(a, policy).map_err(DeriveError::Gate)?;
+        let b = b
+            .map(|bytes| crate::scip_read::decode_and_gate(bytes, policy))
+            .transpose()
+            .map_err(DeriveError::Gate)?;
+        // the root is validated as an identity parsed before the gate (df23-6): a meta hit on
+        // its text is masked and counted by admission, never a refusal
+        for gated in std::iter::once(&a).chain(b.as_ref()) {
+            derive::check_project_root(&gated.metadata().project_root_identity, repo)
+                .map_err(|_| DeriveError::ProjectRoot)?;
+        }
+        let admitted_a = gate::admit_index(&a);
+        let admitted_b = b.as_ref().map(gate::admit_index);
+        let mut rows =
+            Self::derive_committed(&admitted_a, admitted_b.as_ref(), policy, repo, commit)
+                .map_err(DeriveError::Gate)?;
+        // CG8.2: the snippets come from `git cat-file blob <commit>:<path>` through the pinned git,
+        // gated as free fields before they are rows (never the working tree)
+        let snippets = crate::snippets::collect(repo, commit.as_str(), &rows, policy);
+        rows.set_snippets(snippets);
+        Ok(rows)
+    }
+
+    /// The rows as one commit's code graph for `apply_batch` (spec 11 T16, PC-12): every row
+    /// a node keyed by its stable key (a symbol by its normalised key, a file by its path, a
+    /// local by its file and definition position), its occurrences and snippet attached, and
+    /// every edge between two keys. `repo` is the indexed repository's identity, `parent` the
+    /// commit whose view the layer goes over, `committed_at_ms` the commit time and `meta` the
+    /// view's meta rows ([`Self::meta_rows`]).
+    #[must_use]
+    pub fn code_layer(
+        &self,
+        repo: &str,
+        commit: &Commit,
+        parent: Option<&Commit>,
+        committed_at_ms: i64,
+        meta: Vec<(String, String)>,
+    ) -> kaban_core::CodeLayerInput {
+        use kaban_core::{CodeNode, CodeOccurrence};
+        let paths: BTreeMap<i64, &str> = self
+            .files
+            .iter()
+            .map(|f| (f.id.0, f.path.as_str()))
+            .collect();
+        let path = |id: FileId| paths.get(&id.0).map(|p| (*p).to_owned());
+        let languages: BTreeMap<i64, &str> = self
+            .files
+            .iter()
+            .map(|f| (f.id.0, f.language.as_str()))
+            .collect();
+        let key = |s: &SymbolRow| match s.kind {
+            NodeKind::Symbol => s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
+            NodeKind::File => s.file_id.and_then(path).unwrap_or_else(|| s.r#ref.clone()),
+            NodeKind::Local => match (s.file_id.and_then(path), s.def) {
+                (Some(p), Some(d)) => format!("{p}:{}:{}", d.sl, d.sc),
+                _ => s.r#ref.clone(),
+            },
+        };
+        let keys: BTreeMap<i64, String> = self.symbols.iter().map(|s| (s.id.0, key(s))).collect();
+        let key_of = |id: NodeId| keys.get(&id.0).cloned().unwrap_or_default();
+        let mut occurrences: BTreeMap<i64, Vec<CodeOccurrence>> = BTreeMap::new();
+        for o in &self.occurrences {
+            let Some(file) = path(o.file_id) else {
+                continue;
+            };
+            occurrences
+                .entry(o.symbol_id.0)
+                .or_default()
+                .push(CodeOccurrence {
+                    file,
+                    range: o.range,
+                    roles: o.roles,
+                    enclosing: o.enclosing_id.map(key_of),
+                });
+        }
+        let snippets: BTreeMap<i64, &str> = self
+            .snippets
+            .iter()
+            .map(|s| (s.symbol_id.0, s.text.as_str()))
+            .collect();
+        let nodes = self
+            .symbols
+            .iter()
+            .map(|s| {
+                let occurrences = occurrences.remove(&s.id.0).unwrap_or_default();
+                let file = s.file_id.and_then(path);
+                // the roles of the definition occurrence (SCIP `Definition` is bit 1)
+                let roles = occurrences
+                    .iter()
+                    .find(|o| o.roles & 1 != 0 && Some(o.range) == s.def)
+                    .map_or(0, |o| o.roles);
+                CodeNode {
+                    key: key(s),
+                    kind: s.kind,
+                    name: s.name.clone(),
+                    label: s.label.clone(),
+                    path: file.clone(),
+                    signature: s.signature.clone(),
+                    doc: s.doc.clone(),
+                    external: s.external,
+                    file: if s.kind == NodeKind::File { None } else { file },
+                    def: s.def,
+                    enclosing: s.enc,
+                    roles,
+                    occurrences,
+                    snippet: snippets.get(&s.id.0).map(|t| (*t).to_owned()),
+                    raw: s.scip.clone(),
+                    language: (s.kind == NodeKind::File)
+                        .then(|| s.file_id.and_then(|f| languages.get(&f.0)))
+                        .flatten()
+                        .map(|l| (*l).to_owned()),
+                    is_test: s.is_test,
+                }
+            })
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .map(|e| kaban_core::CodeEdge {
+                src: key_of(e.src),
+                rel: e.r#type,
+                dst: key_of(e.dst),
+                weight: e.weight,
+            })
+            .collect();
+        kaban_core::CodeLayerInput {
+            repo: repo.to_owned(),
+            commit: commit.clone(),
+            parent: parent.cloned(),
+            committed_at_ms,
+            nodes,
+            edges,
+            meta,
+        }
     }
 
     /// [`Self::derive_committed`] with an explicit git descriptor policy for in-process
@@ -367,47 +571,6 @@ impl Rows {
             out.push(WarningClass::SourceClassifiedByPath);
         }
         out
-    }
-
-    /// The `edge_types` derivation table of stage1-spec §4.3, materialised (sorted by type).
-    #[must_use]
-    pub fn edge_types() -> Vec<EdgeTypeRow> {
-        EdgeType::ALL
-            .into_iter()
-            .map(|t| {
-                let (source, confidence) = match t {
-                    EdgeType::Contains => (
-                        "descriptor grammar of the gated SymbolInformation.symbol",
-                        Confidence::Measured,
-                    ),
-                    EdgeType::DefinedIn => {
-                        ("Occurrence.symbol_roles & Definition", Confidence::Measured)
-                    }
-                    EdgeType::Implements => (
-                        "Relationship.is_implementation, endpoints not both members",
-                        Confidence::Measured,
-                    ),
-                    EdgeType::ImplementsMember => (
-                        "Relationship.is_implementation, endpoints both Method or MethodSpecification",
-                        Confidence::Measured,
-                    ),
-                    EdgeType::References => (
-                        "non-definition occurrence inside the enclosing range of E, else the file node",
-                        Confidence::Rule,
-                    ),
-                    EdgeType::TestedBy => (
-                        "reference form: occurrences in test files (rule); naming form: file names (heuristic)",
-                        Confidence::Heuristic,
-                    ),
-                    EdgeType::TypeOf => ("Relationship.is_type_definition", Confidence::Measured),
-                };
-                EdgeTypeRow {
-                    r#type: t,
-                    source: source.to_owned(),
-                    confidence,
-                }
-            })
-            .collect()
     }
 
     /// The `meta` rows, sorted by key (stage1-spec §4.1 keys plus `scip_range_form`,
@@ -735,6 +898,30 @@ fn fold_forms(a: RangeForms, b: RangeForms) -> RangeForms {
     }
 }
 
+/// The space-joined, lowercased, de-duplicated terms of the three inputs, in order.
+#[must_use]
+pub fn snapshot_terms(name: &str, key_last_descriptor: &str, label: &str) -> String {
+    let mut seen: Vec<Cow<'_, str>> = Vec::new();
+    for input in [name, key_last_descriptor, label] {
+        for term in kaban_core::ident::split_terms(input) {
+            let lower = lowercase(term);
+            if !seen.contains(&lower) {
+                seen.push(lower);
+            }
+        }
+    }
+    seen.join(" ")
+}
+
+/// Lowercase without allocating when the term already is (own-cow-conditional).
+fn lowercase(term: &str) -> Cow<'_, str> {
+    if term.chars().any(char::is_uppercase) {
+        Cow::Owned(term.to_lowercase())
+    } else {
+        Cow::Borrowed(term)
+    }
+}
+
 /// `symbols.ident_terms` from the gated `name`, the last descriptor of `key` (the symbol
 /// string for a local, nothing for a file node) and `label`, re-scanned as a formed string
 /// (G1-S1 step 3): a hit empties the field. Returns the number emptied (`policy_dropped`).
@@ -748,7 +935,7 @@ fn fill_ident_terms(symbols: &mut [SymbolRow], policy: &Policy) -> u64 {
             .and_then(|s| symbol::parse(s).ok())
             .and_then(|sym| sym.descriptors.last().map(descriptor_text))
             .unwrap_or_default();
-        let terms = ident_terms::build(&row.name, &last, &row.label);
+        let terms = snapshot_terms(&row.name, &last, &row.label);
         let verdict = policy.scan(&terms);
         if verdict.rejected || !verdict.hits.is_empty() {
             dropped += 1;
@@ -786,148 +973,6 @@ fn tool_text(a: &Admitted<'_>) -> String {
     parts.join(" ")
 }
 
-/// Why a publication failed. The path is not part of the text: the caller knows it.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum PublishError {
-    /// The final name already exists (`RENAME_NOREPLACE` refused; the temp file is removed).
-    #[error("snapshot already published")]
-    Exists,
-    /// The temp name already exists (a concurrent writer with the same pid, or a leftover).
-    #[error("temp file exists")]
-    TempExists,
-    /// The file at the temp name after the write is not the inode created through the
-    /// directory handle (replaced during the write): nothing is published.
-    #[error("temp file replaced during the write")]
-    TempSwapped,
-    /// A filesystem call failed (open, fsync, rename), as its errno class.
-    #[error("filesystem: {0}")]
-    Fs(#[source] Errno),
-    /// A write helper refused or SQLite failed.
-    #[error("write: {0}")]
-    Write(#[from] WriteError),
-    /// An edge endpoint without a row (a derivation bug; nothing is written).
-    #[error("{0}")]
-    Dangling(#[from] Dangling),
-    /// The rename succeeded but the directory `fsync` after it failed (`published_unsynced`,
-    /// U1 residual 3): the snapshot exists under `name` in the admitted directory and may not
-    /// be durable; the `.unsynced` marker beside it makes the next run re-verify it. Exit
-    /// non-zero.
-    #[error("published_unsynced: {source}")]
-    Unsynced {
-        /// The final name of the snapshot that was published (`<commit40>.cg.db`).
-        name: String,
-        /// The fsync errno.
-        #[source]
-        source: Errno,
-    },
-    /// The path-spelled `dir` could not be walked into an admitted handle (a symlink component,
-    /// not a directory).
-    #[error("directory refused: {0}")]
-    Dir(#[from] IdentityError),
-}
-
-impl PublishError {
-    /// The fixed class text of this failure (the JSON report's `class`).
-    #[must_use]
-    pub const fn class(&self) -> &'static str {
-        match self {
-            Self::Exists => "snapshot_exists",
-            Self::TempExists => "temp_exists",
-            Self::TempSwapped => "temp_swapped",
-            Self::Fs(_) => "fs",
-            Self::Write(_) => "write",
-            Self::Dangling(_) => "dangling",
-            Self::Unsynced { .. } => "published_unsynced",
-            Self::Dir(_) => "data_dir_refused",
-        }
-    }
-
-    /// The process exit code of G1-F7/§7: every publication failure is 1 (`published_unsynced`
-    /// included: the run is not `ok`; a meta policy hit is masked, never a failure, DF-3).
-    #[must_use]
-    pub const fn exit_code(&self) -> u8 {
-        1
-    }
-}
-
-/// Whether `<dir>/<commit40>.cg.db` carries the `.unsynced` marker of a publication whose
-/// directory fsync failed: the snapshot is present but the next run re-verifies it (opens it
-/// afresh, `quick_check` memo not trusted) before using it.
-#[must_use]
-pub fn is_unsynced(dir: &DirHandle, commit: &Commit) -> bool {
-    rustix::fs::statat(
-        dir,
-        format!("{commit}{UNSYNCED_SUFFIX}"),
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .is_ok()
-}
-
-/// Remove the `.unsynced` marker of `commit` after a successful re-verification.
-///
-/// # Errors
-/// [`PublishError::Fs`] when the unlink fails for a reason other than absence.
-pub fn clear_unsynced(dir: &DirHandle, commit: &Commit) -> Result<(), PublishError> {
-    match rustix::fs::unlinkat(
-        dir,
-        format!("{commit}{UNSYNCED_SUFFIX}"),
-        rustix::fs::AtFlags::empty(),
-    ) {
-        Ok(()) | Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(PublishError::Fs(e)),
-    }
-}
-
-impl From<Errno> for PublishError {
-    fn from(e: Errno) -> Self {
-        Self::Fs(e)
-    }
-}
-
-/// Best-effort removal of the created temp file unless publication succeeded. Preserve a
-/// name known to refer to a replacement; this identity check and unlink are not atomic.
-struct TempGuard<'a> {
-    dir: &'a DirHandle,
-    name: &'a str,
-    identity: rustix::fs::Stat,
-    armed: bool,
-}
-
-impl Drop for TempGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && rustix::fs::statat(self.dir, self.name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| {
-                    (stat.st_dev, stat.st_ino) == (self.identity.st_dev, self.identity.st_ino)
-                })
-        {
-            let _ = rustix::fs::unlinkat(self.dir, self.name, rustix::fs::AtFlags::empty());
-        }
-    }
-}
-
-/// Publish `rows` as `<dir>/<commit40>.cg.db` through the §4.1 file protocol and return the
-/// final path (the canonical directory plus the published name). `dir` is spelled as a path
-/// here: it is canonicalised and re-walked component by component into a handle (a symlink
-/// component refuses, U1 residual 2) and the publication goes through [`publish_admitted`]
-/// with the production directory fsync.
-///
-/// # Errors
-/// [`PublishError`]: the walk, an existing final or temp name, a filesystem
-/// error, a write helper refusal (best-effort cleanup of the created temp file), `Unsynced`.
-pub fn publish(
-    dir: &Path,
-    rows: &Rows,
-    meta: &Meta,
-    policy: &Policy,
-) -> Result<PathBuf, PublishError> {
-    let canonical = std::fs::canonicalize(dir).map_err(IdentityError::from)?;
-    let handle = kaban_codegraph::identity::walk(&canonical)?;
-    let published = publish_admitted(&handle, rows, meta, policy, dir_fsync)?;
-    Ok(canonical.join(published.name))
-}
-
 /// The `meta` rows ready to write (DF-3): every value re-scanned, hits replaced by their
 /// redaction; the count and the rule ids for the report (rule ids only).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -938,223 +983,4 @@ pub struct MetaRows {
     pub policy_redacted_meta: u64,
     /// The rule ids behind them, deduplicated.
     pub rule_ids: Vec<String>,
-}
-
-/// What [`publish_admitted`] produced: the final name inside the admitted directory, the
-/// size of the published file (`fstat` of the written inode) and the meta redactions (DF-3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Published {
-    /// `<commit40>.cg.db`.
-    pub name: String,
-    /// The published file's size in bytes.
-    pub bytes: u64,
-    /// Masked meta values (`counts:policy_redacted_meta`).
-    pub policy_redacted_meta: u64,
-    /// Their rule ids, deduplicated (for `policy_redacted_meta_per_indexer`).
-    pub policy_redacted_meta_rules: Vec<String>,
-}
-
-/// Publish `rows` as `<commit40>.cg.db` inside the admitted directory `dir` (U1 residual 1 and
-/// U2 RU2-10: the handle is the only spelling of the directory; the temp file is created
-/// through it, the finalized SQLite image is copied to that created descriptor, the name
-/// is confirmed to still point at that inode, and the rename and the directory fsync go
-/// through the handle; no caller string is involved). The `meta` values are re-scanned under
-/// `policy` first (RU1-1): a hit refuses before the temp file. `dir_fsync` is the directory
-/// fsync after the rename ([`dir_fsync`] in production): its failure is `Unsynced` (U1
-/// residual 3).
-///
-/// # Errors
-/// [`PublishError`]: a meta policy hit, an existing final or temp name, a filesystem error, a
-/// write helper refusal (best-effort cleanup of the created temp file), `Unsynced`.
-pub fn publish_admitted(
-    dir: &DirHandle,
-    rows: &Rows,
-    meta: &Meta,
-    policy: &Policy,
-    dir_fsync: DirFsync,
-) -> Result<Published, PublishError> {
-    derive::check_no_dangling(&rows.symbols, &rows.edges)?;
-    let scanned = rows.meta_rows(meta, policy);
-    let meta_rows = &scanned.rows;
-    let final_name = format!("{}{FINAL_SUFFIX}", meta.commit);
-    let tmp_name = format!(
-        "{}{FINAL_SUFFIX}{TMP_INFIX}{}",
-        meta.commit,
-        std::process::id()
-    );
-
-    let created = rustix::fs::openat(
-        dir,
-        &tmp_name,
-        OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::RDWR | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|e| match e {
-        Errno::EXIST => PublishError::TempExists,
-        other => PublishError::Fs(other),
-    })?;
-    let created_stat = rustix::fs::fstat(&created)?;
-    let mut guard = TempGuard {
-        dir,
-        name: &tmp_name,
-        identity: created_stat,
-        armed: true,
-    };
-
-    // Fault injection at the filesystem boundary; production has no hook or callback.
-    #[cfg(test)]
-    tests::AFTER_TEMP_CREATE.with(|hook| {
-        if let Some(replace) = hook.borrow_mut().take() {
-            replace();
-        }
-    });
-
-    // SQL owns no output path. The finalized image is copied only to this retained
-    // descriptor, regardless of directory renames or basename replacement (U2 RU2-10).
-    write_all(created.as_fd(), rows, meta_rows)?;
-
-    // the name in the admitted directory still points at the inode SQLite wrote
-    let named_stat = rustix::fs::statat(dir, &tmp_name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-    if (named_stat.st_dev, named_stat.st_ino) != (guard.identity.st_dev, guard.identity.st_ino) {
-        return Err(PublishError::TempSwapped);
-    }
-    rustix::fs::fsync(&created)?;
-    let bytes = u64::try_from(rustix::fs::fstat(&created)?.st_size).unwrap_or(0);
-    drop(created);
-
-    rustix::fs::renameat_with(dir, &tmp_name, dir, &final_name, RenameFlags::NOREPLACE).map_err(
-        |e| match e {
-            Errno::EXIST => PublishError::Exists,
-            other => PublishError::Fs(other),
-        },
-    )?;
-    guard.armed = false;
-
-    if let Err(source) = dir_fsync(dir.as_fd()) {
-        // present but possibly not durable: leave the marker (best effort) and report
-        let marker = format!("{}{UNSYNCED_SUFFIX}", meta.commit);
-        let _ = rustix::fs::openat(
-            dir,
-            marker,
-            OFlags::CREATE | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        );
-        return Err(PublishError::Unsynced {
-            name: final_name,
-            source,
-        });
-    }
-    Ok(Published {
-        name: final_name,
-        bytes,
-        policy_redacted_meta: scanned.policy_redacted_meta,
-        policy_redacted_meta_rules: scanned.rule_ids,
-    })
-}
-
-/// Every table through the write helpers, in the §4.1 order, into the created descriptor's
-/// inode; the connection closes on return.
-fn write_all(
-    created: BorrowedFd<'_>,
-    rows: &Rows,
-    meta_rows: &[(String, String)],
-) -> Result<(), PublishError> {
-    let snapshot = write::CreatedSnapshot::open(created)?;
-    let conn = snapshot.connection();
-    write::begin(conn)?;
-    write::insert_files(conn, &rows.files)?;
-    write::insert_symbols(conn, &rows.symbols)?;
-    write::insert_edges(conn, &rows.edges)?;
-    write::insert_occurrences(conn, &rows.occurrences)?;
-    write::insert_snippets(conn, &rows.snippets)?;
-    write::insert_edge_types(conn, &Rows::edge_types())?;
-    let borrowed: Vec<(&str, &str)> = meta_rows
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    write::insert_meta(conn, &borrowed)?;
-    write::rebuild_fts(conn)?;
-    snapshot.finish()?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-    use super::*;
-    use std::cell::RefCell;
-
-    std::thread_local! {
-        pub(super) static AFTER_TEMP_CREATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    }
-
-    #[test]
-    fn publication_failure_preserves_a_replaced_temporary_name() {
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        for symlink in [false, true] {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let scratch = Scratch(
-                std::env::temp_dir()
-                    .join(format!("kaban-publication-{}-{nonce}", std::process::id())),
-            );
-            std::fs::create_dir(&scratch.0).unwrap();
-            let directory = std::fs::canonicalize(&scratch.0).unwrap();
-            let policy = Policy::empty();
-            let bytes = include_bytes!("../../../fixtures/codegraph/go-drivers/index.scip");
-            let gated = crate::decode_and_gate(bytes, &policy).unwrap();
-            let admitted = crate::admit_index(&gated);
-            let rows = Rows::derive(&admitted, None, &policy);
-            let meta = Meta {
-                commit: Commit::parse(&"a1".repeat(20)).unwrap(),
-                repo_id: "0123456789abcdef0123456789abcdef".to_owned(),
-                policy_version: "test".to_owned(),
-                provenance: Provenance {
-                    isolation: IsolationTier::None,
-                    isolation_detail: "test".to_owned(),
-                    resources: Vec::new(),
-                    container_image_digest: None,
-                },
-            };
-            let temp = directory.join(format!("{}.cg.db.tmp-{}", meta.commit, std::process::id()));
-            let retained = directory.join("retained-inode");
-            let sentinel = directory.join("sentinel");
-            std::fs::write(&sentinel, b"replacement sentinel").unwrap();
-            let replacement = temp.clone();
-            let displaced = retained.clone();
-            let target = sentinel.clone();
-            AFTER_TEMP_CREATE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    std::fs::rename(&replacement, displaced).unwrap();
-                    if symlink {
-                        std::os::unix::fs::symlink(target, replacement).unwrap();
-                    } else {
-                        std::fs::write(replacement, b"replacement sentinel").unwrap();
-                    }
-                }));
-            });
-
-            let error = publish(&directory, &rows, &meta, &policy).unwrap_err();
-            assert!(matches!(error, PublishError::TempSwapped), "{error:?}");
-            assert_eq!(
-                std::fs::read(&temp).unwrap(),
-                b"replacement sentinel",
-                "cleanup must preserve the replacement"
-            );
-            assert_eq!(std::fs::read(&sentinel).unwrap(), b"replacement sentinel");
-            assert!(
-                std::fs::metadata(&retained).unwrap().len() > 0,
-                "writing stayed on the created inode"
-            );
-            assert!(!directory.join(format!("{}.cg.db", meta.commit)).exists());
-        }
-    }
 }

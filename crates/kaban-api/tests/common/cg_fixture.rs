@@ -1,28 +1,25 @@
-//! The CG-JOIN v1 §10 fixture builder (engine-plan E2.6; SO-1): snapshot files written only
-//! through `kaban_codegraph::write::{begin, insert_files, insert_symbols, insert_edges,
-//! insert_occurrences, insert_meta, rebuild_fts, finish}` from Rust literals, into a temporary
-//! `<tmp>/codegraph/<repo-id>/<commit40>.cg.db` (directory 0700, file 0600, final basename) so
-//! that `validate_for_attach` and `FixedSnapshot` accept it unchanged. Never a committed `.cg.db`,
-//! never a JSON description. Reused by `crates/kaban-store-sqlite/tests/attach.rs` through
-//! `#[path]` (contract §10), so it depends on nothing else under `tests/common`.
+//! The CG-JOIN v1 §10 fixture rows (engine-plan E2.6; SO-1) imported as one code layer of the
+//! project database through `apply_batch` (spec 11 T16: no code DB file, the
+//! `remember_symbol.rs` pattern), from Rust literals, never a JSON description. Reused by
+//! `crates/kaban/tests/walkthrough.rs` through `#[path]` (contract §10), so it depends on
+//! nothing else under `tests/common`.
 //!
 //! Variants: `afero` (the `MemMapFs#Create().` key of G1-F9), `afero-renamed` (that key absent, a
 //! new one present), `afero-ambiguous` (two package versions normalising to one key, both
-//! non-external), `afero-too-new` (`meta.schema_version` major + 1), `many(total, external,
-//! local)` (the `snapshot_symbols` paging fixture). Parity with a real `kaban-index` output is
-//! OD-P-4's residual.
+//! non-external), `many(total, external, local)` (the `snapshot_symbols` paging fixture).
+//! Parity with a real `kaban-index` output is OD-P-4's residual.
 
 #![allow(dead_code)] // each test binary uses a subset
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use kaban_codegraph::{FileId, NodeId, NodeKind, Range};
+use kaban_core::{
+    Actor, CodeLayerInput, CodeNode, CommitSha, IngestStore, WorkspaceId, WriteBatch, WriteCtx,
+};
+use kaban_index::writer::{FileRow, SymbolRow};
+use kaban_storage_engine::SqliteStore;
 
-use kaban_codegraph::write::{FileRow, SymbolRow};
-use kaban_codegraph::{FileId, NodeId, NodeKind, Range, SCHEMA_VERSION, write};
-
-/// The keyed directory name (`hmac_hex(..)[0..32]` in production): deliberately not the
+/// The `repo_id` meta value (`hmac_hex(..)[0..32]` in production): deliberately not the
 /// process repository identity `ApiConfig.repo` the join compares (SD-5 identity test).
 pub(crate) const REPO_ID: &str = "4d2a9f0c7b1e6a3d8c5f2e9b0a7d4c1f";
 /// The `afero` fixture's commit (40 hex).
@@ -40,10 +37,10 @@ pub(crate) const AFERO_PATH: &str = "memmap.go";
 pub(crate) const AFERO_OTHER_PATH: &str = "mem/file.go";
 /// The `many` variant's one file.
 pub(crate) const MANY_PATH: &str = "many.go";
-/// `meta.policy_version` unless the caller passes its own (the `policy: current | stale` tests).
+/// `policy_version` unless the caller passes its own (the `policy: current | stale` tests).
 pub(crate) const POLICY_VERSION: &str = "pv-e26";
 
-/// Which rows the file holds.
+/// Which rows the layer holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Variant {
     /// [`AFERO_KEY`] once, non-external, defined in [`AFERO_PATH`]; a struct row per file and
@@ -54,8 +51,6 @@ pub(crate) enum Variant {
     /// As [`Variant::Afero`] plus a second package version of the same method: two
     /// non-external `symbol` rows share [`AFERO_KEY`].
     AferoAmbiguous,
-    /// As [`Variant::Afero`] with `meta.schema_version` one major above the supported one.
-    AferoTooNew,
     /// `total` symbol rows in [`MANY_PATH`]: `local` of them `kind = 'local'`, `external` of the
     /// rest `external = 1`, every row with a non-empty `ident_terms`.
     Many {
@@ -65,119 +60,129 @@ pub(crate) enum Variant {
     },
 }
 
-/// What [`build`] wrote.
-#[derive(Debug, Clone)]
-pub(crate) struct Built {
-    /// `<tmp>/codegraph/<REPO_ID>`.
-    pub(crate) dir: PathBuf,
-    /// `<dir>/<commit>.cg.db`.
-    pub(crate) path: PathBuf,
-    /// The 40-hex commit of the file name and `meta.commit`.
-    pub(crate) commit: String,
+/// Import `variant` as the code layer of `commit` of repository `repo` with [`POLICY_VERSION`].
+pub(crate) fn build(store: &SqliteStore, repo: &str, variant: Variant, commit: &str) {
+    build_with_policy(store, repo, variant, commit, POLICY_VERSION);
 }
 
-/// `<tmp>/codegraph/<REPO_ID>`, both levels `0700` (the private-directory rule of G1-S7).
-pub(crate) fn snapshot_dir(tmp: &Path) -> PathBuf {
-    let cg = tmp.join("codegraph");
-    let dir = cg.join(REPO_ID);
-    std::fs::create_dir_all(&dir).unwrap();
-    for p in [&cg, &dir] {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    dir
-}
-
-/// Write `variant` as `<tmp>/codegraph/<REPO_ID>/<commit>.cg.db` with [`POLICY_VERSION`].
-pub(crate) fn build(tmp: &Path, variant: Variant, commit: &str) -> Built {
-    build_with_policy(tmp, variant, commit, POLICY_VERSION)
-}
-
-/// [`build`] with an explicit `meta.policy_version`. An existing file of that name is removed
-/// first, so a rebuild is a new inode (a same-commit republication, RU3-2).
+/// [`build`] with an explicit `policy_version`.
 pub(crate) fn build_with_policy(
-    tmp: &Path,
+    store: &SqliteStore,
+    repo: &str,
     variant: Variant,
     commit: &str,
     policy_version: &str,
-) -> Built {
+) {
     let (files, symbols) = rows(variant);
-    let schema = match variant {
-        Variant::AferoTooNew => SCHEMA_VERSION + 1,
-        _ => SCHEMA_VERSION,
-    };
     build_rows(
-        &snapshot_dir(tmp),
-        REPO_ID,
+        store,
+        repo,
         commit,
+        None,
         policy_version,
         "go",
-        schema,
         &files,
         &symbols,
-    )
+    );
 }
 
-/// Publish caller-owned typed rows under the provider's actual keyed repository directory.
-/// The walkthrough uses this seam without decoding its synthetic provenance `index.scip`.
-#[allow(clippy::too_many_arguments)] // mirrors the independent snapshot metadata fields
+/// Import caller-owned typed rows as the code layer of `commit` (over `parent`) of repository
+/// `repo` in the default workspace. The walkthrough uses this seam without decoding its
+/// synthetic provenance `index.scip`.
+#[allow(clippy::too_many_arguments)] // mirrors the independent layer fields
 pub(crate) fn build_rows(
-    dir: &Path,
-    repo_id: &str,
+    store: &SqliteStore,
+    repo: &str,
     commit: &str,
+    parent: Option<&str>,
     policy_version: &str,
     languages: &str,
-    schema_version: u32,
     files: &[FileRow],
     symbols: &[SymbolRow],
-) -> Built {
-    assert_eq!(commit.len(), 40, "a final name carries a 40-hex commit");
-    let dir = dir.to_owned();
-    let path = dir.join(format!("{commit}.cg.db"));
-    let _ = std::fs::remove_file(&path);
-    drop(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap(),
-    );
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    write::begin(&conn).unwrap();
-    write::insert_files(&conn, files).unwrap();
-    write::insert_symbols(&conn, symbols).unwrap();
-    write::insert_edges(&conn, &[]).unwrap();
-    write::insert_occurrences(&conn, &[]).unwrap();
-    write::insert_snippets(&conn, &[]).unwrap();
-    write::insert_edge_types(&conn, &[]).unwrap();
-    let schema = schema_version.to_string();
-    let n_files = files.len().to_string();
-    let n_symbols = symbols.len().to_string();
-    // every key of cg-join-v1 §8 `meta`, sorted by key bytes (the writer's order rule)
-    let mut meta: Vec<(&str, &str)> = vec![
-        ("caches", ""),
-        ("commit", commit),
-        ("counts:files", n_files.as_str()),
-        ("counts:symbols", n_symbols.as_str()),
-        ("isolation", "none"),
-        ("isolation_detail", ""),
+) {
+    let path = |id: Option<FileId>| {
+        id.and_then(|id| files.iter().find(|f| f.id == id))
+            .map(|f| f.path.clone())
+    };
+    // a file node is keyed by its path, as `kaban-index` writes it
+    let key = |s: &SymbolRow| match (s.kind, path(s.file_id)) {
+        (NodeKind::File, Some(p)) => p,
+        _ => s.key.clone().unwrap_or_else(|| s.r#ref.clone()),
+    };
+    let mut nodes: Vec<CodeNode> = symbols
+        .iter()
+        .map(|s| CodeNode {
+            key: key(s),
+            kind: s.kind,
+            name: s.name.clone(),
+            label: s.label.clone(),
+            path: path(s.file_id),
+            signature: s.signature.clone(),
+            doc: s.doc.clone(),
+            external: s.external,
+            file: if s.kind == NodeKind::File {
+                None
+            } else {
+                path(s.file_id)
+            },
+            def: s.def,
+            enclosing: s.enc,
+            roles: 0,
+            occurrences: Vec::new(),
+            snippet: None,
+            raw: s.scip.clone(),
+            language: None,
+            is_test: s.is_test,
+        })
+        .collect();
+    // every file row without a file symbol still is a node members can name
+    for f in files {
+        if !nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::File && n.key == f.path)
+        {
+            nodes.push(CodeNode {
+                key: f.path.clone(),
+                kind: NodeKind::File,
+                name: f.path.rsplit('/').next().unwrap_or(&f.path).to_owned(),
+                label: "File".to_owned(),
+                path: Some(f.path.clone()),
+                signature: None,
+                doc: None,
+                external: false,
+                file: None,
+                def: None,
+                enclosing: None,
+                roles: 0,
+                occurrences: Vec::new(),
+                snippet: None,
+                raw: None,
+                language: Some(f.language.clone()),
+                is_test: f.is_test,
+            });
+        }
+    }
+    let meta = [
         ("languages", languages),
         ("policy_version", policy_version),
-        ("repo_id", repo_id),
-        ("schema_version", schema.as_str()),
-        ("scip_range_form", "end_exclusive"),
-        ("symbols_fts_version", "1"),
-    ];
-    meta.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    write::insert_meta(&conn, &meta).unwrap();
-    write::rebuild_fts(&conn).unwrap();
-    write::finish(&conn).unwrap();
-    drop(conn);
-    Built {
-        dir,
-        path,
-        commit: commit.to_owned(),
-    }
+        ("repo_id", REPO_ID),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+    batch.code_layer = Some(CodeLayerInput {
+        repo: repo.to_owned(),
+        commit: CommitSha::parse(commit).unwrap(),
+        parent: parent.map(|p| CommitSha::parse(p).unwrap()),
+        committed_at_ms: 0,
+        nodes,
+        edges: Vec::new(),
+        meta,
+    });
+    store
+        .apply_batch(batch, &WriteCtx::new(WorkspaceId::default(), Actor::Agent))
+        .unwrap();
 }
 
 fn file(id: i64, path: &str) -> FileRow {
@@ -223,9 +228,7 @@ fn rows(variant: Variant) -> (Vec<FileRow>, Vec<SymbolRow>) {
             external,
             local,
         } => return many(total, external, local),
-        Variant::Afero | Variant::AferoTooNew | Variant::AferoAmbiguous | Variant::AferoRenamed => {
-            afero(variant)
-        }
+        Variant::Afero | Variant::AferoAmbiguous | Variant::AferoRenamed => afero(variant),
     };
     // `mem/file.go` < `memmap.go` in byte order (`/` before `m`)
     let files = vec![file(1, AFERO_OTHER_PATH), file(2, AFERO_PATH)];

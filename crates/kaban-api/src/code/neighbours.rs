@@ -1,13 +1,12 @@
 //! `code_neighbours` (stage1-spec G1-F12, §6): a bounded walk from exactly one node over the
-//! requested edge types in both directions, under `Limits::DEFAULT` (depth `1..=3`, 200 edges
-//! per hub, 500 in total). `edge_types[]` is a control path (the closed edge-type names, §6.1):
+//! requested edge types in both directions, under `Limits::DEFAULT` (depth `1..=3`, 1500 edges
+//! per hub, 1500 in total). `edge_types[]` is a control path (the closed edge-type names, §6.1):
 //! a value outside the set is `Invalid`, never echoed. The list limit cuts the nodes after the
 //! start (the start is the target, not a result row); an edge survives when both of its ends do.
 //! Document-local symbols are hidden and counted (`locals_hidden`) unless `include_locals` (G4).
 //! Nodes keep the §6 `(depth, ref)` order; `distance` is measured from `current_path` (G1-F16).
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 
 use crate::api::KabanApi;
 use crate::control::ControlPath;
@@ -52,21 +51,25 @@ impl KabanApi {
         }
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
+        ranking::check_limit(req.limit)?;
         let mut edge_types = Vec::with_capacity(names.len());
         for name in &names {
             edge_types.push(
-                EdgeType::from_str(name)
-                    .map_err(|_| ApiError::Invalid(EDGE_TYPES_INVALID.to_owned()))?,
+                EdgeType::ALL
+                    .into_iter()
+                    .find(|t| t.as_str() == name)
+                    .ok_or_else(|| ApiError::Invalid(EDGE_TYPES_INVALID.to_owned()))?,
             );
         }
         let depth = Depth::new(req.depth, &Limits::DEFAULT).ok_or(CodeError::SelectorInvalid)?;
-        let resolved = self.resolve_current()?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let start = self.select_one(TOOL, selection)?;
         let graph = reader
-            .neighbours_with(start.id, depth, &edge_types, req.include_locals)
+            .neighbours_with(&start.id, depth, &edge_types, req.include_locals)
             .map_err(CodeError::from)?;
         // the start node is never counted: the limit cuts what follows it
         let keep = ranking::effective_limit(req.limit).saturating_add(1);

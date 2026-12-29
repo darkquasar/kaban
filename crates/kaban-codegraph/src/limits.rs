@@ -19,12 +19,13 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The spec's values: 50, 200, 200, 500, 3.
+    /// 50, 1500, 1500, 1500, 3: the default list limit and the ceiling of every tool (owner
+    /// 2026-11-17), which also bounds the traversal per hub and in total.
     pub const DEFAULT: Limits = Limits {
         default: 50,
-        max: 200,
-        neighbours_per_hub: 200,
-        neighbours_total: 500,
+        max: 1500,
+        neighbours_per_hub: 1500,
+        neighbours_total: 1500,
         depth_max: 3,
     };
 }

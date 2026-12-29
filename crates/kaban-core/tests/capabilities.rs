@@ -4,7 +4,7 @@
 //! store that cannot share a database between processes refuses the shared open (mode B,
 //! SS-21) of a database another process owns, and admits the open of a free one as its sole
 //! owner; a sharing store never takes ownership. The adapter's exclusion itself (an `flock`
-//! held for the store's lifetime) is exercised in `kaban-store-sqlite`.
+//! held for the store's lifetime) is exercised in `kaban-storage-engine`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 

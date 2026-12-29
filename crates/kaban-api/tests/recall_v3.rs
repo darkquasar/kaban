@@ -6,7 +6,7 @@
 use kaban_api::{CodeRefWire, KabanApi, RecallRequest, RememberRequest};
 use kaban_core::CodeRefFilter;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 fn api() -> KabanApi {

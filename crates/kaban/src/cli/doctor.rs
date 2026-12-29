@@ -3,8 +3,7 @@
 //! seeded or tightened, the key never created), run `KabanApi::doctor` and print the report as
 //! the one JSON document. The report goes through the seam like a tool result
 //! ([`seam::run_tool`] with the unregistered scope `doctor`, so every string is content and the
-//! walk fails closed; M4-3). The code-graph provider is wired as `serve` wires it (read-only:
-//! the codegraph key is read, never created) so `stale_anchors` sees the current snapshot.
+//! walk fails closed; M4-3). `stale_anchors` reads the imported `Symbol` rows.
 //! Exit 0 when every check passes, 5 when one fails or the database cannot be opened; a
 //! withheld report is 2 like every other withheld result. A database whose format the open
 //! refuses (spec 11 CMP-01: another schema version, or no kaban project) is reported, not
@@ -17,10 +16,9 @@ use crate::cli::output::{
     print_json, store_exit_code,
 };
 use crate::cli::seam;
-use crate::codegraph;
-use kaban_api::{ApiConfig, DoctorContext, DoctorReport, GitRunner, KabanApi};
+use kaban_api::{ApiConfig, DoctorContext, DoctorReport, KabanApi};
 use kaban_core::{StoreError, WorkspaceId};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::Deserialize;
 use serde_json::json;
 use std::cell::Cell;
@@ -62,7 +60,7 @@ pub(crate) fn run(
     let engine = match crate::load_engine() {
         Ok(engine) => Arc::new(engine),
         Err(error) => {
-            error.report(&cli.db);
+            error.report();
             return ExitCode::from(EXIT_INVALID);
         }
     };
@@ -104,26 +102,25 @@ pub(crate) fn run(
             return ExitCode::from(EXIT_INVALID);
         }
         Some(ws) => WorkspaceId::new(ws.clone()),
-        None => std::env::current_dir()
-            .map(|cwd| crate::default_workspace(&cwd))
-            .unwrap_or_default(),
+        None => match std::env::current_dir() {
+            Ok(cwd) => {
+                let Ok(ws) = crate::default_workspace(&policy, &cwd) else {
+                    print_failure(
+                        &"the repository directory name is refused by policy; name a \
+                          workspace with --workspace",
+                    );
+                    return ExitCode::from(EXIT_INVALID);
+                };
+                ws
+            }
+            Err(_) => WorkspaceId::default(),
+        },
     };
-    // the code side as `serve` wires it (`codegraph::wire`: the key is read, never created),
-    // so `stale_anchors` resolves the snapshot of the current head; a refused key is used for
-    // nothing and reported in that check
+    // the enclosing repository binds `stale_anchors` to its `CodeRef`s
     let repo_root = std::env::current_dir()
         .ok()
         .and_then(|cwd| crate::repo_root(&cwd));
     let repo = repo_root.as_deref().and_then(crate::repo_name);
-    let (wiring, refused) = match crate::kaban_home() {
-        Ok(home) => {
-            match codegraph::wire(&home, repo_root.as_deref(), &policy, &GitRunner::default()) {
-                Ok(wiring) => (wiring, None),
-                Err(refused) => (None, Some(refused)),
-            }
-        }
-        Err(_) => (None, None),
-    };
     let schema_version = store.migration().to;
     let signer = store.signer();
     let api = KabanApi::with_config(
@@ -137,11 +134,8 @@ pub(crate) fn run(
             engine,
         },
     )
-    .with_catalog(catalog);
-    let api = match wiring {
-        Some(wiring) => api.with_snapshot_provider(wiring.dir, wiring.provider),
-        None => api,
-    };
+    .with_catalog(catalog)
+    .with_code_binding(keys_dir);
     // `run_tool` owns the gate and the printing; the verdict decides the exit code on top of
     // it (0 printed and ok, 5 printed and not ok; a withheld report keeps the seam's 2)
     let verdict = Cell::new(true);
@@ -162,20 +156,13 @@ pub(crate) fn run(
                 vacuum: args.vacuum,
                 allocator_adapter: kaban_vtab::bootstrap::installed_before_main(),
             };
-            let mut report = if args.recover {
+            let report = if args.recover {
                 api.doctor_recover(&context)?
             } else if args.optimize {
                 api.doctor_optimize(&context)?
             } else {
                 api.doctor(&context)
             };
-            if let Some(refused) = refused
-                && let Some(row) = report.checks.iter_mut().find(|c| c.name == "stale_anchors")
-            {
-                row.ok = false;
-                row.detail = format!("not checked: {refused}");
-                report.ok = false;
-            }
             verdict.set(report.ok);
             Ok(report)
         },

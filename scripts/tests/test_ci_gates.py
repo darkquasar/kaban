@@ -499,8 +499,8 @@ class CiToolSelection(unittest.TestCase):
             ("gnu", False, {"default/kaban": 40 * 1024 * 1024}, 1, "FAILED: binary size"),
             ("gnu", True, {"no-default/kaban": 17 * 1024 * 1024}, 1, "FAILED: --no-default-features"),
             ("gnu", False, {"graph-on/kaban": 900064}, 3, "N4 MISS"),
-            ("musl", False, {"musl/kaban-index": 11999999}, 0, "gate: < 12000000"),
-            ("musl", False, {"musl/kaban-index": 12000000}, 3, "N4 MISS"),
+            ("musl", False, {"musl/kaban-index": 14499999}, 0, "gate: < 14500000"),
+            ("musl", False, {"musl/kaban-index": 14500000}, 3, "N4 MISS"),
         ):
             with self.subTest(group=group, sizes=sizes):
                 result, _ = self.run_gate(args=(group,), fail="", size_table=table, artifact_sizes=sizes)
@@ -628,7 +628,7 @@ class CiToolSelection(unittest.TestCase):
             for member in ("kaban-policy", "kaban-api", "kaban-ingest"):
                 with self.subTest(label, member=member):
                     metadata = {"packages": [
-                        self.boundary_package("kaban-store-sqlite", (None, False, None)),
+                        self.boundary_package("kaban-storage-engine", (None, False, None)),
                         self.boundary_package(member, dependency),
                     ]}
                     result, calls = self.run_gate(args=("quality",), tools=("deny",), fail="",
@@ -641,7 +641,7 @@ class CiToolSelection(unittest.TestCase):
     @unittest.skipUnless(shutil.which("jq"), "jq absent")
     def test_store_boundary_accepts_permitted_parents_and_dev_dependencies(self):
         metadata = {"packages": [
-            self.boundary_package("kaban-store-sqlite", (None, False, None)),
+            self.boundary_package("kaban-storage-engine", (None, False, None)),
             self.boundary_package("kaban-codegraph", (None, True, None)),
             self.boundary_package("kaban-vtab", (None, False, "cfg(unix)"), ("dev", False, None)),
             self.boundary_package("kaban-api", ("dev", False, None)),
@@ -651,7 +651,7 @@ class CiToolSelection(unittest.TestCase):
         result, calls = self.run_gate(args=("quality",), tools=("deny",), fail="",
                                       missing_tool="musl-gcc", boundary_metadata=metadata)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("store boundary: no normal rusqlite outside kaban-store-sqlite, kaban-codegraph, kaban-vtab", result.stdout)
+        self.assertIn("store boundary: no normal rusqlite outside kaban-storage-engine, kaban-codegraph, kaban-vtab", result.stdout)
         self.assertEqual([c[0] for c in calls if c[0] == "tree"], ["tree", "tree"])
 
     def test_installed_nextest_runs_and_preserves_failure_with_forced_color(self):

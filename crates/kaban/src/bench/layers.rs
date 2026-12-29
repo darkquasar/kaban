@@ -31,7 +31,7 @@ use kaban_core::{
 };
 use kaban_ingest::{ChunkConfig, DocumentPreparer, IngestConfig, Ingestor, WalkConfig};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -371,7 +371,7 @@ fn gazetteer(rig: &Rig<'_>, db: &Path, samples: usize) -> Result<(Observed, Valu
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dictionary =
-        kaban_ingest::build_dictionary(store, &workspace, None, &policy, &api.engine().gazetteer)?;
+        kaban_ingest::build_dictionary(store, &workspace, &policy, &api.engine().gazetteer)?;
     let mut text = String::with_capacity(MATCH_CHUNK_CHARS + 256);
     for source in rig.fixtures.sources.iter().cycle() {
         if text.len() >= MATCH_CHUNK_CHARS {
@@ -534,8 +534,10 @@ pub(super) fn run(
         &args.edge_judged,
         engine.recall.judged_min_queries as usize,
     )?;
-    let sqlite =
-        Arc::new(SqliteStore::open_as(db, keys, actor)?.with_recall_config(engine.recall.clone())?);
+    let sqlite = Arc::new(
+        SqliteStore::open_as(db, keys, actor, engine.catalog.clone())?
+            .with_recall_config(engine.recall.clone())?,
+    );
     let mut corpus = Corpus::new(SEED);
     fixture_repo(&fixture, &corpus)?;
     let api = Arc::new(KabanApi::with_config(

@@ -151,6 +151,18 @@ pub struct IndexStatus {
     /// The extractors compiled into this binary (`crate@version`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extractors: Vec<String>,
+    /// The catalog's fold thresholds (Q9), absent where the service does not know them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold: Option<FoldPolicy>,
+}
+
+/// When the catalog folds a view's layers into one base: [`IndexStatus::fold`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FoldPolicy {
+    /// A view folds once its chain holds this many layers.
+    pub depth: u32,
+    /// A view folds once its layers' bytes pass this ratio of its base's.
+    pub delta_ratio: f64,
 }
 
 /// `skip_serializing_if` predicate of [`IndexStatus`]'s zero-default counters.

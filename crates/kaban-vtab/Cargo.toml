@@ -1,6 +1,6 @@
 [package]
 name = "kaban-vtab"
-description = "kaban SQLite virtual-table glue for the unified query surface (scaffold, spec 11)"
+description = "kaban SQLite virtual-table glue for the unified query surface (spec 11)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,8 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-# Process-level bootstrap of the virtual-table module. Inert scaffold until T12 owns the startup
-# implementation; the CLI always enables it.
+# Process-level bootstrap: a startup constructor installs the query allocator before `main`. The
+# CLI always enables it.
 process-bootstrap = []
 # Fault injection for the allocator tests (a charge that panics inside a SQLite callback). Never
 # enabled by a production build.

@@ -195,7 +195,7 @@ TANTIVY/OWN-J windows_x86_64_gnu 0.52.6
 TANTIVY/OWN-J windows_x86_64_gnullvm 0.52.6
 TANTIVY/OWN-J windows_x86_64_msvc 0.52.6
 
-# ZSTD/OWN-I: the body codec of spec 05 SS-17 (`kaban-store-sqlite/src/body_codec.rs`): `zstd 0.13.3` (the latest stable
+# ZSTD/OWN-I: the body codec of spec 05 SS-17 (`kaban-storage-engine/src/body_codec.rs`): `zstd 0.13.3` (the latest stable
 # available offline at T7, 2026-10-26) with default features off, its safe layer and libzstd 1.5.7, plus `jobserver`,
 # which `zstd-sys`'s `cc` build dependency (`parallel`) pulls in; every lock tuple new since the rows above from
 # `cargo metadata --offline` at the pin; 4 packages
@@ -244,3 +244,12 @@ QUERY/T1 rmcp-macros 3.9.0
 QUERY/T1 rusqlite 0.41.1
 QUERY/T1 rustix 1.1.6
 QUERY/T1 socket2 0.6.5
+
+# QUERY/T1 (T14): owner-approved advisory bumps for `cargo deny`. serde_json 1.0.157 fixes
+# RUSTSEC-2026-0649, 0650 and 0659; pin-project-lite 0.2.17 and serde, serde_core and serde_derive
+# 1.0.229 were yanked and move to their next patch releases; 5 packages
+QUERY/T1 pin-project-lite 0.2.19
+QUERY/T1 serde 1.0.230
+QUERY/T1 serde_core 1.0.230
+QUERY/T1 serde_derive 1.0.230
+QUERY/T1 serde_json 1.0.157

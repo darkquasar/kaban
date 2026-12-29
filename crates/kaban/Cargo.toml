@@ -20,25 +20,26 @@ path = "src/main.rs"
 default = ["ingest", "code-graph", "text-index-tantivy"]
 ingest = ["dep:kaban-ingest"]
 code-graph = []
-# `bench` (never default) adds `kaban bench cg gen|run` (stage1-plan §18, CG7.3) over the
-# synthetic corpus of `kaban_codegraph::testing`; `binary_sizes` never measures it.
-bench = ["kaban-codegraph/test-support", "kaban-index-graph", "kaban-store-sqlite/failpoints"]
+# `bench` (never default) adds the spec 11 benches that need the graph index and the store's
+# failpoints; `binary_sizes` never measures it.
+bench = ["kaban-index-graph", "kaban-storage-engine/failpoints"]
 # `text-index-tantivy` (default on since spec 05 SS-13b, T5.1): since OWN-M the store owns its
 # Tantivy index in every build (`--no-default-features` included; lane T8b), so the feature only
 # enables `kaban bench recall --text-index tantivy` through the store's `text-index-override` and
 # the tests that need it. `tantivy` pulls `nom 7.1.3`, a never-list package, under
 # `tantivy-query-grammar` only: granted by OWN-J (`tests/never_list.rs`, grant row `TANTIVY/OWN-J`).
-text-index-tantivy = ["kaban-store-sqlite/text-index-override"]
+text-index-tantivy = ["kaban-storage-engine/text-index-override"]
 
 [dependencies]
 kaban-core.workspace = true
 kaban-policy.workspace = true
-kaban-store-sqlite.workspace = true
+kaban-storage-engine.workspace = true
 kaban-index-tantivy.workspace = true  # the pack admission of a captured index (SS-19)
 kaban-api.workspace = true
 kaban-codegraph.workspace = true  # `identity::{resolve_common_dir, repo_id}` and `DiscoverProvider` for `serve` (CG5.2)
 kaban-ingest = { workspace = true, optional = true }
 kaban-index-graph = { workspace = true, optional = true }
+kaban-index.workspace = true  # `git-index`: the strict git admission and repository id of code imports (spec 11 T19); the fixture snapshots of `tests/acceptance_north_star.rs` (CG10.2 stop 1 grant)
 # The standalone CLI's pre-main virtual-table bootstrap: implemented by T12, inert until then.
 kaban-vtab = { workspace = true, features = ["process-bootstrap"] }
 rmcp.workspace = true
@@ -57,7 +58,6 @@ rusqlite.workspace = true
 sha2.workspace = true        # the byte-for-byte compare of the older-format fixtures (CMP-01)
 tracing-log.workspace = true  # install the `log` bridge explicitly in the RD-1 regression
 insta.workspace = true        # `tools/list` input-schema snapshot (C3.1)
-kaban-index.workspace = true  # publishes the fixture snapshots for `tests/acceptance_north_star.rs` (CG10.2 stop 1 grant)
 
 [lints]
 workspace = true

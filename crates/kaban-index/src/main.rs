@@ -1,34 +1,35 @@
 //! `kaban-index` binary (stage1-spec G1-F7, G1-S5.8, G1-S8, §7; stage1-plan CG4.6). The one
 //! JSON report document goes to stdout (the only permitted stdout site of this crate, G1-E2 of
-//! the plan); fixed texts and logs go to stderr. Verbs: `index`, `gc`, `status`,
+//! the plan); fixed texts and logs go to stderr. Verbs: `index`, `status`,
 //! `purge-derived`, `doctor`, `trust`, `untrust`, and the hidden `ns-helper` (CG4.4). An
 //! invocation without a verb prints the scaffold report.
 //!
 //! ```text
 //!   index: identity (CG4.1) ==> trust revalidate ==> config + per-run overrides (CG4.2)
-//!      ==> HEAD == <commit>, tree clean ==> already_indexed? ==> languages, admitted indexers,
+//!      ==> HEAD == <commit>, tree clean ==> languages, admitted indexers,
 //!      nested Cargo roots named (backlog 17), toolchains (U2 RU2-2/3) ==> probes, select
 //!      (CG4.3/4.4), resources (registry, module cache, toolchain) ==> Scratch
 //!      ==> per language: [revalidate ==> run_indexer (run A; Go run B --skip-tests): the
 //!          indexer and the checkout re-checked by identity (U2 RU2-3/5)]
 //!      ==> Scratch::remove (U2 RU2-7) ==> decode_and_gate, admit, project_root ==> Rows::derive
-//!      ==> publish_admitted
-//!      ==> Report { commit, repo_id, languages, counts, snapshot_bytes, wall_ms_per_indexer,
+//!      ==> meta_rows ==> code_layer ==> apply_batch (`--db`, spec 11 T16)
+//!      ==> Report { commit, repo_id, languages, counts, wall_ms_per_indexer,
 //!                   peak_rss_bytes_per_indexer, failure_per_indexer, skipped_targets_per_indexer,
 //!                   nested_workspaces,
 //!                   policy_scan, policy_redacted_meta_per_indexer,
 //!                   policy_skipped_source_per_indexer, source_classified_by_path_per_indexer,
 //!                   isolation, isolation_detail, resources, cgo_enabled, failed, overrides,
-//!                   warnings, exit, gc }
+//!                   warnings, exit }
 //!   every stderr line and every string of the report ==> one gating pass (U2 RU2-8) ==> print
 //! ```
 //!
-//! Exit codes (G1-F7): 0 ok (`already_indexed` included); 2 usage error (a fixed diagnostic
+//! Exit codes (G1-F7): 0 ok; 2 usage error (a fixed diagnostic
 //! naming the kind of argument error, never the argument); 3 indexer not found; 4 refused
 //! (trust, identity, commit, dirty tree, config, `repo_path_refused`, an
 //! indexer in untrusted mode or location, a changed indexer, a replaced checkout, a
-//! repository-local toolchain, a failed git query under `gc`); 5 snapshot write error
-//! (`published_unsynced`, the scratch and its cleanup, a corrupt existing snapshot); 6 indexer
+//! repository-local toolchain, `commit_unreadable`, `import_refused` with the store's reason);
+//! 5 write error (`import_failed`, the scratch and its cleanup); 6
+//! indexer
 //! failed (`output_cap`, `quota_exceeded`, `quota_unobservable`, a non-zero exit,
 //! `project_root_mismatch`, an undecodable index, a refused output file); 7 indexer timed out;
 //! 8 isolation refused (`required` without an isolating tier, a self-check mismatch). Every
@@ -43,10 +44,13 @@ use anyhow::Context;
 use clap::Parser;
 use kaban_core::config::{ConfigError, EngineConfig, Isolation};
 use kaban_core::process::{InheritedFds, ProcessError};
-use kaban_index::cli::{Cli, GC_KEEP_DEFAULT, GcArgs, IndexArgs, NsHelperArgs, Verb};
+use kaban_core::query_budget::Limit;
+use kaban_core::{Actor, IngestStore, StoreError, WorkspaceId, WriteBatch, WriteCtx};
+use kaban_index::IndexError;
+use kaban_index::cli::{Cli, IndexArgs, NsHelperArgs, Verb};
+use kaban_index::derive;
 use kaban_index::detect::{self, DetectErrorClass, Detected, IndexerOverride, Lang};
 use kaban_index::doctor::{self, DoctorReport};
-use kaban_index::gc::{self, Reason};
 use kaban_index::identity_cli::{self, AdmittedDir, IdentityCliError};
 use kaban_index::isolate::namespaces::{self, HELPER_EXIT, Overlay, SELFCHECK_FAILED_TEXT};
 use kaban_index::isolate::{
@@ -57,12 +61,12 @@ use kaban_index::runner::{
     IndexerSpec, IsolationRun, NsRun, OUTPUT_CAP, QuotaCaps, RunClass, RunError, RunFailure,
     gate_line, run_indexer,
 };
-use kaban_index::status::{self, Purged, SnapshotState, SnapshotStatus, TrustState};
+use kaban_index::status::{self, Purged, TrustState};
 use kaban_index::tools::{self, TOOLCHAIN_ROOT_REFUSED, Toolchain};
 use kaban_index::trust::{self, TRUST_TEXT, TrustError};
-use kaban_index::writer::{self, Commit, Meta, Provenance, PublishError, Rows};
-use kaban_index::{IndexError, admit_index, decode_and_gate};
+use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
 use kaban_policy::Policy;
+use kaban_storage_engine::SqliteStore;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -99,9 +103,6 @@ struct Report {
     /// The row and derivation counters of the snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     counts: Option<BTreeMap<String, u64>>,
-    /// The published file's size.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    snapshot_bytes: Option<u64>,
     /// Wall time per language (both Go runs summed).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     wall_ms_per_indexer: BTreeMap<&'static str, u128>,
@@ -140,13 +141,13 @@ struct Report {
     source_classified_by_path_per_indexer: BTreeMap<&'static str, u64>,
     /// The tier that ran (`meta.isolation`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    isolation: Option<&'static str>,
+    isolation: Option<String>,
     /// Its detail (`meta.isolation_detail`).
     #[serde(skip_serializing_if = "Option::is_none")]
     isolation_detail: Option<String>,
     /// `meta.resources`: the kinds of admitted read-only resources the runs were given.
     #[serde(skip_serializing_if = "Option::is_none")]
-    resources: Option<Vec<&'static str>>,
+    resources: Option<Vec<String>>,
     /// The effective cgo setting of a Go run as a fixed word (U2 RU2-12; `runner::cgo_setting`).
     #[serde(skip_serializing_if = "Option::is_none")]
     cgo_enabled: Option<&'static str>,
@@ -167,9 +168,6 @@ struct Report {
     /// The `status` findings.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<StatusReport>,
-    /// The `gc` plan and outcome (also on a successful `index`, which applies `gc --keep 5`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gc: Option<GcReport>,
     /// What `purge-derived` removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     purged: Option<Purged>,
@@ -180,17 +178,6 @@ struct Report {
 struct StatusReport {
     trust: TrustState,
     identity: &'static str,
-    snapshots: Vec<SnapshotStatus>,
-}
-
-/// The `gc` half of the report.
-#[derive(Serialize)]
-struct GcReport {
-    keep: Vec<String>,
-    collect: Vec<(String, Reason)>,
-    removed: Vec<String>,
-    swept_leftovers: usize,
-    dry_run: bool,
 }
 
 fn main() -> ExitCode {
@@ -274,6 +261,15 @@ fn skipped_targets(log: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// `ms` as the largest whole unit it is a multiple of: `5 min`, `90 s`, `1500 ms`.
+fn duration_text(ms: u64) -> String {
+    match ms {
+        m if m > 0 && m % 60_000 == 0 => format!("{} min", m / 60_000),
+        m if m > 0 && m % 1_000 == 0 => format!("{} s", m / 1_000),
+        m => format!("{m} ms"),
+    }
 }
 
 #[allow(clippy::print_stderr)]
@@ -392,7 +388,6 @@ fn run(policy: &Policy, cli: Cli) -> Result<Report, Box<Failure>> {
             ..Report::default()
         }),
         Some(Verb::Index(args)) => index_verb(policy, args),
-        Some(Verb::Gc(args)) => gc_verb(policy, args),
         Some(Verb::Status { repo }) => status_verb(policy, repo),
         Some(Verb::PurgeDerived { repo }) => purge_verb(policy, repo),
         Some(Verb::Trust { repo }) => trust_verb(policy, repo),
@@ -563,7 +558,7 @@ fn doctor_verb(
 }
 
 // ---------------------------------------------------------------------------------------------
-// status, purge-derived, gc
+// status, purge-derived
 
 fn status_verb(policy: &Policy, repo: Option<PathBuf>) -> Result<Report, Box<Failure>> {
     let located = locate("status", policy, repo)?;
@@ -582,26 +577,6 @@ fn status_verb(policy: &Policy, repo: Option<PathBuf>) -> Result<Report, Box<Fai
     say(policy, &format!("repo_id: {}", located.repo_id));
     say(policy, &format!("trust: {}", state.as_str()));
     say(policy, &format!("identity: {identity}"));
-    let snapshots = status::snapshots(&located.dir);
-    if snapshots.is_empty() {
-        say(policy, "snapshots: none");
-    }
-    for s in &snapshots {
-        let or = |v: &Option<String>| v.clone().unwrap_or_else(|| "?".to_owned());
-        say(
-            policy,
-            &format!(
-                "snapshot {}: isolation={} isolation_detail={} resources={} languages={} bytes={} state={}",
-                s.commit,
-                or(&s.isolation),
-                or(&s.isolation_detail),
-                or(&s.resources),
-                or(&s.languages),
-                s.bytes,
-                s.state.as_str()
-            ),
-        );
-    }
     Ok(Report {
         verb: "status",
         ok: true,
@@ -609,7 +584,6 @@ fn status_verb(policy: &Policy, repo: Option<PathBuf>) -> Result<Report, Box<Fai
         status: Some(StatusReport {
             trust: state,
             identity,
-            snapshots,
         }),
         ..Report::default()
     })
@@ -639,142 +613,6 @@ fn purge_verb(policy: &Policy, repo: Option<PathBuf>) -> Result<Report, Box<Fail
         purged: Some(purged),
         ..Report::default()
     })
-}
-
-/// `gc`: a failed git query aborts the collection with a fixed class (U2 RU2-11); nothing is
-/// deleted when `HEAD` or the ordering could not be read. A successful `--ignore-missing` run
-/// that prints nothing is an empty order, not a failure.
-fn gc_verb(policy: &Policy, args: GcArgs) -> Result<Report, Box<Failure>> {
-    let located = locate("gc", policy, args.repo)?;
-    let dir = &located.dir;
-    let repo = &located.resolved.canonical_repo;
-    let git_failed = || {
-        Box::new(Failure::new(
-            "gc",
-            "git_query_failed",
-            "a git query failed; nothing collected".to_owned(),
-            4,
-        ))
-    };
-    let head = identity_cli::git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .map(|s| s.trim().to_owned())
-        .map_err(|_| git_failed())?;
-    let Retention { mut plan, swept } =
-        retention(dir, repo, &head, args.keep).map_err(|_| git_failed())?;
-    if args.prune_corrupt {
-        for c in gc::corrupt(dir, &plan.keep) {
-            plan.keep.retain(|k| *k != c);
-            plan.collect.push((c, Reason::Corrupt));
-        }
-    }
-    if args.stale_policy {
-        for c in gc::stale(dir, &plan.keep, policy.effective_hash()) {
-            plan.keep.retain(|k| *k != c);
-            plan.collect.push((c, Reason::StalePolicy));
-        }
-    }
-    for c in &plan.keep {
-        say(policy, &format!("gc: keep {c}"));
-    }
-    for (c, reason) in &plan.collect {
-        say(
-            policy,
-            &format!(
-                "gc: collect {c} ({}){}",
-                reason.as_str(),
-                if args.dry_run { " [dry-run]" } else { "" }
-            ),
-        );
-    }
-    let removed = if args.dry_run {
-        Vec::new()
-    } else {
-        gc::apply(dir, &plan.collect)
-            .map_err(|e| Box::new(Failure::new("gc", "gc_failed", e.to_string(), 5)))?
-    };
-    Ok(Report {
-        verb: "gc",
-        ok: true,
-        repo_id: Some(located.repo_id),
-        gc: Some(GcReport {
-            keep: plan.keep,
-            collect: plan.collect,
-            removed,
-            swept_leftovers: swept,
-            dry_run: args.dry_run,
-        }),
-        ..Report::default()
-    })
-}
-
-/// The retention plan shared by `gc` and `index` (after a successful write), with the dead
-/// runs' leftovers swept on the way.
-struct Retention {
-    plan: gc::Plan,
-    swept: usize,
-}
-
-/// The snapshots with a final name ordered by commit date (one
-/// `git log --format=%H --no-walk --ignore-missing <names>`), the leftovers swept, and the plan
-/// keeping `head`'s snapshot plus the `keep` most recent. A failed git query is the fixed class
-/// `git_query_failed` and nothing is planned (U2 RU2-11).
-fn retention(
-    dir: &AdmittedDir,
-    repo: &Path,
-    head: &str,
-    keep: usize,
-) -> Result<Retention, &'static str> {
-    let snapshots = status::final_commits(&dir.path);
-    let order: Vec<String> = if snapshots.is_empty() {
-        Vec::new()
-    } else {
-        let mut git_args = vec!["log", "--format=%H", "--no-walk", "--ignore-missing"];
-        git_args.extend(snapshots.iter().map(String::as_str));
-        identity_cli::git(repo, &git_args)
-            .map(|out| out.lines().map(str::to_owned).collect())
-            .map_err(|_| "git_query_failed")?
-    };
-    let swept = gc::sweep_leftovers(dir);
-    Ok(Retention {
-        plan: gc::plan(&snapshots, Some(head), &order, keep),
-        swept,
-    })
-}
-
-/// The fixed warning class of an `index` run whose retention step failed (the snapshot stands).
-const GC_FAILED: &str = "gc_failed";
-
-/// After a successful `index` write: the `gc --keep 5` retention over the final names, the
-/// snapshot just written (HEAD's) kept first by construction. A failure never fails the run:
-/// its class is traced at warn and recorded as the warning `gc_failed`; nothing is collected.
-fn retain_after_write(
-    ctx: &mut Ctx,
-    dir: &AdmittedDir,
-    repo: &Path,
-    head: &str,
-) -> Option<GcReport> {
-    let outcome = retention(dir, repo, head, GC_KEEP_DEFAULT).and_then(|r| {
-        gc::apply(dir, &r.plan.collect)
-            .map(|removed| (r, removed))
-            .map_err(|_| GC_FAILED)
-    });
-    match outcome {
-        Ok((Retention { plan, swept }, removed)) => Some(GcReport {
-            keep: plan.keep,
-            collect: plan.collect,
-            removed,
-            swept_leftovers: swept,
-            dry_run: false,
-        }),
-        Err(class) => {
-            tracing::warn!(
-                class,
-                "gc after index failed; the snapshot stands, nothing collected"
-            );
-            ctx.warn(GC_FAILED);
-            None
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -807,9 +645,12 @@ impl Ctx {
             ok: exit == 0,
             repo_id: self.repo_id.clone(),
             commit: self.commit.clone(),
-            isolation: self.isolation,
+            isolation: self.isolation.map(str::to_owned),
             isolation_detail: self.isolation_detail.clone(),
-            resources: self.resources.clone(),
+            resources: self
+                .resources
+                .as_ref()
+                .map(|r| r.iter().map(|k| (*k).to_owned()).collect()),
             cgo_enabled: self.cgo_enabled,
             overrides: self.overrides.clone(),
             warnings: self.warnings.clone(),
@@ -883,6 +724,14 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     let located = locate(VERB, policy, args.repo)?;
     ctx.repo_id = Some(located.repo_id.clone());
     let repo = located.resolved.canonical_repo.clone();
+    // the workspace `kaban` binds in this repository: `--workspace`/`KABAN_WORKSPACE`, else the
+    // repository root's name, gated as the repository path is before anything runs
+    let workspace = match &args.workspace {
+        Some(ws) => WorkspaceId::new(ws.clone()),
+        None => identity_cli::derived_workspace(policy, &repo)
+            .map_err(|e| Box::new(cli_failure(VERB, &e)))?
+            .map_or_else(WorkspaceId::default, WorkspaceId::new),
+    };
 
     // preconditions: trusted and the identity revalidates (G1-S6)
     trust::revalidate(&located.dir.handle, &located.resolved.identity)
@@ -942,8 +791,8 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
         }
     };
     ctx.commit = Some(commit.to_string());
-    let porcelain = identity_cli::git(&repo, &["status", "--porcelain", "--untracked-files=no"])
-        .map_err(|_| {
+    let porcelain = trusted_query(&repo, &["status", "--porcelain", "--untracked-files=no"])
+        .ok_or_else(|| {
             ctx.fail(
                 "tree_dirty",
                 "git status could not be read; indexing refused",
@@ -956,33 +805,6 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             "tracked files are modified; commit or stash them first; indexing refused",
             4,
         ));
-    }
-
-    // a snapshot name already present is never overwritten (a marked one is re-verified)
-    if let Some(state) = status::existing(&located.dir, &commit) {
-        return match state {
-            SnapshotState::Ok | SnapshotState::Reverified => {
-                say(
-                    policy,
-                    "already indexed: the snapshot of this commit exists; nothing written",
-                );
-                let mut report = ctx.report(0);
-                report.class = Some("already_indexed".to_owned());
-                Ok(report)
-            }
-            SnapshotState::TooNew => Err(ctx.fail(
-                "snapshot_too_new",
-                "a snapshot of this commit exists with a newer schema; upgrade kaban-index",
-                5,
-            )),
-            SnapshotState::Corrupt
-            | SnapshotState::UnsyncedCorrupt
-            | SnapshotState::Refused => Err(ctx.fail(
-                "snapshot_corrupt",
-                "a snapshot of this commit exists but failed re-verification; run kaban-index gc --prune-corrupt",
-                5,
-            )),
-        };
     }
 
     // languages and indexers (G1-F20, G1-F7 --indexer): an indexer is admitted from the object
@@ -1369,40 +1191,19 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     }
     let output = &outputs[0];
 
-    // decode and gate (CG3.1), project root (RS-5), derive (CG3.2/3.3), publish (CG3.2)
-    let a = decode_and_gate(&output.a, scan).map_err(|e| gate_failure(&ctx, &e))?;
-    let b = output
-        .b
-        .as_deref()
-        .map(|bytes| decode_and_gate(bytes, scan))
-        .transpose()
-        .map_err(|e| gate_failure(&ctx, &e))?;
-    // the root is validated as an identity parsed before the gate (df23-6): a meta hit on its
-    // text is masked and counted by admission below, never a refusal
-    for gated in std::iter::once(&a).chain(b.as_ref()) {
-        kaban_index::derive::check_project_root(&gated.metadata().project_root_identity, &repo)
-            .map_err(|_| {
-                ctx.fail_with_reason(
-                    "indexer_failed",
-                    "project_root_mismatch",
-                    "the index names another project root; the snapshot is refused",
-                    6,
-                )
-            })?;
-    }
-    let admitted_a = admit_index(&a);
-    let admitted_b = b.as_ref().map(admit_index);
-    let mut rows = Rows::derive_committed(&admitted_a, admitted_b.as_ref(), scan, &repo, &commit)
-        .map_err(|e| gate_failure(&ctx, &e))?;
-    // CG8.2: the snippets come from `git show <commit>:<path>` through the pinned git (kaban's
-    // own child, outside the isolation tier, after the indexers and before publish; never the
-    // working tree), gated as free fields before they are rows
-    rows.set_snippets(kaban_index::snippets::collect(
-        &repo,
-        commit.as_str(),
-        &rows,
-        scan,
-    ));
+    // decode and gate (CG3.1), project root (RS-5), derive (CG3.2/3.3), snippets (CG8.2): the
+    // library's one pipeline `Rows::from_scip` (DEL-06)
+    let mut rows = Rows::from_scip(&output.a, output.b.as_deref(), scan, &repo, &commit).map_err(
+        |e| match e {
+            writer::DeriveError::Gate(e) => gate_failure(&ctx, &e),
+            writer::DeriveError::ProjectRoot => ctx.fail_with_reason(
+                "indexer_failed",
+                "project_root_mismatch",
+                "the index names another project root; the snapshot is refused",
+                6,
+            ),
+        },
+    )?;
     if let Some(coverage) = output.coverage.clone() {
         rows.set_coverage(coverage);
     }
@@ -1444,13 +1245,85 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             container_image_digest: None,
         },
     };
-    let published =
-        writer::publish_admitted(&located.dir.handle, &rows, &meta, scan, writer::dir_fsync)
-            .map_err(|e| publish_failure(&ctx, &e))?;
-    let snapshot_bytes = published.bytes;
-    if published.policy_redacted_meta > 0 {
+    // the commit's code graph imports into the project database as one `apply_batch` over
+    // its parent's view (spec 11 T16, DEL-06); nothing is written beside the repository
+    let meta_rows = rows.meta_rows(&meta, scan);
+    if meta_rows.policy_redacted_meta > 0 {
         ctx.warn("policy_redacted_meta");
     }
+    // the parent and the time of the captured commit, never of the mutable `HEAD`: no parent
+    // is a root or a shallow boundary, a failed lookup refuses
+    let (parent, committed_at_ms) = parent_and_time(&repo, &commit).ok_or_else(|| {
+        ctx.fail(
+            "commit_unreadable",
+            "the commit's parent and time could not be read; nothing imported",
+            4,
+        )
+    })?;
+    // every edge endpoint is a symbol row before the rows become a layer (Q6)
+    derive::check_no_dangling(rows.symbols(), rows.edges()).map_err(|_| {
+        ctx.fail_with_reason(
+            "import_refused",
+            "unresolved_endpoint",
+            "an edge names no symbol row; nothing imported",
+            4,
+        )
+    })?;
+    let mut batch = WriteBatch::new(workspace.clone(), Vec::new());
+    batch.code_layer = Some(rows.code_layer(
+        &located.repo_id,
+        &commit,
+        parent.as_ref(),
+        committed_at_ms,
+        meta_rows.rows,
+    ));
+    // what the import is about to do and the most it may take (owner decision 2026-12-28)
+    let deadline_ms = cfg.catalog.code_import_deadline_ms;
+    let sha = commit.to_string();
+    say(
+        policy,
+        &format!(
+            "indexing {} @ {}: {} files, {} symbols; upper limit {} (catalog.code_import_deadline_ms)",
+            repo.file_name().map_or_else(
+                || repo.display().to_string(),
+                |n| n.to_string_lossy().into_owned()
+            ),
+            sha.get(..7).unwrap_or(&sha),
+            rows.files().len(),
+            rows.symbols().len(),
+            duration_text(deadline_ms),
+        ),
+    );
+    // written as the configured actor under the configured catalog settings
+    let applied = SqliteStore::open_as(
+        &args.db,
+        &home.join("keys"),
+        &args.actor_id,
+        cfg.catalog.clone(),
+    )
+    .and_then(|store| store.apply_batch(batch, &WriteCtx::new(workspace, Actor::HumanCli)))
+    .map_err(|e| match e {
+        StoreError::CodeRefused(reason) => ctx.fail_with_reason(
+            "import_refused",
+            reason,
+            "the database refused the commit's code graph; nothing imported",
+            4,
+        ),
+        StoreError::BudgetExceeded(e) if e.limit == Limit::Time => ctx.fail(
+            "import_failed",
+            &format!(
+                "the import ran past its upper limit of {}; nothing imported. Raise \
+                 catalog.code_import_deadline_ms to give it longer",
+                duration_text(deadline_ms)
+            ),
+            5,
+        ),
+        _ => ctx.fail(
+            "import_failed",
+            "the commit could not be imported into the database",
+            5,
+        ),
+    })?;
     let mut counts: BTreeMap<String, u64> = rows
         .counts()
         .entries()
@@ -1465,19 +1338,15 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     counts.insert("snippet_skipped".to_owned(), rows.counts().snippet_skipped);
     counts.insert(
         "policy_redacted_meta".to_owned(),
-        published.policy_redacted_meta,
+        meta_rows.policy_redacted_meta,
     );
 
-    // snapshots must not accumulate (owner decision): the `gc --keep 5` retention after the
-    // write, reported in the existing `gc` half; its failure is a warning, never the run's
-    let gc_report = retain_after_write(&mut ctx, &located.dir, &repo, commit.as_str());
     let mut report = ctx.report(0);
     report.languages = vec![output.lang.name()];
-    if !published.policy_redacted_meta_rules.is_empty() {
-        report.policy_redacted_meta_per_indexer.insert(
-            output.lang.name(),
-            published.policy_redacted_meta_rules.clone(),
-        );
+    if !meta_rows.rule_ids.is_empty() {
+        report
+            .policy_redacted_meta_per_indexer
+            .insert(output.lang.name(), meta_rows.rule_ids.clone());
     }
     if !rows.policy_skipped_source_rules().is_empty() {
         report.policy_skipped_source_per_indexer.insert(
@@ -1491,8 +1360,39 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             .insert(output.lang.name(), by_path);
     }
     report.counts = Some(counts);
-    report.snapshot_bytes = Some(snapshot_bytes);
-    report.gc = gc_report;
+    // a replay of a live commit wrote nothing: report the stored layer, not this run
+    if let Some(stored) = &applied.code_replay_meta {
+        report.class = Some("already_indexed".to_owned());
+        report.counts = Some(
+            stored
+                .iter()
+                .filter_map(|(k, v)| Some((k.strip_prefix("counts:")?.to_owned(), v.parse().ok()?)))
+                .collect(),
+        );
+        report.languages = stored
+            .get("languages")
+            .map(|l| {
+                l.split(',')
+                    .filter_map(|n| Lang::ALL.into_iter().find(|lang| lang.name() == n))
+                    .map(Lang::name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // and its provenance: this run's scan, rule reports and isolation never reached it
+        report.policy_scan = stored.get("policy_version").map(|v| v != "off");
+        report.policy_redacted_meta_per_indexer.clear();
+        report.policy_skipped_source_per_indexer.clear();
+        report.source_classified_by_path_per_indexer.clear();
+        report.isolation = stored.get("isolation").cloned();
+        report.isolation_detail = None;
+        report.resources = stored.get("resources").map(|r| {
+            r.split(',')
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
+        report.cgo_enabled = None;
+    }
     Ok(report)
 }
 
@@ -1516,13 +1416,34 @@ fn load_config(ctx: &Ctx, path: &Path) -> Result<EngineConfig, Box<Failure>> {
     })
 }
 
+/// `git <args>` in `repo` through the pinned git and the strict runner with the production
+/// descriptor policy, or `None` on any failure (the callers name their own refusal).
+fn trusted_query(repo: &Path, args: &[&str]) -> Option<String> {
+    let git = identity_cli::trusted_git().ok()?;
+    let stdout = kaban_core::git::query(git, InheritedFds::Refuse, repo, args).ok()?;
+    String::from_utf8(stdout).ok()
+}
+
 /// `git rev-parse --verify <spec>^{commit}` in `repo`, or `None`.
 fn rev_parse(repo: &Path, spec: &str) -> Option<String> {
     let spec = format!("{spec}^{{commit}}");
-    identity_cli::git(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
-        .ok()
+    trusted_query(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() == 40)
+}
+
+/// The first parent of `commit` (`None` for a root or a shallow boundary) and its committer
+/// time in milliseconds, read from that commit; `None` when git fails or prints anything else.
+fn parent_and_time(repo: &Path, commit: &Commit) -> Option<(Option<Commit>, i64)> {
+    let sha = commit.to_string();
+    let out = trusted_query(repo, &["log", "-1", "--format=%ct %P", &sha, "--"])?;
+    let mut fields = out.split_whitespace();
+    let secs = fields.next()?.parse::<i64>().ok()?;
+    let parent = match fields.next() {
+        Some(p) => Some(Commit::parse(p)?),
+        None => None,
+    };
+    Some((parent, secs.saturating_mul(1000)))
 }
 
 /// The pinned tool path of a run (S5.3, U2 RU2-2): the driver's own directories `first` (the
@@ -1698,23 +1619,5 @@ fn gate_failure(ctx: &Ctx, e: &IndexError) -> Box<Failure> {
             "the indexer output is not a SCIP index; the snapshot is refused",
             6,
         ),
-    }
-}
-
-/// A publication failure (CG3.2 classes): `published_unsynced` 5 (the snapshot exists and will
-/// be re-verified by the next `status` or `index`), every other 5.
-fn publish_failure(ctx: &Ctx, e: &PublishError) -> Box<Failure> {
-    match e {
-        PublishError::Unsynced { .. } => ctx.fail(
-            "published_unsynced",
-            "the snapshot was published but the directory fsync failed; it is marked for re-verification by the next status or index",
-            5,
-        ),
-        PublishError::Exists => ctx.fail(
-            "snapshot_exists",
-            "a snapshot of this commit appeared during the run; nothing overwritten",
-            5,
-        ),
-        other => ctx.fail(other.class(), "the snapshot could not be written", 5),
     }
 }

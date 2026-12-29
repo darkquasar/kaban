@@ -50,20 +50,24 @@ fn get<'v>(v: &'v View<'_>, id: u32, key: u8) -> Option<&'v [u8]> {
 }
 
 fn base_with_facts() -> Base {
-    open_base(build_base(
-        &Records {
-            nodes: (1..=4).map(|n| node(n, OpKind::Add)).collect(),
-            facts: vec![
-                fact(1, 0, b"base"),
-                fact(1, 1, b"kept"),
-                fact(2, 0, b"two"),
-                fact(3, 0, b"three"),
-                fact(4, 9, b"four"),
-            ],
-            ..Records::default()
-        },
-        0,
-    ))
+    open_base(
+        build_base(
+            &Records {
+                nodes: (1..=4).map(|n| node(n, OpKind::Add)).collect(),
+                facts: vec![
+                    fact(1, 0, b"base"),
+                    fact(1, 1, b"kept"),
+                    fact(2, 0, b"two"),
+                    fact(3, 0, b"three"),
+                    fact(4, 9, b"four"),
+                ],
+                ..Records::default()
+            },
+            0,
+            &oracle::budget(),
+        )
+        .unwrap(),
+    )
 }
 
 #[test]
@@ -75,7 +79,9 @@ fn the_newest_record_of_a_fact_wins() {
             facts: vec![fact(1, 0, b"layer")],
             ..Records::default()
         },
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     let layers = vec![open_layer(layer)];
     let v = view::<Records>(Some(&base), &layers, &[]);
     assert_eq!(get(&v, 1, 0), Some(&b"layer"[..]));
@@ -111,7 +117,9 @@ fn a_fact_removal_hides_older_values_until_set_again() {
             facts: vec![unset(1, 0), unset(2, 5)],
             ..Records::default()
         },
-    );
+        &oracle::budget(),
+    )
+    .unwrap();
     let layers = vec![open_layer(layer)];
     let v = view::<Records>(Some(&base), &layers, &[]);
     assert_eq!(get(&v, 1, 0), None);
@@ -166,13 +174,18 @@ fn a_node_removal_deletes_its_facts_in_every_source() {
     // Sealed into layers.
     let mut layers = Vec::new();
     for r in &sed {
-        let bytes = seal(&view::<Records>(Some(&base), &layers, &[]), r);
+        let bytes = seal(
+            &view::<Records>(Some(&base), &layers, &[]),
+            r,
+            &oracle::budget(),
+        )
+        .unwrap();
         layers.push(open_layer(bytes));
     }
     check(&view::<Records>(Some(&base), &layers, &[]), "layers");
     // Folded between the removal and the re-add.
     let first = [cycle2, drop3];
-    let folded = open_base(fold(&view(Some(&base), &[], &first), &[]));
+    let folded = open_base(fold(&view(Some(&base), &[], &first), &[], None).unwrap());
     let rest = [back3];
     check(&view(Some(&folded), &[], &rest), "fold");
     // While a node is absent its facts read as absent.
@@ -188,7 +201,7 @@ fn facts_survive_fold_and_seal_unchanged() {
     for seed in 0..6 {
         let f = chain(seed, |r| r);
         let v = f.view();
-        let folded = open_base(fold(&v, &[]));
+        let folded = open_base(fold(&v, &[], None).unwrap());
         let after = view::<Records>(Some(&folded), &[], &[]);
         let ctx = format!("seed {seed}");
         assert_facts(&after, &f.oracle, &format!("{ctx} fold"));
@@ -199,7 +212,7 @@ fn facts_survive_fold_and_seal_unchanged() {
             ..Records::default()
         };
         oracle.apply(&more);
-        let layer = seal(&after, &more);
+        let layer = seal(&after, &more, &oracle::budget()).unwrap();
         let layers = vec![open_layer(layer)];
         let sealed = view::<Records>(Some(&folded), &layers, &[]);
         assert_facts(&sealed, &oracle, &format!("{ctx} fold+seal"));

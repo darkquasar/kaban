@@ -9,12 +9,12 @@ The local M7 handoff does not refresh or distribute a Docker image; see [RELEASE
 
 ## Part 1: the MCP server
 
-The `code_*` tools read a code-graph snapshot from `$KABAN_HOME/codegraph/<repo-id>/` (default
-`~/.kaban/codegraph/`) that an explicit `kaban-index index --repo <path>` wrote earlier; `serve`
-never starts an indexer and never creates the snapshot directory or its key. The server finds
-the repository through its own working directory, so register it with the project directory as
-the working directory (the project scope below) or start it from inside the checkout; without a
-snapshot the tools answer `no_snapshot` (see `docs/developer/code-graph.md`, "Reading the snapshot from
+The `code_*` tools read the code layers an explicit `kaban-index index --repo <path> --db
+<the server's database>` imported earlier; `serve` never starts an indexer and never creates
+the repository key (`$KABAN_HOME/keys/codegraph.key`). The server finds the repository through
+its own working directory, so register it with the project directory as the working directory
+(the project scope below) or start it from inside the checkout; without an imported layer the
+tools answer `no_snapshot` (see `docs/developer/code-graph.md`, "Reading code layers from
 `kaban serve`").
 
 ## Claude Code
@@ -63,9 +63,9 @@ the native stdio registration above for the local handoff.
 `KABAN_POLICY=/etc/kaban/policy.yaml`.
 The image holds the `kaban` server only: no `kaban-index` and no SCIP indexer (OWN-68 SC-13,
 SC-11; the image refresh follows 3.0.0). Index on the host with the native `kaban-index`, and
-the container's `code_*` tools answer `no_snapshot` unless the host's `$KABAN_HOME/codegraph/`
-and `keys/codegraph.key` are mounted at the container's `KABAN_HOME` and the container runs with
-the repository as its working directory.
+the container's `code_*` tools answer `no_snapshot` unless the host indexed into the database
+the container opens, the host's `keys/codegraph.key` is mounted at the container's `KABAN_HOME`
+and the container runs with the repository as its working directory.
 
 ## Environment variables
 `KABAN_DB` and `KABAN_POLICY` mirror `--db` and `--policy`. The spike's

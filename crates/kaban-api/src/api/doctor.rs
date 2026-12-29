@@ -6,9 +6,9 @@
 //! is content.
 
 use super::KabanApi;
+use crate::code::CodeError;
 use crate::producers::{BudgetRow, ProducerOutcome, ProducerRegistry, RunFlags, budgets};
-use crate::snapshot::{self, SnapshotOutcome};
-use kaban_codegraph::{CodeGraphReader, ReadError};
+use kaban_codegraph::{ReadError, SqliteCodeReader};
 use kaban_core::{DatabaseFileModes, MaintenanceOutcome, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,7 +40,7 @@ pub struct DoctorCheck {
     /// Fixed name: `allocator_adapter`, `db_modes`, `integrity`, `fts_integrity`, `claim_exhausted`,
     /// `stale_artifacts`, `schema_version`, `text_index` (`catalog`: searchable at commit, no lag),
     /// `ident_terms_version`, one `producer_<producer>` row per producer
-    /// (PC-16), `stale_anchors` (E3.11: `CodeRef`s whose symbol the current snapshot lacks),
+    /// (PC-16), `stale_anchors` (E3.11: `CodeRef`s whose symbol the head's code view does not hold),
     /// `catalog_verify` and `catalog_budget` (spec 11 T6, when a catalog is wired), `vacuum`, `optimize` and
     /// `catalog_recover` when asked.
     pub name: String,
@@ -262,13 +262,13 @@ impl KabanApi {
         report.push("text_index", true, "catalog");
         match &metadata {
             Ok(meta) => {
-                let current =
-                    meta.get("ident_terms_version") == Some(kaban_core::ident::IDENT_TERMS_VERSION);
+                let current = meta.get("ident_terms_version")
+                    == Some(kaban_core::ident::TEXT_ANALYZER_VERSION);
                 report.push(
                     "ident_terms_version",
                     current,
                     if current {
-                        kaban_core::ident::IDENT_TERMS_VERSION
+                        kaban_core::ident::TEXT_ANALYZER_VERSION
                     } else {
                         "not current; run kaban reindex text"
                     },
@@ -299,7 +299,7 @@ impl KabanApi {
             }
             Err(error) => report.push("producers", false, format!("not checked: {error}")),
         }
-        // engine-plan E3.11 Step 6 (EN-F17): anchors whose symbol the snapshot lost; facts, not damage
+        // engine-plan E3.11 Step 6 (EN-F17): anchors whose symbol no import holds; facts, not damage
         let (ok, detail) = self.stale_anchors();
         report.push("stale_anchors", ok, detail);
         if ctx.vacuum {
@@ -314,21 +314,32 @@ impl KabanApi {
         report
     }
 
-    /// The `CodeRef`s of the bound workspace and repository whose `symbol` the current
-    /// snapshot does not hold (`snapshot_mismatch`),
-    /// in id order: `n: <count>; snapshot: <commit>[; anchors: <id> code: snapshot_mismatch
-    /// symbol: <key>, ..]`. An ambiguous key is not stale. Without a resolved snapshot nothing
-    /// can be called renamed: the check cannot inspect and names no anchor. Reads only: the
-    /// lease is the provider's, nothing is attached to the store.
+    /// The `CodeRef`s of the bound workspace and repository whose `symbol` no non-external
+    /// symbol of the head's code view holds (`snapshot_mismatch`; spec 11 T17: membership is
+    /// the view's, so a symbol removed at the head is stale although an older view keeps its
+    /// row), in id order: `n: <count>; snapshot: <commit>[; anchors: <id> code:
+    /// snapshot_mismatch symbol: <key>, ..]`. An ambiguous key is not stale. Without a code view
+    /// at the head (no code imported, or none at the head) nothing can be called renamed: the
+    /// check cannot inspect and names no anchor; a view that fails to read fails the check.
+    /// Reads only.
     fn stale_anchors(&self) -> (bool, String) {
-        let resolved = match snapshot::resolve_for_card(self) {
-            SnapshotOutcome::Resolved(r) => r,
-            SnapshotOutcome::Absent => return (true, "cannot inspect: no snapshot".to_owned()),
-            SnapshotOutcome::TooNew => {
+        let (ws, repo) = (self.config.workspace.as_str(), self.config.repo.as_deref());
+        // the head's view is probed itself (a live import with no rows is a view); only its
+        // absence is "cannot inspect", a view that fails to read is a failed check
+        let head = match self.resolve_current() {
+            Ok(head) => head,
+            Err(CodeError::SnapshotTooNew) => {
                 return (true, "cannot inspect: snapshot too new".to_owned());
             }
+            Err(CodeError::NoSnapshot) => {
+                return match SqliteCodeReader::any_code(self.store.as_ref()) {
+                    Ok(false) => (true, "cannot inspect: no code imported".to_owned()),
+                    Ok(true) => (true, "cannot inspect: no snapshot".to_owned()),
+                    Err(e) => (false, format!("not checked: {e}")),
+                };
+            }
+            Err(e) => return (false, format!("not checked: {e}")),
         };
-        let (ws, repo) = (self.config.workspace.as_str(), self.config.repo.as_deref());
         let mut stale = Vec::new();
         let mut offset = 0usize;
         loop {
@@ -341,12 +352,15 @@ impl KabanApi {
                 let Some(key) = node.props.get("symbol").and_then(Value::as_str) else {
                     continue;
                 };
-                match resolved.snapshot.symbol_unique(key) {
-                    Ok(None) if !key.is_empty() => {
+                if key.is_empty() {
+                    continue;
+                }
+                match head.snapshot.symbol_unique(key) {
+                    Ok(None) => {
                         stale.push(format!("{} code: snapshot_mismatch symbol: {key}", node.id));
                     }
-                    Ok(_) | Err(ReadError::Ambiguous) => {}
-                    Err(_) => return (false, "not checked: snapshot read failure".to_owned()),
+                    Ok(Some(_)) | Err(ReadError::Ambiguous) => {}
+                    Err(e) => return (false, format!("not checked: {e}")),
                 }
             }
             if n < ANCHOR_PAGE {
@@ -354,7 +368,7 @@ impl KabanApi {
             }
             offset += n;
         }
-        let (n, commit) = (stale.len(), &resolved.r#ref.commit);
+        let (n, commit) = (stale.len(), &head.r#ref.commit);
         if n == 0 {
             return (true, format!("n: 0; snapshot: {commit}"));
         }

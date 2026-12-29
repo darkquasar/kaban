@@ -1,5 +1,5 @@
 //! Command-line definitions of the `kaban-index` binary (stage1-spec G1-F7; stage1-plan CG4.4,
-//! CG4.6): the user-facing verbs `index`, `gc`, `status`, `purge-derived`, `doctor`, `trust`,
+//! CG4.6): the user-facing verbs `index`, `status`, `purge-derived`, `doctor`, `trust`,
 //! `untrust`, and the hidden `ns-helper` subcommand that kaban builds itself and parses back
 //! (its arguments are the [`View`] the parent built and the parent's namespace inodes; the
 //! parent spells them with [`View::helper_args`] and the helper reads them back here, so
@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use kaban_core::ActorId;
+use kaban_core::WorkspaceId;
 use kaban_core::config::Isolation;
 
 use crate::detect::Lang;
@@ -23,7 +25,7 @@ use crate::isolate::namespaces::{
 #[command(
     name = "kaban-index",
     version,
-    about = "kaban-index: explicit, gated code indexing into per-commit snapshots (v4 stage 1)"
+    about = "kaban-index: explicit, gated code indexing into the project database (v4 stage 1)"
 )]
 pub struct Cli {
     /// Policy file (builtin rules only when absent).
@@ -37,17 +39,15 @@ pub struct Cli {
 /// The verbs of G1-F7.
 #[derive(Debug, Subcommand)]
 pub enum Verb {
-    /// Index the checked-out commit into `<commit40>.cg.db` and print the JSON report.
+    /// Import the checked-out commit's code graph into `--db` and print the JSON report.
     Index(IndexArgs),
-    /// Keep the snapshot of HEAD plus the N most recent; collect the rest.
-    Gc(GcArgs),
-    /// Trust state, live repository path, identity validation, provenance of every snapshot.
+    /// Trust state, live repository path and identity validation.
     Status {
         /// Repository path (default: the working directory).
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Delete every derived file of the repository (snapshots, logs, markers, scratch).
+    /// Delete every derived file of the repository (logs, markers, scratch).
     #[command(name = "purge-derived")]
     PurgeDerived {
         /// Repository path (default: the working directory).
@@ -126,6 +126,16 @@ pub struct IndexArgs {
     /// Repository path (default: the working directory).
     #[arg(long)]
     pub repo: Option<PathBuf>,
+    /// The project database the commit imports into.
+    #[arg(long)]
+    pub db: PathBuf,
+    /// The workspace the commit's rows are written to (default: the repository root's name,
+    /// the workspace `kaban` binds there).
+    #[arg(long, env = "KABAN_WORKSPACE", value_parser = parse_workspace)]
+    pub workspace: Option<String>,
+    /// The actor the import is written as (as `kaban --actor-id`).
+    #[arg(long, env = "KABAN_ACTOR_ID", default_value = ActorId::LOCAL, value_parser = ActorId::parse)]
+    pub actor_id: ActorId,
     /// The commit to index; must equal the checked-out HEAD (default `HEAD`).
     #[arg(long, default_value = "HEAD")]
     pub commit: String,
@@ -139,36 +149,12 @@ pub struct IndexArgs {
     /// `<lang>=<absolute path>`: use this indexer for the language.
     #[arg(long = "indexer")]
     pub indexer: Vec<String>,
-    /// Write the snapshot from the languages that succeeded when another failed.
+    /// Import from the languages that succeeded when another failed.
     #[arg(long)]
     pub partial: bool,
     /// Override `index.isolation` for this run.
     #[arg(long, value_enum)]
     pub isolation: Option<IsolationArg>,
-}
-
-/// The `gc --keep` default: snapshots kept besides HEAD's. `index` applies the same retention
-/// after a successful write.
-pub const GC_KEEP_DEFAULT: usize = 5;
-
-/// `kaban-index gc [--repo P] [--keep N] [--dry-run] [--prune-corrupt] [--stale-policy]`.
-#[derive(Debug, Args)]
-pub struct GcArgs {
-    /// Repository path (default: the working directory).
-    #[arg(long)]
-    pub repo: Option<PathBuf>,
-    /// Snapshots kept besides HEAD's, most recent by commit date first (default 5).
-    #[arg(long, default_value_t = GC_KEEP_DEFAULT)]
-    pub keep: usize,
-    /// Print the plan, delete nothing.
-    #[arg(long)]
-    pub dry_run: bool,
-    /// Also delete snapshots that fail `PRAGMA quick_check` or have no readable `meta`.
-    #[arg(long)]
-    pub prune_corrupt: bool,
-    /// Also delete snapshots whose `policy_version` is not the current policy's.
-    #[arg(long)]
-    pub stale_policy: bool,
 }
 
 /// `go`, `typescript` or its short form `ts`.
@@ -177,6 +163,14 @@ fn parse_lang(s: &str) -> Result<Lang, String> {
         "ts" => Ok(Lang::TypeScript),
         other => Lang::parse(other).ok_or_else(|| "expected go, ts or rust".to_owned()),
     }
+}
+
+/// One workspace name: neither empty nor the read selector `*`.
+fn parse_workspace(s: &str) -> Result<String, String> {
+    if s.is_empty() || s == WorkspaceId::ALL {
+        return Err("expected one workspace (\"*\" is a read selector)".to_owned());
+    }
+    Ok(s.to_owned())
 }
 
 /// Seconds, or a number with the suffix `s`, `m` or `h`; never zero.

@@ -17,7 +17,7 @@ S=$L/$label-summary.log
 echo "start $(date -u +%T) head $(git rev-parse --short HEAD) $(df -h . | tail -1)" > "$S"
 fail=0
 incomplete=0
-"${CARGO:-cargo}" clean -p kaban -p kaban-api -p kaban-codegraph -p kaban-core -p kaban-index -p kaban-ingest -p kaban-policy -p kaban-store-sqlite > "$L/$label-clean.log" 2>&1; rc=$?; echo "clean exit $rc" >> "$S"; [ "$rc" -eq 0 ] || fail=1
+"${CARGO:-cargo}" clean -p kaban -p kaban-api -p kaban-codegraph -p kaban-core -p kaban-index -p kaban-ingest -p kaban-policy -p kaban-storage-engine > "$L/$label-clean.log" 2>&1; rc=$?; echo "clean exit $rc" >> "$S"; [ "$rc" -eq 0 ] || fail=1
 touch crates/*/src/lib.rs crates/kaban/src/main.rs
 "${CARGO:-cargo}" nextest run --workspace --offline --run-ignored only -E 'test(multi_process)' > "$L/$label-multiproc.log" 2>&1; rc=$?; echo "multiproc exit $rc $(grep -E 'Summary' "$L/$label-multiproc.log" | tail -1)" >> "$S"; [ "$rc" -eq 0 ] || fail=1
 # ci.sh exit 3 is incomplete, never a successful clean-room verdict.

@@ -50,8 +50,10 @@ impl KabanApi {
         let target = self.gate_selector(TOOL, &req.target, &mut red)?;
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
-        let resolved = self.resolve_current()?;
+        ranking::check_limit(req.limit)?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let targets = selection.into_rows();
@@ -61,7 +63,7 @@ impl KabanApi {
         let mut seen: BTreeSet<SiteKey> = BTreeSet::new();
         for t in &targets {
             for group in reader
-                .references(t.id, req.include_tests)
+                .references(&t.id, req.include_tests)
                 .map_err(CodeError::from)?
             {
                 let enclosing = group.enclosing.r#ref.clone();

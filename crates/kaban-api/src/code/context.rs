@@ -11,7 +11,8 @@
 //!                  callees: nodes at e.to   where e.from == row
 //!                  each ranked by (distance, path, ref), cut to 3; approximate: true
 //!   tests      = reader.tests_for(row), ranked, cut to 3
-//!   last_change = git log -1 --format=%H%x00%aI%x00%s -- <path>  (runner deadline; None on
+//!   last_change = git log -1 --format=%H%x00%aI%x00%s [<commit>] -- <path>  (at the request's
+//!                  commit when it names one; runner deadline; None on
 //!                  any failure, never an error)
 //! ```
 //!
@@ -25,10 +26,11 @@ use std::time::{Duration, Instant};
 
 use crate::api::KabanApi;
 use crate::error::ApiError;
-use crate::git::{self, GitError};
+use crate::git::GitError;
 use kaban_codegraph::reader::TestsTarget;
 use kaban_codegraph::{
-    CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, check_repo_relative_path,
+    CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, ReadError,
+    check_repo_relative_path,
 };
 use tracing::field::Empty;
 
@@ -79,10 +81,11 @@ impl KabanApi {
         let target = self.gate_selector(TOOL, &req.target, &mut red)?;
         let current_path =
             self.gate_opt(TOOL, "current_path", req.current_path.as_deref(), &mut red)?;
+        let commit = self.gate_opt(TOOL, "commit", req.commit.as_deref(), &mut red)?;
         let inputs = ranking::RankInputs::checked(current_path)?;
 
         let started = Instant::now();
-        let resolved = self.resolve_current()?;
+        let resolved = self.resolve_at(commit.as_deref())?;
         let reader: &dyn CodeGraphReader = resolved.snapshot.as_ref();
         let selector::Found { selection, note } = self.select(TOOL, &target, reader)?;
         let row = self.select_one(TOOL, selection)?;
@@ -94,10 +97,11 @@ impl KabanApi {
         tracing::Span::current().record("reader_ms", whole_ms(reader_took));
 
         let started = Instant::now();
+        let at = commit.is_some().then_some(resolved.r#ref.commit.as_str());
         let last_change = definition
             .path
             .as_deref()
-            .and_then(|path| self.last_change(path));
+            .and_then(|path| self.last_change(path, at));
         let last_change_took = started.elapsed();
         tracing::Span::current().record("last_change_ms", whole_ms(last_change_took));
 
@@ -122,11 +126,11 @@ impl KabanApi {
         ))
     }
 
-    /// The last commit touching `path` under the repository root, through one bounded
-    /// `GitRunner::run`; `None` for a path failing the repository-relative rule, a missing
-    /// root, a slow or failing git, or output that does not parse (the class is traced, the
-    /// path never).
-    fn last_change(&self, path: &str) -> Option<LastChange> {
+    /// The last commit touching `path` under the repository root, at `HEAD` or at the explicit
+    /// commit `at` (its full id, already resolved), through one bounded `GitRunner::run`;
+    /// `None` for a path failing the repository-relative rule, a missing root, a slow or
+    /// failing git, or output that does not parse (the class is traced, the path never).
+    fn last_change(&self, path: &str, at: Option<&str>) -> Option<LastChange> {
         if check_repo_relative_path(path).is_err() {
             tracing::debug!(class = "path_invalid", "last_change not read");
             return None;
@@ -135,10 +139,10 @@ impl KabanApi {
             tracing::debug!(class = "no_repo", "last_change not read");
             return None;
         };
-        let out = match self.git.run(
-            root,
-            &["--literal-pathspecs", "log", "-1", LOG_FORMAT, "--", path],
-        ) {
+        let mut args = vec!["--literal-pathspecs", "log", "-1", LOG_FORMAT];
+        args.extend(at);
+        args.extend(["--", path]);
+        let out = match self.git.run(root, &args) {
             Ok(out) => out,
             Err(e) => {
                 tracing::debug!(class = git_class(&e), "last_change not read");
@@ -160,7 +164,7 @@ fn parse_log(out: &str) -> Option<LastChange> {
     let commit = fields.next()?.trim();
     let author_date = fields.next()?.trim();
     let summary = fields.next()?.trim_end_matches('\n');
-    if commit.len() != 40 || !git::is_commit_hex(commit) || author_date.is_empty() {
+    if kaban_core::CommitSha::parse(commit).is_none() || author_date.is_empty() {
         return None;
     }
     Some(LastChange {
@@ -182,8 +186,8 @@ fn git_class(e: &GitError) -> &'static str {
 
 /// The two `REFERENCES` legs of `row` from one depth-1 neighbourhood: callers are the nodes at
 /// `from` of an edge into the row, callees the nodes at `to` of an edge out of it; each leg is
-/// ranked by `inputs` and cut to [`LEG_LIMIT`]. The traversal's own `truncated` is not
-/// surfaced (the cut to 3 says less than the whole either way).
+/// ranked by `inputs` and cut to [`LEG_LIMIT`]. A neighbourhood a traversal bound cut is
+/// refused before ranking (RV-7): a closer caller could be among the edges left out.
 fn legs(
     reader: &dyn CodeGraphReader,
     row: &NodeRow,
@@ -191,8 +195,11 @@ fn legs(
 ) -> Result<(Vec<CodeNode>, Vec<CodeNode>), CodeError> {
     let depth = Depth::new(1, &Limits::DEFAULT).ok_or(CodeError::SelectorInvalid)?;
     let graph = reader
-        .neighbours_with(row.id, depth, &[EdgeType::References], false)
+        .neighbours_with(&row.id, depth, &[EdgeType::References], false)
         .map_err(CodeError::from)?;
+    if graph.truncated {
+        return Err(ReadError::OutOfRange { argument: "rows" }.into());
+    }
     let by_ref: BTreeMap<&str, &NodeRow> =
         graph.nodes.iter().map(|n| (n.r#ref.as_str(), n)).collect();
     let mut inbound = Vec::new();
@@ -225,12 +232,12 @@ fn tests(
     row: &NodeRow,
     inputs: &ranking::RankInputs,
 ) -> Result<Vec<TestLink>, CodeError> {
-    let form = match (&row.kind, row.file_id) {
-        (NodeKind::File, Some(file)) => TestsTarget::File(file),
-        _ => TestsTarget::Symbol(row.id),
+    let form = match (&row.kind, &row.file_id) {
+        (NodeKind::File, Some(file)) => TestsTarget::File(file.clone()),
+        _ => TestsTarget::Symbol(row.id.clone()),
     };
     let links: Vec<TestLink> = reader
-        .tests_for(form)
+        .tests_for(&form)
         .map_err(CodeError::from)?
         .into_iter()
         .map(|link| TestLink {

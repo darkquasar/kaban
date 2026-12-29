@@ -269,7 +269,7 @@ fn doctor_lists_a_catalog_inconsistency_and_doctor_recover_clears_it() {
 fn checkpoint_if_due_ticks_once_per_interval() {
     // Arrange
     let s = Scratch::new("kaban-compact-cli", "tick");
-    let store = kaban_store_sqlite::SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
+    let store = kaban_storage_engine::SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
 
     // Act: twice within the default interval
     let first = store.checkpoint_if_due().unwrap();

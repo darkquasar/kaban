@@ -4,7 +4,7 @@
 
 mod common;
 
-use kaban_index::ident_terms;
+use kaban_index::writer::snapshot_terms;
 
 #[test]
 fn ident_terms_table() {
@@ -28,19 +28,16 @@ fn ident_terms_table() {
     ];
     for ((name, last, label), expected) in cases {
         assert_eq!(
-            ident_terms::build(name, last, label),
+            snapshot_terms(name, last, label),
             *expected,
             "build({name:?}, {last:?}, {label:?})"
         );
     }
     // total: arbitrary bytes never panic and the result is always lowercase
     let weird = "\u{0}\u{7f}🙂\u{301}A\u{301}b";
-    let out = ident_terms::build(weird, weird, weird);
+    let out = snapshot_terms(weird, weird, weird);
     assert_eq!(out, out.to_lowercase());
 }
-
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
-use rusqlite::{Connection, OpenFlags};
 
 /// A canary that exists in no single gated field and appears only once `name` and the key's
 /// last descriptor are split and joined: the method `Canary(joined).` has `name` `Canary` and
@@ -67,60 +64,32 @@ fn ident_terms_is_gated_and_deterministic() {
     // neither field alone hits the gate: the symbol row survives
     assert!(!policy.scan("Canary").rejected && !policy.scan(&sym).rejected);
     let bytes = common::bytes(&idx);
-    let (d1, d2) = (common::Scratch::new(), common::Scratch::new());
-    let p1 = common::publish(d1.path(), &common::commit(0x11), &bytes, None, &policy);
-    let p2 = common::publish(d2.path(), &common::commit(0x11), &bytes, None, &policy);
-    assert_eq!(
-        common::read(&p1),
-        common::read(&p2),
-        "two runs, equal bytes"
-    );
-    let file_bytes = common::read(&p1);
-    assert!(
-        !file_bytes.windows(13).any(|w| w == b"canary joined"),
-        "the canary is on no file"
-    );
-    let snap = SqliteSnapshot::open_ro(&p1).unwrap();
-    let row = snap
-        .node(&format!("scip:{sym}"))
-        .unwrap()
-        .expect("the row itself survives");
+    let r1 = common::derive(&bytes, None, &policy);
+    let r2 = common::derive(&bytes, None, &policy);
+    assert_eq!(r1.symbols(), r2.symbols(), "two runs, equal rows");
+    let row = common::node(&r1, &format!("scip:{sym}")).expect("the row itself survives");
     assert_eq!(row.ident_terms, "", "the field is emptied");
-    let plain = snap.node(&format!("scip:{ok}")).unwrap().unwrap();
+    assert!(
+        r1.symbols()
+            .iter()
+            .all(|s| !s.ident_terms.contains("canary joined")),
+        "the canary is on no row"
+    );
+    let plain = common::node(&r1, &format!("scip:{ok}")).unwrap();
     assert_eq!(plain.ident_terms, "plain struct");
-    let meta = snap.meta().unwrap();
+    let meta = common::meta_map(&r1, &common::commit(0x11), &policy);
     assert_eq!(meta["counts:policy_dropped"], "1");
 }
 
 #[test]
-fn symbols_fts_matches_ident_terms() {
+fn ident_terms_of_a_derived_struct_split_its_name_and_label() {
     let policy = common::test_policy();
     let a = common::fixture_bytes("go-drivers/index.scip");
-    let dir = common::Scratch::new();
-    let p = common::publish(dir.path(), common::GO_DRIVERS_COMMIT, &a, None, &policy);
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
-    assert_eq!(snap.meta().unwrap()["symbols_fts_version"], "1");
-    let pg = snap
-        .by_label_name("Struct", "PostgresDriver")
-        .unwrap()
-        .pop()
+    let rows = common::derive(&a, None, &policy);
+    let pg = rows
+        .symbols()
+        .iter()
+        .find(|s| s.label == "Struct" && s.name == "PostgresDriver")
         .unwrap();
     assert_eq!(pg.ident_terms, "postgres driver struct");
-    drop(snap);
-    // the FTS table answers over `ident_terms`, and its external content is consistent
-    let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    let mut stmt = conn
-        .prepare(
-            "SELECT name FROM symbols_fts WHERE symbols_fts MATCH 'postgres driver' ORDER BY name",
-        )
-        .unwrap();
-    let names: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(names, vec!["PostgresDriver".to_owned()]);
-    drop(stmt);
-    conn.execute_batch("INSERT INTO symbols_fts(symbols_fts, rank) VALUES('integrity-check', 1);")
-        .expect("external content matches the index");
 }

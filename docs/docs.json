@@ -24,7 +24,8 @@
             "pages": [
               "guides/memory",
               "guides/documents",
-              "guides/code-graph"
+              "guides/code-graph",
+              "guides/query"
             ]
           },
           {

@@ -5,8 +5,6 @@
 
 mod bench;
 mod cli;
-mod codegraph;
-mod lease_keeper;
 mod mcp;
 mod scrub;
 
@@ -86,10 +84,9 @@ enum Cmd {
         chunks: usize,
         /// Schema version the corpus is built at (default: the latest, the only one this kaban
         /// serves; any other value is refused, there is no migration)
-        #[arg(long, default_value_t = kaban_store_sqlite::LATEST_SCHEMA_VERSION)]
+        #[arg(long, default_value_t = kaban_storage_engine::LATEST_SCHEMA_VERSION)]
         schema_version: u32,
-        /// The code-graph bench (`bench cg gen|run`, stage1-plan §18); needs a build with the
-        /// `bench` feature, exit 4 otherwise
+        /// One of the named benches (spec 11, `bench recall`, `bench edges`)
         #[command(subcommand)]
         cg: Option<BenchCg>,
     },
@@ -105,6 +102,10 @@ enum Cmd {
     /// Search memories (the `recall` tool). Exit 0 ok, 2 rejected by policy, 4 invalid
     /// request, 5 store error
     Recall(cli::recall::Flags),
+    /// Run one read-only statement over the memory graph (the `query` tool). Exit 0 ok, 2
+    /// rejected by policy, 4 invalid request, refused construct or exceeded limit, 5 store
+    /// error
+    Query(cli::query::Flags),
     /// Tombstone, invalidate, archive or purge a memory (the `forget` tool; actor agent). Exit
     /// 0 ok, 2 rejected by policy, 3 not found, 4 invalid request, 5 store error
     Forget(cli::forget::Flags),
@@ -145,11 +146,14 @@ enum Cmd {
     /// bound workspace (docs-ingest-spec D10): deterministic, incremental, denylist-gated
     #[cfg(feature = "ingest")]
     Ingest(cli::ingest::Flags),
+    /// Index every commit of a revision range as Commit and Hunk rows (spec 11 GIT-01): git is
+    /// admitted strictly before each run, each hunk resolves to its commit's imported code view
+    #[cfg(feature = "ingest")]
+    GitIndex(cli::git_index::Flags),
 }
 
-/// `kaban bench cg ...` (stage1-plan §18, CG7.3; feature `bench`), `kaban bench recall`,
-/// `kaban bench edges` and the spec 11 benches (`catalog crash text graph rollup query code
-/// git`), registered by T6 and filled by their owning tasks.
+/// `kaban bench recall`, `kaban bench edges` and the spec 11 benches (`catalog crash text graph
+/// rollup query code git`), registered by T6 and filled by their owning tasks.
 #[derive(Subcommand)]
 enum BenchCg {
     /// Catalog lock holds and WAL high-water mark under writers and a merge thread
@@ -157,62 +161,21 @@ enum BenchCg {
     /// Kill children at catalog crash points, then recover and verify
     Crash(bench::crash::Args),
     /// The text index bench
-    Text,
+    Text(bench::text::Args),
     /// The memory graph bench
     Graph(bench::graph::Args),
     /// The rollup bench
-    Rollup,
+    Rollup(bench::rollup::Args),
     /// The query bench
-    Query,
-    /// The code graph bench
-    Code,
-    /// The git history bench
-    Git,
+    Query(bench::query::Args),
+    /// Code layers from the producer: chain against standalone at every depth
+    Code(bench::code::Args),
+    /// The git history producer per commit of a range, its S5 counts and answers
+    Git(bench::git::Args),
     /// Judge public-service recall and retain paired warm lexical/fuzzy timing evidence
     Recall(bench::recall_runtime::RecallArgs),
     /// Judge actual gazetteer MENTIONS edges using a retained stable source map
     Edges(bench::recall_runtime::EdgesArgs),
-    /// The code-graph bench: a synthetic snapshot and the API-level ops over it
-    Cg {
-        #[command(subcommand)]
-        cmd: BenchCgCmd,
-    },
-}
-
-#[derive(Subcommand)]
-enum BenchCgCmd {
-    /// Generate the synthetic snapshot `<out>/<commit40>.cg.db` (0600; the commit derives from
-    /// the seed) and print its stats as one JSON object
-    Gen {
-        /// Symbols (rounded down to whole 20-symbol files)
-        #[arg(long, default_value_t = 100_000)]
-        symbols: usize,
-        /// The deterministic seed, hexadecimal (`0x` optional)
-        #[arg(long, default_value = "0x9e3779b97f4a7c15")]
-        seed: String,
-        /// Output directory (created 0700 when missing)
-        out: PathBuf,
-    },
-    /// Time the ops over one snapshot (3 warm-up + 20 measured calls per op by default) and
-    /// print the `bench_schema: 3` result document
-    Run {
-        /// The snapshot file `<commit40>.cg.db`
-        snapshot: PathBuf,
-        /// The ops to run, comma-separated (default: every op): `open_ro`, `tool_implementers`,
-        /// `tool_members`, `tool_references`, `tool_definition`, `tool_tests_for`,
-        /// `tool_neighbours_d2`, `rss_open`, `code_context_split`, `denylist_fp_rate`
-        #[arg(long, value_delimiter = ',')]
-        ops: Vec<String>,
-        /// Untimed calls per op before the measured ones
-        #[arg(long, default_value_t = 3)]
-        warmup: usize,
-        /// Measured calls per op
-        #[arg(long, default_value_t = 20)]
-        runs: usize,
-        /// Also write the result document to this file
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
 }
 
 impl Cmd {
@@ -255,11 +218,17 @@ fn parse_actor_id(s: &str) -> Result<kaban_core::ActorId, kaban_core::InvalidAct
 }
 
 /// The workspace bound when `--workspace`/`KABAN_WORKSPACE` is absent: the directory name of
-/// the git repository root enclosing `start`, else [`WorkspaceId::DEFAULT`].
-fn default_workspace(start: &std::path::Path) -> WorkspaceId {
-    repo_root(start)
-        .and_then(|root| repo_name(&root))
-        .map_or_else(WorkspaceId::default, WorkspaceId::new)
+/// the git repository root enclosing `start`, else [`WorkspaceId::DEFAULT`]. The name is gated
+/// as `git-index` and `kaban-index` gate it (a hit refuses, its content never named).
+fn default_workspace(
+    policy: &kaban_policy::Policy,
+    start: &std::path::Path,
+) -> Result<WorkspaceId, kaban_index::identity_cli::IdentityCliError> {
+    let Some(root) = repo_root(start) else {
+        return Ok(WorkspaceId::default());
+    };
+    Ok(kaban_index::identity_cli::derived_workspace(policy, &root)?
+        .map_or_else(WorkspaceId::default, WorkspaceId::new))
 }
 
 /// `$KABAN_HOME` or `~/.kaban`: holds `keys/<db-id>.key` (and later tokens, global store).
@@ -351,62 +320,63 @@ enum OpenError {
 
 impl OpenError {
     /// Print the failure to stderr: the safe outer message of the typed error (a
-    /// `StoreError`'s own `Display`, never its driver source), no chained rendering.
-    fn report(&self, db: &std::path::Path) {
+    /// `StoreError`'s own `Display`, never its driver source), no chained rendering. The
+    /// database path is not repeated: no policy gate stands between it and stderr here.
+    fn report(&self) {
         match self {
             Self::Config(e) | Self::Other(e) => cli::output::print_failure(e),
             Self::Rejected(e) => cli::output::print_failure(e),
             Self::Store(e) => {
-                let msg = format!("opening database {}: {e}", db.display());
-                cli::output::print_failure(&msg);
+                cli::output::print_failure(&format_args!("opening database: {e}"));
             }
         }
     }
 }
 
-/// Assemble the service for `serve` and `rescan`: the code-graph provider (its key read, never
-/// created; a loose key is a config error before the store is opened), the store with its key
-/// and the bound workspace.
-fn open_api(cli: Cli, policy: kaban_policy::Policy) -> Result<kaban_api::KabanApi, OpenError> {
+/// How a CLI command opens an existing project.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Service,
+    Inspect,
+}
+
+/// Assemble the service: the store with its key and the bound workspace.
+fn open_api(
+    cli: Cli,
+    policy: kaban_policy::Policy,
+    mode: OpenMode,
+) -> Result<kaban_api::KabanApi, OpenError> {
     let home = kaban_home().map_err(OpenError::Other)?;
-    // the code side of the join (stage1-plan CG5.2, G1-F8, G1-S7): the only place a provider
-    // is built; hooks (`assemble_api` callers) never get one
-    let cwd = std::env::current_dir().map_err(|e| OpenError::Other(e.into()))?;
-    let codegraph = codegraph::wire(
-        &home,
-        repo_root(&cwd).as_deref(),
-        &policy,
-        &kaban_api::GitRunner::default(),
-    )
-    .map_err(|e| OpenError::Config(e.into()))?;
     let keys_dir = home.join("keys");
     // the one engine configuration, loaded before the store so its `[er]` section reaches the
     // store's startup seam (E2.10 boundary review BR-7): an invalid section is a config error
     // (exit 4) naming the loader's category and the field path, never a value
     let engine = load_engine()?;
     // the store owns its text index (spec 11 T7): a class of its catalog, searchable at commit
-    let store = kaban_store_sqlite::SqliteStore::open_as(&cli.db, &keys_dir, &cli.actor_id)
+    let open = match mode {
+        OpenMode::Service => kaban_storage_engine::SqliteStore::open_as,
+        OpenMode::Inspect => kaban_storage_engine::SqliteStore::open_for_stats,
+    };
+    let store = open(&cli.db, &keys_dir, &cli.actor_id, engine.catalog.clone())
         .map_err(OpenError::Store)?
         .with_recall_config(engine.recall.clone())
-        .map_err(OpenError::Store)?
-        .with_catalog_config(engine.catalog.clone())
         .map_err(OpenError::Store)?;
+    let initialize = mode == OpenMode::Service || store.migration().from != store.migration().to;
     let store = Arc::new(store);
     let catalog = Arc::new(cli::compact::StoreCatalog(Arc::clone(&store)));
-    // the one registry of this process (engine-plan E1.5): the service reads every mixin
-    // decision from it, and `kaban ontology load` loads through it
-    let registry = kaban_api::OntologyRegistry::new(ontology_root()).map_err(open_error)?;
+    // code resolves only when the store's code was imported from the enclosing repository
     let api = assemble_api_with(cli, policy, store, engine)?
-        .with_registry(Arc::new(registry))
-        .with_catalog(catalog);
-    let api = match codegraph {
-        Some(wiring) => api.with_snapshot_provider(wiring.dir, wiring.provider),
-        None => api,
-    };
+        .with_catalog(catalog)
+        .with_code_binding(&keys_dir);
     // the startup ontology load (engine-spec EN-F2): `.kaban/ontology/*.yaml` of the enclosing
     // repository in sorted path order; hooks (`assemble_api` callers) skip it, as they never
     // create or migrate anything either
-    load_ontologies(&api)?;
+    if initialize {
+        let registry = kaban_api::OntologyRegistry::new(ontology_root()).map_err(open_error)?;
+        let api = api.with_registry(Arc::new(registry));
+        load_ontologies(&api)?;
+        return Ok(api);
+    }
     Ok(api)
 }
 
@@ -434,7 +404,7 @@ fn open_error(e: kaban_api::ApiError) -> OpenError {
 fn assemble_api(
     cli: Cli,
     policy: kaban_policy::Policy,
-    store: kaban_store_sqlite::SqliteStore,
+    store: kaban_storage_engine::SqliteStore,
 ) -> Result<kaban_api::KabanApi, OpenError> {
     let engine = load_engine()?;
     assemble_api_with(cli, policy, Arc::new(store), engine)
@@ -452,7 +422,7 @@ fn load_engine() -> Result<kaban_core::config::EngineConfig, OpenError> {
 fn assemble_api_with(
     cli: Cli,
     policy: kaban_policy::Policy,
-    store: Arc<kaban_store_sqlite::SqliteStore>,
+    store: Arc<kaban_storage_engine::SqliteStore>,
     engine: kaban_core::config::EngineConfig,
 ) -> Result<kaban_api::KabanApi, OpenError> {
     let migration = store.migration();
@@ -468,7 +438,12 @@ fn assemble_api_with(
             )));
         }
         Some(ws) => WorkspaceId::new(ws),
-        None => default_workspace(&cwd),
+        None => default_workspace(&policy, &cwd).map_err(|_| {
+            OpenError::Config(anyhow::anyhow!(
+                "the repository directory name is refused by policy; name a workspace with \
+                 --workspace"
+            ))
+        })?,
     };
     // repository identity, computed once without a subprocess (M3-23)
     let repo_root = repo_root(&cwd);
@@ -582,11 +557,13 @@ mod tests {
         let nested = repo.join("crates").join("deep");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        assert_eq!(default_workspace(&nested).as_str(), "nightjar-service");
-        assert_eq!(default_workspace(&repo).as_str(), "nightjar-service");
+        let policy = kaban_policy::Policy::empty();
+        let ws = |dir: &std::path::Path| default_workspace(&policy, dir).unwrap();
+        assert_eq!(ws(&nested).as_str(), "nightjar-service");
+        assert_eq!(ws(&repo).as_str(), "nightjar-service");
         let plain = base.join("no-repo-here");
         std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(default_workspace(&plain).as_str(), "default");
+        assert_eq!(ws(&plain).as_str(), "default");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

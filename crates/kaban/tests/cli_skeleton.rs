@@ -94,7 +94,7 @@ fn unshipped_flags_exit_4_without_silent_success() {
 fn json_prints_one_compact_document_and_the_default_one_pretty_document() {
     let s = Scratch::new("kaban-cli-skel", "json");
     // `scan` needs no database; `recall` goes through the store
-    drop(kaban_store_sqlite::SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap());
+    drop(kaban_storage_engine::SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap());
     for args in [&["scan"][..], &["recall", "anything"][..]] {
         let compact = with_stdin(
             {

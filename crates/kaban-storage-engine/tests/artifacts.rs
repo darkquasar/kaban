@@ -1,0 +1,1076 @@
+//! Transactional source-owned derived artifact publication and Gazetteer set retirement: a
+//! set's mention edges are written directly (`props.producer = gazetteer`, the scoring in the props).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod common;
+
+use common::Scratch;
+use kaban_core::ActorId;
+use kaban_core::{
+    Actor, EdgeDiff, GazetteerClaimSet, IngestStore, MemoryStore, NewNode, NodeId, Op, Producer,
+    SourceRev, TraverseQuery, WorkspaceId, WriteBatch, WriteCtx,
+};
+use kaban_storage_engine::SqliteStore;
+use serde_json::json;
+
+fn ctx() -> WriteCtx {
+    WriteCtx::new(WorkspaceId::default(), Actor::Agent)
+}
+
+fn node(id: &NodeId, kind: &str, text: &str, props: serde_json::Value) -> Op {
+    Op::UpsertNode {
+        id: id.clone(),
+        node: NewNode {
+            kind: kind.into(),
+            text: text.into(),
+            props: Some(props),
+            ..Default::default()
+        },
+    }
+}
+
+/// A Gazetteer `MENTIONS` edge of the fixture source as the gazetteer writes it.
+fn claim(chunk: &NodeId, target: &NodeId) -> Op {
+    mention(chunk, target, json!({}))
+}
+
+/// A gazetteer MENTIONS edge with `extra` merged into its props (another layer, source or
+/// score).
+#[allow(clippy::needless_pass_by_value)] // call sites pass a fresh `json!` literal
+fn mention(chunk: &NodeId, target: &NodeId, extra: serde_json::Value) -> Op {
+    let mut props = json!({"producer": "gazetteer", "method": "exact", "offset": 0, "len": 10,
+        "score": 9000, "source_id": "doc-fixture"});
+    for (k, v) in extra.as_object().unwrap() {
+        props[k] = v.clone();
+    }
+    Op::UpsertEdge {
+        src: chunk.clone(),
+        dst: target.clone(),
+        rel: "MENTIONS".into(),
+        props: Some(props),
+    }
+}
+
+fn hits(store: &SqliteStore, chunk: &NodeId) -> usize {
+    store
+        .traverse(&TraverseQuery {
+            start_ids: vec![chunk.clone()],
+            rels: vec!["MENTIONS".into()],
+            max_depth: 1,
+            ..Default::default()
+        })
+        .unwrap()
+        .edges
+        .len()
+}
+
+#[test]
+fn empty_complete_gazetteer_set_retires_prior_claim_projection() {
+    let scratch = Scratch::new("artifacts", "complete-set");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let mut first = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            node(
+                &document,
+                "Document",
+                "Fixture document",
+                json!({"source_id":"doc-fixture","owner":"kaban-ingest","chunk_ids":[chunk]}),
+            ),
+            node(
+                &chunk,
+                "Chunk",
+                "Architecture",
+                json!({"owner":"kaban-ingest"}),
+            ),
+            node(&target, "Fact", "Architecture", json!({})),
+        ],
+    );
+    first.edge_diff = EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    };
+    first.ops.push(claim(&chunk, &target));
+    store.apply_batch(first, &ctx()).unwrap();
+    assert_eq!(hits(&store, &chunk), 1);
+    // Base parses and ignores this additive field: the red uses existing public APIs.
+    let mut payload =
+        serde_json::to_value(WriteBatch::new(WorkspaceId::default(), vec![])).unwrap();
+    payload["edge_diff"] = serde_json::to_value(EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    })
+    .unwrap();
+    payload["gazetteer_claim_sets"] = json!([{"document": document, "source_id":"doc-fixture", "source_rev": SourceRev::from(&store.get(&document,false).unwrap().unwrap()), "expected_generation":0,"config_hash":"off"}]);
+    let off: WriteBatch = serde_json::from_value(payload).unwrap();
+    store.apply_batch(off, &ctx()).unwrap();
+    assert_eq!(
+        hits(&store, &chunk),
+        0,
+        "empty complete Gazetteer producer set must retire prior MENTIONS"
+    );
+}
+
+fn complete(
+    store: &SqliteStore,
+    document: &NodeId,
+    mentions: Vec<Op>,
+    enabled: bool,
+) -> WriteBatch {
+    let mut batch = WriteBatch::new(WorkspaceId::default(), mentions);
+    batch.edge_diff = EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    };
+    batch.gazetteer_claim_sets.push(GazetteerClaimSet {
+        document: document.clone(),
+        source_id: "doc-fixture".into(),
+        source_rev: store
+            .get(document, false)
+            .unwrap()
+            .as_ref()
+            .map(SourceRev::from),
+        expected_generation: store
+            .gazetteer_generation(document, &WorkspaceId::default())
+            .unwrap(),
+        config_hash: if enabled { "on" } else { "off" }.into(),
+    });
+    batch
+}
+
+#[test]
+fn complete_set_freshness_binds_source_and_distinguishes_empty_unknown_and_reset() {
+    let store = SqliteStore::open_memory().unwrap();
+    let document = NodeId::new();
+    let workspace = WorkspaceId::default();
+    assert!(!store.gazetteer_set_fresh(&document, &workspace).unwrap());
+    let mut first = complete(&store, &document, vec![], true);
+    first.ops.push(node(
+        &document,
+        "Document",
+        "Fixture document",
+        json!({"owner":"kaban-ingest","source_id":"doc-fixture","path":"note.md","chunk_ids":[]}),
+    ));
+    store.apply_batch(first, &ctx()).unwrap();
+    assert!(
+        store.gazetteer_set_fresh(&document, &workspace).unwrap(),
+        "a successful empty complete set is fresh without an artifact"
+    );
+    let state = store
+        .index_meta()
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|(key, _)| key.starts_with("gazetteer-set:"))
+        .unwrap();
+    let mut unbound: serde_json::Value = serde_json::from_str(&state.1).unwrap();
+    unbound.as_object_mut().unwrap().remove("source_rev");
+    store
+        .set_index_meta(&state.0, &serde_json::to_string(&unbound).unwrap())
+        .unwrap();
+    assert!(
+        !store.gazetteer_set_fresh(&document, &workspace).unwrap(),
+        "legacy unbound state is unknown, not fresh"
+    );
+    store.set_index_meta(&state.0, &state.1).unwrap();
+    let changed = WriteBatch::new(
+        workspace.clone(),
+        vec![node(
+            &document,
+            "Document",
+            "Edited fixture document",
+            json!({"owner":"kaban-ingest","source_id":"doc-fixture","path":"note.md","chunk_ids":[]}),
+        )],
+    );
+    store.apply_batch(changed, &ctx()).unwrap();
+    assert!(
+        !store.gazetteer_set_fresh(&document, &workspace).unwrap(),
+        "a source revision change makes an existing nonempty fingerprint stale"
+    );
+    let rebuilt = complete(&store, &document, vec![], true);
+    store.apply_batch(rebuilt, &ctx()).unwrap();
+    assert!(store.gazetteer_set_fresh(&document, &workspace).unwrap());
+    assert!(matches!(
+        store.gazetteer_set_fresh(&document, &WorkspaceId::new("foreign")),
+        Err(kaban_core::StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn complete_set_publishes_canonical_artifact_and_empty_set_cleans_only_its_source() {
+    let scratch = Scratch::new("artifacts", "set-publication");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let mut first = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    first.ops.extend([
+        node(
+            &document,
+            "Document",
+            "Fixture document",
+            json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[chunk]}),
+        ),
+        node(
+            &chunk,
+            "Chunk",
+            "Architecture",
+            json!({"owner":"kaban-ingest"}),
+        ),
+        node(&target, "Fact", "Architecture", json!({})),
+    ]);
+    store.apply_batch(first, &ctx()).unwrap();
+    let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM derived_artifact WHERE producer_id='gazetteer@1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "real complete-set publication must persist canonical producer identity"
+    );
+    let row: (String,String) = conn.query_row("SELECT d.source_rev,d.config_hash FROM derived_artifact d JOIN node n ON n.rid=d.source_rid WHERE n.id=?1", [document.as_str()], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SourceRev>(&row.0).unwrap(),
+        SourceRev::from(&store.get(&document, false).unwrap().unwrap())
+    );
+    assert_eq!(row.1, "on");
+    conn.execute("INSERT INTO derived_artifact SELECT artifact_key||':other-layer',workspace_id,'script','script:fixture',source_rid,source_rev,config_hash,published_at FROM derived_artifact WHERE producer_id='gazetteer@1'",[]).unwrap();
+    conn.execute("INSERT INTO derived_artifact SELECT artifact_key||':foreign','foreign',producer,producer_id,source_rid,source_rev,config_hash,published_at FROM derived_artifact WHERE producer_id='gazetteer@1' AND workspace_id='default'",[]).unwrap();
+    let replay = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    let before: i64 = conn
+        .query_row("SELECT max(seq) FROM changes", [], |r| r.get(0))
+        .unwrap();
+    store.apply_batch(replay, &ctx()).unwrap();
+    assert_eq!(
+        before,
+        conn.query_row("SELECT max(seq) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    );
+    // a set's mention must come from one of the Document's chunks (was: an unknown
+    // extractor version, a claim field)
+    let foreign_chunk = complete(&store, &document, vec![claim(&target, &chunk)], true);
+    assert!(store.apply_batch(foreign_chunk, &ctx()).is_err());
+    assert_eq!(
+        before,
+        conn.query_row("SELECT max(seq) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    );
+    store
+        .apply_batch(complete(&store, &document, vec![], false), &ctx())
+        .unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM derived_artifact", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn offline_artifact_diagnostics_report_stale_counts_without_writes() {
+    let scratch = Scratch::new("artifacts", "diagnostics");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let mut batch = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    batch.ops.extend([
+        node(
+            &document,
+            "Document",
+            "Fixture",
+            json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[chunk]}),
+        ),
+        node(
+            &chunk,
+            "Chunk",
+            "Architecture",
+            json!({"owner":"kaban-ingest"}),
+        ),
+        node(&target, "Fact", "Architecture", json!({})),
+    ]);
+    store.apply_batch(batch, &ctx()).unwrap();
+    assert_eq!(
+        store.artifact_diagnostics(&WorkspaceId::default()).unwrap(),
+        kaban_core::ArtifactDiagnostics::default()
+    );
+    let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+    conn.execute("UPDATE derived_artifact SET source_rev='malformed'", [])
+        .unwrap();
+    let before: i64 = conn
+        .query_row("SELECT max(seq) FROM changes", [], |r| r.get(0))
+        .unwrap();
+    let findings = store.artifact_diagnostics(&WorkspaceId::default()).unwrap();
+    assert_eq!(findings.stale_artifacts, 1);
+    assert_eq!(
+        store
+            .artifact_diagnostics(&WorkspaceId::new("foreign"))
+            .unwrap()
+            .stale_artifacts,
+        0
+    );
+    assert_eq!(
+        before,
+        conn.query_row("SELECT max(seq) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    );
+    assert_eq!(
+        conn.query_row("SELECT source_rev FROM derived_artifact", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "malformed"
+    );
+}
+
+#[test]
+fn tombstoned_document_complete_set_requires_exact_same_batch_reactivation() {
+    let scratch = Scratch::new("artifacts", "reactivation-guard");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let document = NodeId::new();
+    let mut first = complete(&store, &document, vec![], false);
+    first.ops.push(node(
+        &document,
+        "Document",
+        "Fixture document",
+        json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[]}),
+    ));
+    store.apply_batch(first, &ctx()).unwrap();
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![Op::Tombstone {
+                    id: document.clone(),
+                    reason: "absent source".into(),
+                }],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let generation = store.gazetteer_generation(&document, &WorkspaceId::default());
+    assert!(
+        generation.is_ok(),
+        "owned tombstoned Document generation must remain readable for authorized reactivation: {generation:?}"
+    );
+    let revision = SourceRev::from(&store.get(&document, true).unwrap().unwrap());
+    let mut resumed = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![Op::Reactivate {
+            id: document.clone(),
+        }],
+    );
+    resumed.edge_diff = EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    };
+    resumed.gazetteer_claim_sets.push(GazetteerClaimSet {
+        document: document.clone(),
+        source_id: "doc-fixture".into(),
+        source_rev: Some(revision),
+        expected_generation: generation.unwrap(),
+        config_hash: "off".into(),
+    });
+    let mut missing = resumed.clone();
+    missing.ops.clear();
+    assert!(
+        store.apply_batch(missing, &ctx()).is_err(),
+        "tombstone without same-batch Reactivate must be refused"
+    );
+    let mut wrong = resumed.clone();
+    wrong.ops = vec![Op::Reactivate { id: NodeId::new() }];
+    assert!(store.apply_batch(wrong, &ctx()).is_err());
+    let mut stale = resumed.clone();
+    stale.gazetteer_claim_sets[0]
+        .source_rev
+        .as_mut()
+        .unwrap()
+        .rev -= 1;
+    assert_eq!(store.apply_batch(stale, &ctx()).unwrap().stale_source, 1);
+    let mut stale_generation = resumed.clone();
+    stale_generation.gazetteer_claim_sets[0].expected_generation += 1;
+    assert_eq!(
+        store
+            .apply_batch(stale_generation, &ctx())
+            .unwrap()
+            .stale_source,
+        1
+    );
+    let mut foreign = resumed.clone();
+    foreign.workspace_id = WorkspaceId::new("foreign");
+    let foreign_ctx = WriteCtx::new(foreign.workspace_id.clone(), Actor::Agent);
+    assert!(store.apply_batch(foreign, &foreign_ctx).is_err());
+    let mut hidden_again = resumed.clone();
+    hidden_again.ops.push(Op::Tombstone {
+        id: document.clone(),
+        reason: "still absent".into(),
+    });
+    assert!(
+        store.apply_batch(hidden_again, &ctx()).is_err(),
+        "complete set must require an active postcondition and roll back reactivation otherwise"
+    );
+    let result = store.apply_batch(resumed, &ctx()).unwrap();
+    assert_eq!(result.reactivated, 1);
+    assert_eq!(result.stale_source, 0);
+    assert!(store.get(&document, false).unwrap().is_some());
+}
+
+#[test]
+fn complete_set_generation_and_reactivation_refuse_archived_purged_and_unowned_documents() {
+    for (lifecycle, owner) in [
+        ("archived", "kaban-ingest"),
+        ("purged", "kaban-ingest"),
+        ("tombstoned", "other"),
+    ] {
+        let scratch = Scratch::new("artifacts", lifecycle);
+        let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+        let document = NodeId::new();
+        store
+            .apply_batch(
+                WriteBatch::new(
+                    WorkspaceId::default(),
+                    vec![node(
+                        &document,
+                        "Document",
+                        "Fixture document",
+                        json!({"owner":owner,"source_id":"doc-fixture","chunk_ids":[]}),
+                    )],
+                ),
+                &ctx(),
+            )
+            .unwrap();
+        let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+        SqliteStore::bind_writer(&conn, &ActorId::default()).unwrap();
+        conn.execute(
+            "UPDATE node SET lifecycle=?1 WHERE id=?2",
+            rusqlite::params![lifecycle, document.as_str()],
+        )
+        .unwrap();
+        assert!(
+            store
+                .gazetteer_generation(&document, &WorkspaceId::default())
+                .is_err()
+        );
+        let mut batch = WriteBatch::new(
+            WorkspaceId::default(),
+            vec![Op::Reactivate {
+                id: document.clone(),
+            }],
+        );
+        batch.edge_diff = EdgeDiff::Owned {
+            producer: Producer::DocumentIngest,
+        };
+        batch.gazetteer_claim_sets.push(GazetteerClaimSet {
+            document,
+            source_id: "doc-fixture".into(),
+            source_rev: None,
+            expected_generation: 0,
+            config_hash: "off".into(),
+        });
+        let before: i64 = conn
+            .query_row("SELECT COALESCE(max(seq),0) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert!(store.apply_batch(batch, &ctx()).is_err());
+        let after: i64 = conn
+            .query_row("SELECT COALESCE(max(seq),0) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
+fn unchanged_on_off_on_has_fresh_claims_and_old_batches_cannot_resurrect() {
+    let scratch = Scratch::new("artifacts", "generation-cycle");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let mut on = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    on.ops.extend([
+        node(
+            &document,
+            "Document",
+            "Fixture document",
+            json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[chunk]}),
+        ),
+        node(
+            &chunk,
+            "Chunk",
+            "Architecture",
+            json!({"owner":"kaban-ingest"}),
+        ),
+        node(&target, "Fact", "Architecture", json!({})),
+    ]);
+    store.apply_batch(on.clone(), &ctx()).unwrap();
+    assert_eq!(hits(&store, &chunk), 1);
+    let revision = SourceRev::from(&store.get(&document, false).unwrap().unwrap());
+    assert_eq!(
+        store
+            .gazetteer_generation(&document, &WorkspaceId::default())
+            .unwrap(),
+        1
+    );
+    let same = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    let report = store.apply_batch(same, &ctx()).unwrap();
+    assert_eq!(
+        report.outbox_first_seq, None,
+        "an unchanged set writes nothing"
+    );
+    assert_eq!(
+        store
+            .gazetteer_generation(&document, &WorkspaceId::default())
+            .unwrap(),
+        1
+    );
+    let off = complete(&store, &document, vec![], false);
+    store.apply_batch(off.clone(), &ctx()).unwrap();
+    assert_eq!(hits(&store, &chunk), 0);
+    assert_eq!(
+        store.apply_batch(on.clone(), &ctx()).unwrap().stale_source,
+        1
+    );
+    assert_eq!(hits(&store, &chunk), 0);
+    store
+        .apply_batch(
+            complete(&store, &document, vec![claim(&chunk, &target)], true),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(hits(&store, &chunk), 1);
+    assert_eq!(
+        store
+            .gazetteer_generation(&document, &WorkspaceId::default())
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        SourceRev::from(&store.get(&document, false).unwrap().unwrap()),
+        revision
+    );
+    assert_eq!(store.apply_batch(off, &ctx()).unwrap().stale_source, 1);
+    assert_eq!(hits(&store, &chunk), 1);
+    assert_eq!(store.apply_batch(on, &ctx()).unwrap().stale_source, 1);
+    assert_eq!(hits(&store, &chunk), 1);
+}
+
+#[test]
+fn stale_source_artifact_batch_writes_no_sentinel() {
+    let scratch = Scratch::new("artifacts", "stale-source");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (source, sentinel) = (NodeId::new(), NodeId::new());
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Original source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let original = store.get(&source, false).unwrap().unwrap();
+    let conn = rusqlite::Connection::open_with_flags(
+        scratch.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let source_rid: i64 = conn
+        .query_row(
+            "SELECT rid FROM node WHERE id=?1",
+            [source.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Edited source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let mut payload = serde_json::to_value(WriteBatch::new(
+        WorkspaceId::default(),
+        vec![node(&sentinel, "Fact", "Stale sentinel", json!({}))],
+    ))
+    .unwrap();
+    payload["edge_diff"] = serde_json::to_value(EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    })
+    .unwrap();
+    payload["artifacts"] = json!([{"key":"0".repeat(64), "workspace_id": WorkspaceId::default(), "producer":"gazetteer", "producer_id":"gazetteer:1", "source_rid":source_rid, "source_rev":{"content_hash":original.content_hash,"rev":original.rev}, "config_hash":"fixture", "published_at":0}]);
+    store
+        .apply_batch(serde_json::from_value(payload).unwrap(), &ctx())
+        .unwrap();
+    assert!(
+        store.get(&sentinel, false).unwrap().is_none(),
+        "stale source publication must not write sentinel nodes"
+    );
+}
+
+#[test]
+fn complete_set_rejects_foreign_document_producer_source_and_rolls_back() {
+    let scratch = Scratch::new("artifacts", "forged-set");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target, sentinel) =
+        (NodeId::new(), NodeId::new(), NodeId::new(), NodeId::new());
+    let mut first = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    first.ops.extend([
+        node(
+            &document,
+            "Document",
+            "Fixture document",
+            json!({"source_id":"doc-fixture","owner":"kaban-ingest","chunk_ids":[chunk]}),
+        ),
+        node(
+            &chunk,
+            "Chunk",
+            "Architecture",
+            json!({"owner":"kaban-ingest"}),
+        ),
+        node(&target, "Fact", "Architecture", json!({})),
+    ]);
+    store.apply_batch(first, &ctx()).unwrap();
+    let mut forged = complete(&store, &document, vec![], false);
+    forged.gazetteer_claim_sets[0].source_id = "foreign-source".into();
+    forged
+        .ops
+        .push(node(&sentinel, "Fact", "Sentinel", json!({})));
+    assert!(store.apply_batch(forged, &ctx()).is_err());
+    assert!(store.get(&sentinel, false).unwrap().is_none());
+    let mut foreign = complete(&store, &document, vec![], false);
+    foreign.workspace_id = WorkspaceId::new("foreign");
+    let foreign_ctx = WriteCtx::new(WorkspaceId::new("foreign"), Actor::Agent);
+    assert!(store.apply_batch(foreign, &foreign_ctx).is_err());
+    let mut producer = complete(&store, &document, vec![], false);
+    producer.edge_diff = EdgeDiff::Owned {
+        producer: Producer::Extractor(kaban_core::ExtractorKind::Llm),
+    };
+    assert!(store.apply_batch(producer, &ctx()).is_err());
+    let mut failed = complete(&store, &document, vec![], false);
+    failed
+        .ops
+        .push(node(&sentinel, "Fact", "Sentinel", json!({})));
+    failed.ops.push(Op::UpsertEdge {
+        src: sentinel.clone(),
+        dst: NodeId::new(),
+        rel: "RELATES_TO".into(),
+        props: None,
+    });
+    assert!(store.apply_batch(failed, &ctx()).is_err());
+    assert!(store.get(&sentinel, false).unwrap().is_none());
+    assert_eq!(
+        hits(&store, &chunk),
+        1,
+        "later invalid operation rolls back producer retirement"
+    );
+    assert_eq!(
+        store
+            .gazetteer_generation(&document, &WorkspaceId::default())
+            .unwrap(),
+        1
+    );
+}
+
+/// Only a Gazetteer set retires Gazetteer mentions: an ingest batch that carries no set (a
+/// structured job's L0 refresh) re-upserts the chunk without naming its mentions and keeps them.
+#[test]
+fn set_less_ingest_batch_keeps_the_chunk_gazetteer_mentions() {
+    let scratch = Scratch::new("artifacts", "set-less");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let document_op = node(
+        &document,
+        "Document",
+        "Fixture document",
+        json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[chunk]}),
+    );
+    let chunk_op = node(
+        &chunk,
+        "Chunk",
+        "Architecture",
+        json!({"owner":"kaban-ingest"}),
+    );
+    let mut on = complete(&store, &document, vec![claim(&chunk, &target)], true);
+    on.ops.extend([
+        document_op.clone(),
+        chunk_op.clone(),
+        node(&target, "Fact", "Architecture", json!({})),
+    ]);
+    store.apply_batch(on, &ctx()).unwrap();
+    assert_eq!(hits(&store, &chunk), 1);
+    let mut refresh = WriteBatch::new(WorkspaceId::default(), vec![document_op, chunk_op]);
+    refresh.edge_diff = EdgeDiff::Owned {
+        producer: Producer::DocumentIngest,
+    };
+    store.apply_batch(refresh, &ctx()).unwrap();
+    assert_eq!(
+        hits(&store, &chunk),
+        1,
+        "a batch without a Gazetteer set must not retire Gazetteer mentions"
+    );
+}
+
+#[test]
+fn empty_set_preserves_authored_other_producer_and_foreign_lineage() {
+    let scratch = Scratch::new("artifacts", "preservation");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let document = NodeId::new();
+    let chunks = [NodeId::new(), NodeId::new(), NodeId::new(), NodeId::new()];
+    let targets = [NodeId::new(), NodeId::new(), NodeId::new(), NodeId::new()];
+    let own = mention(&chunks[0], &targets[0], json!({"score": 9999}));
+    let authored = mention(
+        &chunks[1],
+        &targets[1],
+        json!({"producer": "authored", "method": "link"}),
+    );
+    let script = mention(
+        &chunks[2],
+        &targets[2],
+        json!({"producer": "scip_import", "method": "measured"}),
+    );
+    let other = mention(
+        &chunks[3],
+        &targets[3],
+        json!({"source_id": "foreign-source"}),
+    );
+    let mut first = complete(&store, &document, vec![own, authored, script, other], true);
+    first.ops.push(node(
+        &document,
+        "Document",
+        "Fixture document",
+        json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":chunks}),
+    ));
+    for (chunk, target) in chunks.iter().zip(&targets) {
+        first.ops.push(node(
+            chunk,
+            "Chunk",
+            chunk.as_str(),
+            json!({"owner":"kaban-ingest"}),
+        ));
+        first
+            .ops
+            .push(node(target, "Fact", target.as_str(), json!({})));
+    }
+    store.apply_batch(first, &ctx()).unwrap();
+    store
+        .apply_batch(complete(&store, &document, vec![], false), &ctx())
+        .unwrap();
+    assert_eq!(hits(&store, &chunks[0]), 0);
+    for chunk in &chunks[1..] {
+        assert_eq!(
+            hits(&store, chunk),
+            1,
+            "other authority must remain projected"
+        );
+    }
+}
+
+#[test]
+fn source_edit_invalidates_existing_artifact_in_same_transaction() {
+    let scratch = Scratch::new("artifacts", "source-invalidation");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let source = NodeId::new();
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Original source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+    let rid: i64 = conn
+        .query_row("SELECT rid FROM node WHERE id=?1", [source.as_str()], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute("INSERT INTO derived_artifact(artifact_key,workspace_id,producer,producer_id,source_rid,source_rev,config_hash,published_at) VALUES('fixture',?1,'gazetteer','gazetteer:1',?2,'{}','fixture',0)",rusqlite::params![WorkspaceId::default().as_str(),rid]).unwrap();
+    let mut failed = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![node(&source, "Fact", "Uncommitted edit", json!({}))],
+    );
+    failed.ops.push(Op::UpsertEdge {
+        src: source.clone(),
+        dst: NodeId::new(),
+        rel: "RELATES_TO".into(),
+        props: None,
+    });
+    assert!(store.apply_batch(failed, &ctx()).is_err());
+    assert_eq!(
+        store.get(&source, false).unwrap().unwrap().text,
+        "Original source"
+    );
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM derived_artifact WHERE source_rid=?1",
+            [rid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining, 1,
+        "failed edit must roll back artifact invalidation"
+    );
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Edited source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM derived_artifact WHERE source_rid=?1",
+            [rid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "source edit must invalidate its prior derived artifacts atomically"
+    );
+}
+
+#[test]
+fn parse_artifact_publication_is_idempotent_and_refuses_owner_or_foreign_key_collision() {
+    use kaban_core::{DerivedArtifact, artifact_key};
+    let scratch = Scratch::new("artifacts", "parse-publication");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let source = NodeId::new();
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+    let source_rid: i64 = conn
+        .query_row("SELECT rid FROM node WHERE id=?1", [source.as_str()], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let source_rev = SourceRev::from(&store.get(&source, false).unwrap().unwrap());
+    let artifact = DerivedArtifact {
+        key: artifact_key(
+            &source_rev,
+            Producer::Extractor(kaban_core::ExtractorKind::Script),
+            "script:1",
+            "config",
+        ),
+        workspace_id: WorkspaceId::default(),
+        producer: Producer::Extractor(kaban_core::ExtractorKind::Script),
+        producer_id: "script:1".into(),
+        source_rid,
+        source_rev,
+        config_hash: "config".into(),
+        published_at: 0,
+    };
+    let mut batch = WriteBatch::new(WorkspaceId::default(), vec![]);
+    batch.edge_diff = EdgeDiff::Owned {
+        producer: Producer::Extractor(kaban_core::ExtractorKind::Script),
+    };
+    batch.artifacts.push(artifact.clone());
+    store.apply_batch(batch.clone(), &ctx()).unwrap();
+    store.apply_batch(batch.clone(), &ctx()).unwrap();
+    for workspace in [WorkspaceId::default(), WorkspaceId::new("other-workspace")] {
+        let other = NodeId::new();
+        let other_ctx = WriteCtx::new(workspace.clone(), Actor::Agent);
+        store
+            .apply_batch(
+                WriteBatch::new(
+                    workspace.clone(),
+                    vec![node(&other, "Fact", "Source", json!({}))],
+                ),
+                &other_ctx,
+            )
+            .unwrap();
+        let other_node = store.get(&other, false).unwrap().unwrap();
+        assert_eq!(
+            other_node.rev, artifact.source_rev.rev,
+            "fixture sources have the same revision"
+        );
+        assert_ne!(
+            other_node.content_hash, artifact.source_rev.content_hash,
+            "persisted source hashes bind identity/workspace"
+        );
+        let other_rid: i64 = conn
+            .query_row("SELECT rid FROM node WHERE id=?1", [other.as_str()], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let other_rev = SourceRev::from(&other_node);
+        let mut other_batch = WriteBatch::new(workspace.clone(), vec![]);
+        other_batch.edge_diff = batch.edge_diff.clone();
+        other_batch.artifacts.push(DerivedArtifact {
+            key: artifact_key(
+                &other_rev,
+                Producer::Extractor(kaban_core::ExtractorKind::Script),
+                "script:1",
+                "config",
+            ),
+            workspace_id: workspace,
+            source_rid: other_rid,
+            source_rev: other_rev,
+            ..artifact.clone()
+        });
+        store.apply_batch(other_batch, &other_ctx).unwrap();
+    }
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM derived_artifact", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count, 3,
+        "same content/revision sources and tenants have independent artifact keys"
+    );
+    for producer in [
+        Producer::DocumentIngest,
+        Producer::Extractor(kaban_core::ExtractorKind::Llm),
+    ] {
+        let mut wrong = batch.clone();
+        wrong.edge_diff = EdgeDiff::Owned { producer };
+        assert!(
+            store.apply_batch(wrong, &ctx()).is_err(),
+            "{producer:?} must not publish a script artifact"
+        );
+    }
+    conn.execute(
+        "UPDATE derived_artifact SET workspace_id='foreign' WHERE artifact_key=?1",
+        [artifact.key.as_str()],
+    )
+    .unwrap();
+    assert!(
+        store.apply_batch(batch, &ctx()).is_err(),
+        "foreign artifact key must not be a successful idempotent publication"
+    );
+}
+
+#[test]
+fn artifact_retirement_queries_use_existing_edge_and_source_indexes() {
+    let scratch = Scratch::new("artifacts", "index-plans");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let (document, chunk, target) = (NodeId::new(), NodeId::new(), NodeId::new());
+    let mut batch = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            node(
+                &document,
+                "Document",
+                "Fixture",
+                json!({"owner":"kaban-ingest","source_id":"doc-fixture","chunk_ids":[chunk]}),
+            ),
+            node(
+                &chunk,
+                "Chunk",
+                "Architecture",
+                json!({"owner":"kaban-ingest"}),
+            ),
+            node(&target, "Fact", "Architecture", json!({})),
+        ],
+    );
+    batch.ops.push(claim(&chunk, &target));
+    store.apply_batch(batch, &ctx()).unwrap();
+    let conn = rusqlite::Connection::open(scratch.db()).unwrap();
+    let rid: i64 = conn
+        .query_row(
+            "SELECT rid FROM node WHERE id=?1",
+            [document.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for i in 0..128 {
+        conn.execute("INSERT INTO derived_artifact VALUES(?1,'default','gazetteer','retired-fixture',?2,'{}','fixture',0)",rusqlite::params![format!("{i:064x}"),rid]).unwrap();
+    }
+    for (sql, index) in [
+        (
+            "EXPLAIN QUERY PLAN SELECT dst FROM edge WHERE src=1 AND rel='MENTIONS'",
+            "COVERING INDEX sqlite_autoindex_edge_2 (src=? AND rel=?)",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT src FROM edge WHERE dst=1 AND rel='MENTIONS'",
+            "edge_dst (dst=? AND rel=?)",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT src,dst,rel FROM edge WHERE workspace_id='default' AND rel='MENTIONS' AND producer='gazetteer' AND source_id='doc-fixture'",
+            "edge_rel_producer",
+        ),
+        (
+            "EXPLAIN QUERY PLAN DELETE FROM derived_artifact WHERE source_rid=1 AND (source_rev <> '{}' OR 'active' <> 'active')",
+            "derived_artifact_source",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT artifact_key FROM derived_artifact WHERE workspace_id='default' AND producer='gazetteer' AND producer_id='retired-fixture' LIMIT 3",
+            "derived_artifact_producer",
+        ),
+    ] {
+        let details: Vec<String> = conn
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            details.iter().any(|detail| detail.contains(index)),
+            "indexed retirement query: {details:?}"
+        );
+        assert!(
+            !details.iter().any(|detail| detail.starts_with("SCAN ")),
+            "no full scan: {details:?}"
+        );
+    }
+}
+
+#[test]
+fn artifact_source_coordinates_hide_foreign_unknown_and_nonactive_sources() {
+    let scratch = Scratch::new("artifacts", "source-coordinates");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let source = NodeId::new();
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![node(&source, "Fact", "Source", json!({}))],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    let admitted = store
+        .artifact_source(&source, &WorkspaceId::default())
+        .unwrap()
+        .unwrap();
+    assert!(admitted.source_rid > 0);
+    assert_eq!(
+        admitted.source_rev,
+        SourceRev::from(&store.get(&source, false).unwrap().unwrap())
+    );
+    assert_eq!(
+        store
+            .artifact_source(&source, &WorkspaceId::new("foreign"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .artifact_source(&NodeId::new(), &WorkspaceId::default())
+            .unwrap(),
+        None
+    );
+    store
+        .apply_batch(
+            WriteBatch::new(
+                WorkspaceId::default(),
+                vec![Op::Tombstone {
+                    id: source.clone(),
+                    reason: "fixture".into(),
+                }],
+            ),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .artifact_source(&source, &WorkspaceId::default())
+            .unwrap(),
+        None
+    );
+}

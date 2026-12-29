@@ -453,13 +453,13 @@ expression: a
       "nodes": [
         {
           "created_at": "<observed>",
-          "id": "@3",
-          "kind": "Document",
+          "id": "@1",
+          "kind": "Chunk",
           "lifecycle": "active",
           "provenance": {
             "store": "project"
           },
-          "summary": "How checkout works",
+          "summary": "How checkout works > Checkout",
           "workspace_id": "default"
         },
         {
@@ -475,16 +475,17 @@ expression: a
         },
         {
           "created_at": "<observed>",
-          "id": "@1",
-          "kind": "Chunk",
+          "id": "@3",
+          "kind": "Document",
           "lifecycle": "active",
           "provenance": {
             "store": "project"
           },
-          "summary": "How checkout works > Checkout",
+          "summary": "How checkout works",
           "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     },
     "ingest": {
       "blocked": 0,
@@ -501,7 +502,7 @@ expression: a
         "build_hwm_delta": "<observed>",
         "build_peak_delta": "<observed>",
         "dropped": [],
-        "memory_usage": 6360,
+        "memory_usage": 6948,
         "outcome": "ok"
       },
       "outbox_rows": 11,
@@ -510,7 +511,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 32
+        "seq": 42
       },
       "sections_tombstoned": 0,
       "skipped": 0,
@@ -545,6 +546,17 @@ expression: a
       "nodes": [
         {
           "created_at": "<observed>",
+          "id": "@1",
+          "kind": "Chunk",
+          "lifecycle": "active",
+          "provenance": {
+            "store": "project"
+          },
+          "summary": "How checkout works > Checkout",
+          "workspace_id": "default"
+        },
+        {
+          "created_at": "<observed>",
           "id": "01a17a03-5344-7000-8000-000000000005",
           "kind": "CodeRef",
           "lifecycle": "active",
@@ -577,19 +589,9 @@ expression: a
           },
           "summary": "ADR 0007",
           "workspace_id": "default"
-        },
-        {
-          "created_at": "<observed>",
-          "id": "@1",
-          "kind": "Chunk",
-          "lifecycle": "active",
-          "provenance": {
-            "store": "project"
-          },
-          "summary": "How checkout works > Checkout",
-          "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     }
   },
   "step3": {
@@ -1197,6 +1199,19 @@ expression: a
       ],
       "nodes": [
         {
+          "confidence": 0.95,
+          "created_at": "<observed>",
+          "id": "@14",
+          "kind": "Decision",
+          "lifecycle": "active",
+          "provenance": {
+            "repo": "shop",
+            "store": "project"
+          },
+          "text": "Discounts are computed server-side",
+          "workspace_id": "default"
+        },
+        {
           "created_at": "<observed>",
           "id": "@12",
           "kind": "Chunk",
@@ -1217,21 +1232,9 @@ expression: a
           },
           "summary": "How checkout works > Checkout",
           "workspace_id": "default"
-        },
-        {
-          "confidence": 0.95,
-          "created_at": "<observed>",
-          "id": "@14",
-          "kind": "Decision",
-          "lifecycle": "active",
-          "provenance": {
-            "repo": "shop",
-            "store": "project"
-          },
-          "text": "Discounts are computed server-side",
-          "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     },
     "finish": {
       "created": 1,
@@ -1243,7 +1246,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 37
+        "seq": 47
       },
       "reconcile": "complete",
       "redactions": 0,
@@ -1295,18 +1298,6 @@ expression: a
       ],
       "nodes": [
         {
-          "created_at": "<observed>",
-          "id": "01a17a03-5344-7000-8000-000000000005",
-          "kind": "CodeRef",
-          "lifecycle": "active",
-          "provenance": {
-            "repo": "shop",
-            "store": "project"
-          },
-          "text": "Symbol CartService::apply_discount",
-          "workspace_id": "default"
-        },
-        {
           "confidence": 0.95,
           "created_at": "<observed>",
           "id": "@14",
@@ -1318,8 +1309,21 @@ expression: a
           },
           "text": "Discounts are computed server-side",
           "workspace_id": "default"
+        },
+        {
+          "created_at": "<observed>",
+          "id": "01a17a03-5344-7000-8000-000000000005",
+          "kind": "CodeRef",
+          "lifecycle": "active",
+          "provenance": {
+            "repo": "shop",
+            "store": "project"
+          },
+          "text": "Symbol CartService::apply_discount",
+          "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     },
     "page": {
       "chunk": {
@@ -1836,6 +1840,17 @@ expression: a
       "nodes": [
         {
           "created_at": "<observed>",
+          "id": "@1",
+          "kind": "Chunk",
+          "lifecycle": "active",
+          "provenance": {
+            "store": "project"
+          },
+          "summary": "How checkout works > Checkout",
+          "workspace_id": "default"
+        },
+        {
+          "created_at": "<observed>",
           "id": "01a17a03-5344-7000-8000-000000000005",
           "kind": "CodeRef",
           "lifecycle": "active",
@@ -1868,19 +1883,9 @@ expression: a
           },
           "summary": "ADR 0007",
           "workspace_id": "default"
-        },
-        {
-          "created_at": "<observed>",
-          "id": "@1",
-          "kind": "Chunk",
-          "lifecycle": "active",
-          "provenance": {
-            "store": "project"
-          },
-          "summary": "How checkout works > Checkout",
-          "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     },
     "page": {
       "chunk": {
@@ -1994,6 +1999,19 @@ expression: a
       ],
       "nodes": [
         {
+          "confidence": 0.95,
+          "created_at": "<observed>",
+          "id": "@14",
+          "kind": "Decision",
+          "lifecycle": "active",
+          "provenance": {
+            "repo": "shop",
+            "store": "project"
+          },
+          "text": "Discounts are computed server-side",
+          "workspace_id": "default"
+        },
+        {
           "created_at": "<observed>",
           "id": "@12",
           "kind": "Chunk",
@@ -2014,26 +2032,38 @@ expression: a
           },
           "summary": "How checkout works > Checkout",
           "workspace_id": "default"
-        },
-        {
-          "confidence": 0.95,
-          "created_at": "<observed>",
-          "id": "@14",
-          "kind": "Decision",
-          "lifecycle": "active",
-          "provenance": {
-            "repo": "shop",
-            "store": "project"
-          },
-          "text": "Discounts are computed server-side",
-          "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     },
     "recall": {
-      "count": 2,
+      "count": 3,
       "follow_ups": [],
       "results": [
+        {
+          "created_at": "<observed>",
+          "id": "@19",
+          "kind": "code:Symbol",
+          "lifecycle": "active",
+          "props": {
+            "external": 0,
+            "first_seen": "<observed>",
+            "key": "rust-analyzer cargo shop . checkout/cart/CartService#apply_discount().",
+            "label": "apply_discount",
+            "name": "CartService::apply_discount",
+            "path": "src/checkout/cart.rs"
+          },
+          "provenance": {
+            "store": "project"
+          },
+          "score": 0.014,
+          "text": "CartService::apply_discount",
+          "why": [
+            "bm25:1",
+            "query_class: identifier"
+          ],
+          "workspace_id": "default"
+        },
         {
           "created_at": "<observed>",
           "id": "01a17a03-5344-7000-8000-000000000005",
@@ -2051,7 +2081,7 @@ expression: a
           "score": 0.014,
           "text": "Symbol CartService::apply_discount",
           "why": [
-            "bm25:1",
+            "bm25:2",
             "query_class: identifier"
           ],
           "workspace_id": "default"
@@ -2081,16 +2111,17 @@ expression: a
           "provenance": {
             "store": "project"
           },
-          "score": 0.014,
+          "score": 0.013,
           "summary": "docs/ARCHITECTURE.md > How checkout works > Checkout",
           "text": "Checkout builds a Cart, prices it with price_lines, then CartService::apply_discount applies the promotion rules. Discounts are never trusted from the client (see ADR 0007).\n\napply_discount verifies totals on the server. The architecture is the identifier reference for checkout.",
           "why": [
-            "bm25:2",
+            "bm25:3",
             "query_class: identifier"
           ],
           "workspace_id": "default"
         }
-      ]
+      ],
+      "truncated": false
     }
   },
   "step6": {
@@ -2196,7 +2227,7 @@ expression: a
           "ok": true
         },
         {
-          "detail": "14",
+          "detail": "15",
           "name": "schema_version",
           "ok": true
         },
@@ -2206,7 +2237,7 @@ expression: a
           "ok": true
         },
         {
-          "detail": "2",
+          "detail": "3",
           "name": "ident_terms_version",
           "ok": true
         },
@@ -2311,7 +2342,7 @@ expression: a
         "instance_id": "@7",
         "outcome": "committed",
         "pack_lineage_id": "@8",
-        "seq": 49
+        "seq": 60
       },
       "reconcile": "complete",
       "redactions": 0,

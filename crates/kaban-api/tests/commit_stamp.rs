@@ -11,7 +11,7 @@ use common::Scratch;
 use kaban_api::{ApiConfig, GitRunner, KabanApi, RememberRequest};
 use kaban_core::{MemoryStore, NodeId};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
 

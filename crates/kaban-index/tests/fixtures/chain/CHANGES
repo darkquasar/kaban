@@ -1,0 +1,30 @@
+== C1: drivers fixture
+
+A	drivers/driver.go
+A	drivers/http.go
+A	drivers/mem.go
+A	drivers/postgres.go
+A	drivers/postgres_test.go
+A	drivers/wrapped.go
+A	go.mod
+A	sqlite/sqlite.go
+== C2: rename mem.go, extend PostgresDriver.Open
+
+R100	drivers/mem.go	drivers/memory.go
+M	drivers/postgres.go
+== C3: rename MemDriver to MemoryDriver
+
+M	drivers/memory.go
+== C4: remove Wrapped, extend sqlite Driver.Open
+
+D	drivers/wrapped.go
+M	sqlite/sqlite.go
+== C5: add mysql driver and Pool
+
+A	drivers/pool.go
+A	mysql/mysql.go
+== C6: HttpDriver implements DatabaseDriver; memory and postgres tests
+
+M	drivers/http.go
+A	drivers/memory_test.go
+M	drivers/postgres_test.go

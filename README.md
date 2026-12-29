@@ -56,8 +56,24 @@ and optionally install the [host/git hooks](hooks/README.md).
   references, members, tests and context through the read-only `code_*` MCP tools.
   See [code graph](docs/developer/code-graph.md) before granting trust: indexing can execute
   repository tooling; isolation availability and snapshot provenance matter.
-  `serve`, hooks and sync never launch the indexer. Without a matching snapshot,
-  code tools report `no_snapshot`.
+  `serve` and hooks never launch the indexer. Without an imported layer for the
+  commit or a recent ancestor, code tools report `no_snapshot`.
+- Record git history with `kaban git-index <REV_RANGE>`: commits and their hunks
+  become rows linked to the symbols they touch, read by the `intro` and `blame` tools.
+
+Memory, documents, code layers and history share one project database; see
+[unified database](docs/developer/UNIFIED-DB.md) for its files and maintenance.
+
+## Commands
+
+`kaban --help` lists them. `serve` (the default) speaks MCP; the rest print one JSON
+document. `link` and `traverse` are MCP tools only.
+
+- Memory: `remember`, `recall`, `query`, `forget`
+- Input: `ingest`, `git-index`, `hook`
+- Maintenance: `compact`, `reindex`, `doctor`, `rescan`, `stats`
+- Policy and schema: `scan`, `ontology`
+- Measurement: `bench`
 
 Stable download builds include PDF and semantic Markdown splitting. Cargo source
 defaults remain `ingest` (Markdown/plain text) and `code-graph`; PDF/splitting are

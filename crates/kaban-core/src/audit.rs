@@ -23,10 +23,6 @@ impl WorkspaceId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    /// Whether this is the `"*"` read selector.
-    pub fn is_all(&self) -> bool {
-        self.0 == Self::ALL
-    }
 }
 
 impl Default for WorkspaceId {

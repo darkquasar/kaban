@@ -29,16 +29,14 @@ use kaban_index::runner::{
     run_indexer,
 };
 use kaban_index::trust::TRUST_TEXT;
-use kaban_index::writer::{
-    Commit, PublishError, clear_unsynced, dir_fsync, is_unsynced, publish_admitted,
-};
+use kaban_index::writer::Commit;
 use kaban_policy::Policy;
 
 /// Explicit trusted producer qualification, never part of ordinary committed-data tests.
 #[test]
 #[ignore = "requires explicit trusted actual Rust producer and toolchain"]
 fn rust_actual_producer_runner_publication_query() {
-    use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
+    use kaban_codegraph::EdgeType;
     let producer = PathBuf::from(
         std::env::var_os("KABAN_TEST_RUST_PRODUCER").expect("explicit trusted producer"),
     );
@@ -101,7 +99,12 @@ fn rust_actual_producer_runner_publication_query() {
                     .success()
             );
         }
-        let commit_text = identity_cli::git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+        let git = identity_cli::trusted_git().unwrap();
+        let commit_text = String::from_utf8(
+            kaban_core::git::query(git, InheritedFds::Refuse, &checkout, &["rev-parse", "HEAD"])
+                .unwrap(),
+        )
+        .unwrap();
         let checked_commit = Commit::parse(commit_text.trim()).unwrap();
         let scratch = Scratch::create(&dir).unwrap();
         let policy = Policy::empty();
@@ -137,52 +140,67 @@ fn rust_actual_producer_runner_publication_query() {
             &checked_commit,
         )
         .unwrap();
-        let path = kaban_index::writer::publish(
-            &dir.path,
-            &rows,
-            &common::meta(checked_commit.as_str()),
-            &policy,
-        )
-        .unwrap();
-        let snapshot = SqliteSnapshot::open_ro(&path).unwrap();
         assert!(
-            snapshot.node("file:src/lib.rs").unwrap().is_some()
-                || snapshot.node("file:app/src/lib.rs").unwrap().is_some()
+            common::node(&rows, "file:src/lib.rs").is_some()
+                || common::node(&rows, "file:app/src/lib.rs").is_some()
         );
         let source = if fixture == "minimal" {
             "src/lib.rs"
         } else {
             "app/src/lib.rs"
         };
-        let nodes = snapshot.nodes_in_file(source).unwrap();
+        let file_id = rows.files().iter().find(|f| f.path == source).unwrap().id;
+        let nodes: Vec<_> = rows
+            .symbols()
+            .iter()
+            .filter(|s| s.file_id == Some(file_id))
+            .collect();
+        let name_of = |id| {
+            rows.symbols()
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .name
+                .as_str()
+        };
         if fixture == "minimal" {
             let trait_node = nodes
                 .iter()
                 .find(|node| node.name == "DatabaseDriver")
                 .unwrap();
-            let implementers = snapshot.implementers(trait_node.id, false).unwrap();
-            let names: std::collections::BTreeSet<_> =
-                implementers.iter().map(|node| node.name.as_str()).collect();
+            let into = |dst, ty| -> Vec<_> {
+                rows.edges()
+                    .iter()
+                    .filter(|e| e.dst == dst && e.r#type == ty)
+                    .collect()
+            };
+            let names: std::collections::BTreeSet<_> = into(trait_node.id, EdgeType::Implements)
+                .iter()
+                .map(|e| name_of(e.src))
+                .collect();
             assert_eq!(
                 names,
                 std::collections::BTreeSet::from(["Postgres", "Sqlite"])
             );
-            let member = snapshot
-                .members(trait_node.id, &[])
+            let member = rows
+                .edges()
+                .iter()
+                .filter(|e| e.src == trait_node.id && e.r#type == EdgeType::Contains)
+                .find(|e| name_of(e.dst) == "execute")
                 .unwrap()
-                .into_iter()
-                .find(|node| node.name == "execute")
-                .unwrap();
-            let graph = snapshot
-                .neighbours(
-                    member.id,
-                    kaban_codegraph::Depth::new(1, &kaban_codegraph::Limits::DEFAULT).unwrap(),
-                    &[kaban_codegraph::EdgeType::ImplementsMember],
-                )
-                .unwrap();
-            assert_eq!(graph.edges.len(), 2);
+                .dst;
+            assert_eq!(into(member, EdgeType::ImplementsMember).len(), 2);
             let production = nodes.iter().find(|node| node.name == "production").unwrap();
-            assert_ne!(snapshot.references(production.id, false).unwrap(), []);
+            // a production reference: not in a test file, a test scope or with the Test role
+            let file_is_test = |id| rows.files().iter().any(|f| f.id == id && f.is_test);
+            let is_test = |id| rows.symbols().iter().any(|s| s.id == id && s.is_test);
+            assert!(rows.occurrences().iter().any(|o| {
+                o.symbol_id == production.id
+                    && o.roles & kaban_core::ROLE_DEFINITION == 0
+                    && !file_is_test(o.file_id)
+                    && !o.enclosing_id.is_some_and(is_test)
+                    && o.roles & kaban_core::ROLE_TEST == 0
+            }));
         }
         if fixture == "workspace" {
             assert!(nodes.iter().any(|node| node.name == "generated_value"));
@@ -1012,7 +1030,7 @@ fn leftover_sweep_never_recovers_another_runs_permissions() {
     retained
         .set_permissions(fs::Permissions::from_mode(0o500))
         .unwrap();
-    assert_eq!(kaban_index::gc::sweep_leftovers(&dir), 1);
+    assert_eq!(kaban_index::isolate::sweep_leftovers(&dir), 1);
     assert!(!dead.exists());
     assert_eq!(
         retained.metadata().unwrap().permissions().mode() & 0o777,
@@ -1025,7 +1043,7 @@ fn leftover_sweep_never_recovers_another_runs_permissions() {
     nested
         .set_permissions(fs::Permissions::from_mode(0o000))
         .unwrap();
-    let removed = kaban_index::gc::sweep_leftovers(&dir);
+    let removed = kaban_index::isolate::sweep_leftovers(&dir);
     let mode = nested.metadata().unwrap().permissions().mode() & 0o777;
     nested
         .set_permissions(fs::Permissions::from_mode(0o700))
@@ -1042,7 +1060,7 @@ fn leftover_sweep_never_recovers_another_runs_permissions() {
     fs::write(outside.join("sentinel"), b"preserve").unwrap();
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
     std::os::unix::fs::symlink(&outside, dead.join("link")).unwrap();
-    assert_eq!(kaban_index::gc::sweep_leftovers(&dir), 1);
+    assert_eq!(kaban_index::isolate::sweep_leftovers(&dir), 1);
     let outside_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(outside_mode, 0o500);
@@ -1061,21 +1079,17 @@ fn leftover_scratch_removed_by_next_run() {
     fs::create_dir_all(&other_live).unwrap();
     let unknown = dir.path.join("run-4294967295");
     fs::create_dir_all(&unknown).unwrap();
-    let unknown_temp = dir.path.join("unknown.cg.db.tmp-4294967295");
-    fs::write(&unknown_temp, b"preserve").unwrap();
-    let live_temp = dir.path.join("live.cg.db.tmp-1");
-    fs::write(&live_temp, b"preserve").unwrap();
     let scratch = Scratch::create(&dir).unwrap();
     assert!(
         unknown.exists(),
         "unknown PID must never authorize scratch removal"
     );
-    let dead_temp = dir.path.join("dead.cg.db.tmp-4194303");
-    fs::write(&dead_temp, b"stale").unwrap();
-    assert_eq!(kaban_index::gc::sweep_leftovers(&dir), 1);
-    assert!(!dead_temp.exists());
-    assert!(unknown.exists() && unknown_temp.exists() && live_temp.exists());
-    assert!(scratch.root().exists(), "gc preserves the current run too");
+    assert_eq!(kaban_index::isolate::sweep_leftovers(&dir), 0);
+    assert!(unknown.exists());
+    assert!(
+        scratch.root().exists(),
+        "a sweep preserves the current run too"
+    );
     assert!(!dead.exists(), "the dead run's scratch is removed");
     assert!(other_live.exists(), "pid 1 is alive: its scratch stays");
     assert!(scratch.root().exists());
@@ -1370,111 +1384,6 @@ fn runner_refuses_inherited_descriptors_before_spawn() {
 
 mod common;
 
-/// `Rows` from the committed `typed-only` synthetic index under an empty policy.
-fn sample_rows(policy: &Policy) -> (kaban_index::writer::Rows, Vec<u8>) {
-    let bytes = common::fixture_bytes("synthetic/typed-only.scip");
-    let gated = common::gated(&bytes, policy);
-    let admitted = kaban_index::admit_index(&gated);
-    (common::rows(&admitted, None, policy), bytes)
-}
-
-// U1 residual 1 (second half): the publication goes through the admitted directory handle:
-// the temp file, the rename and the directory fsync; the snapshot lands at the handle's path,
-// is 0600, opens as a snapshot, and a path-spelled `publish` through a symlinked directory
-// is refused (the walk) with nothing created behind the link.
-#[test]
-fn publish_goes_through_the_admitted_directory_handle() {
-    let home = Home::new("publish-handle");
-    let dir = home.repo_dir();
-    let policy = Policy::empty();
-    let (rows, _) = sample_rows(&policy);
-    let meta = common::meta(&"5a".repeat(20));
-    let published = publish_admitted(&dir.handle, &rows, &meta, &policy, dir_fsync).unwrap();
-    assert_eq!(published.name, format!("{}.cg.db", "5a".repeat(20)));
-    let path = dir.path.join(&published.name);
-    assert_eq!(published.bytes, fs::metadata(&path).unwrap().len());
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert!(kaban_codegraph::SqliteSnapshot::open_ro(&path).is_ok());
-    assert!(!is_unsynced(&dir.handle, &meta.commit));
-    // a second publication of the same commit is `Exists`, the temp file is gone
-    let err = publish_admitted(&dir.handle, &rows, &meta, &policy, dir_fsync).unwrap_err();
-    assert!(matches!(err, PublishError::Exists), "{err:?}");
-    assert_eq!(err.class(), "snapshot_exists");
-    let names: Vec<String> = fs::read_dir(&dir.path)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
-    // the path-spelled convenience canonicalises once and re-walks into a handle: through a
-    // symlink spelling the snapshot lands at the canonical directory (the walk refuses only a
-    // component that is still a symlink after canonicalisation, CG4.1's test); a path that is
-    // not a directory is refused with the walk class and nothing is created
-    let link = home.path().join("link-to-data");
-    std::os::unix::fs::symlink(&dir.path, &link).unwrap();
-    let meta2 = common::meta(&"5b".repeat(20));
-    let via_link = kaban_index::writer::publish(&link, &rows, &meta2, &policy).unwrap();
-    assert_eq!(
-        via_link,
-        dir.path.join(format!("{}.cg.db", "5b".repeat(20)))
-    );
-    let file = home.path().join("not-a-dir");
-    fs::write(&file, b"x").unwrap();
-    let meta3 = common::meta(&"5e".repeat(20));
-    let err = kaban_index::writer::publish(&file, &rows, &meta3, &policy).unwrap_err();
-    assert!(matches!(err, PublishError::Dir(_)), "{err:?}");
-    assert_eq!(err.class(), "data_dir_refused");
-    assert!(!dir.path.join(format!("{}.cg.db", "5e".repeat(20))).exists());
-}
-
-fn failing_dir_fsync(_: std::os::fd::BorrowedFd<'_>) -> Result<(), rustix::io::Errno> {
-    Err(rustix::io::Errno::IO)
-}
-
-// U1 residual 3: when the directory fsync after the rename fails, the publication is
-// `published_unsynced` (fixed class, exit non-zero): the snapshot is present at its final
-// name and readable, the `.unsynced` marker beside it says "re-verify before trusting", and
-// clearing the marker after a re-verification makes the next run treat it as ordinary.
-#[test]
-fn publish_reports_published_unsynced_when_the_directory_fsync_fails() {
-    let home = Home::new("unsynced");
-    let dir = home.repo_dir();
-    let policy = Policy::empty();
-    let (rows, _) = sample_rows(&policy);
-    let meta = common::meta(&"5c".repeat(20));
-    let err = publish_admitted(&dir.handle, &rows, &meta, &policy, failing_dir_fsync).unwrap_err();
-    let PublishError::Unsynced { name, source } = &err else {
-        panic!("{err:?}");
-    };
-    let path = &dir.path.join(name);
-    assert_eq!(*source, rustix::io::Errno::IO);
-    assert_eq!(err.class(), "published_unsynced");
-    assert_ne!(err.exit_code(), 0);
-    assert!(path.exists(), "the snapshot is present");
-    assert!(
-        kaban_codegraph::SqliteSnapshot::open_ro(path).is_ok(),
-        "present and readable: a fresh open re-verifies it (quick_check on first open)"
-    );
-    assert!(is_unsynced(&dir.handle, &meta.commit), "the marker is set");
-    assert_eq!(
-        fs::metadata(dir.path.join(format!("{}.cg.db.unsynced", meta.commit)))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    clear_unsynced(&dir.handle, &meta.commit).unwrap();
-    assert!(!is_unsynced(&dir.handle, &meta.commit));
-    clear_unsynced(&dir.handle, &meta.commit).unwrap();
-    assert!(
-        !is_unsynced(&dir.handle, &commit(0x5d)),
-        "another commit is not marked"
-    );
-}
-
 /// A monitor that returns `Err` on every sample.
 struct AlwaysFail(Duration);
 
@@ -1624,51 +1533,6 @@ fn wrapper_handle_is_rechecked_immediately_before_exec() {
     .unwrap();
     assert!(outcome.status.unwrap().success());
     assert!(!outcome.descendants_survived);
-}
-
-// U2 RU2-10 (GM4c): the publication binds SQLite's writes to the inode created through the
-// admitted directory handle. The admitted directory is renamed after admission and a decoy
-// directory appears at its old path holding an empty file under the publisher's temp name:
-// the snapshot must land in the admitted directory (under its new name), the decoy must stay
-// empty, nothing may appear at the old path, and what is published must be the written,
-// readable snapshot.
-#[test]
-#[allow(clippy::print_stderr)] // the observed figures are the evidence of the red and the green
-fn publish_binds_sqlite_output_to_the_admitted_inode_under_a_renamed_directory() {
-    let home = Home::new("publish-rename");
-    let dir = home.repo_dir();
-    let policy = Policy::empty();
-    let (rows, _) = sample_rows(&policy);
-    let meta = common::meta(&"5f".repeat(20));
-    let moved = home.path().join("moved");
-    fs::rename(&dir.path, &moved).unwrap();
-    fs::create_dir(&dir.path).unwrap();
-    fs::set_permissions(&dir.path, fs::Permissions::from_mode(0o700)).unwrap();
-    let tmp_name = format!("{}.cg.db.tmp-{}", meta.commit, std::process::id());
-    fs::write(dir.path.join(&tmp_name), b"").unwrap();
-    let result = publish_admitted(&dir.handle, &rows, &meta, &policy, dir_fsync);
-    let final_name = format!("{}.cg.db", meta.commit);
-    let decoy_bytes = fs::metadata(dir.path.join(&tmp_name)).map_or(0, |m| m.len());
-    let decoy_final = dir.path.join(&final_name).exists();
-    let published = moved.join(&final_name);
-    eprintln!(
-        "result={result:?} decoy_tmp_bytes={decoy_bytes} decoy_final={decoy_final} published_in_admitted_dir={}",
-        published.exists()
-    );
-    assert_eq!(
-        decoy_bytes, 0,
-        "nothing is written outside the admitted directory"
-    );
-    assert!(!decoy_final, "no snapshot at the old path");
-    assert!(result.is_ok(), "{result:?}");
-    assert!(
-        published.exists(),
-        "the snapshot is in the admitted directory"
-    );
-    assert!(
-        kaban_codegraph::SqliteSnapshot::open_ro(&published).is_ok(),
-        "the published file is the written snapshot, not an empty inode"
-    );
 }
 
 // backlog 22 (PERF-1): a run that ends `indexer_failed` says how the child died, through the
@@ -1951,11 +1815,9 @@ fn concurrent_scratch_and_gc_preserve_a_live_runs_files() {
     }
     let dir = home.repo_dir();
     let other = dir.path.join(format!("run-{}", worker.0.id()));
-    let other_temp = dir.path.join(format!("live.cg.db.tmp-{}", worker.0.id()));
     let scratch = Scratch::create(&dir).unwrap();
-    assert_eq!(kaban_index::gc::sweep_leftovers(&dir), 0);
+    assert_eq!(kaban_index::isolate::sweep_leftovers(&dir), 0);
     assert_eq!(fs::read(other.join("out/sentinel")).unwrap(), b"owned");
-    assert_eq!(fs::read(&other_temp).unwrap(), b"owned");
     fs::write(home.path().join("release"), b"release").unwrap();
     loop {
         if let Some(status) = worker.0.try_wait().unwrap() {
@@ -1977,10 +1839,6 @@ fn concurrent_scratch_child() {
     let dir = identity_cli::admit_repo_dir(&home, &"ab".repeat(16)).unwrap();
     let scratch = Scratch::create(&dir).unwrap();
     fs::write(scratch.out().join("sentinel"), b"owned").unwrap();
-    let temp = dir
-        .path
-        .join(format!("live.cg.db.tmp-{}", std::process::id()));
-    fs::write(&temp, b"owned").unwrap();
     fs::write(home.join("ready"), b"ready").unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(10);
     while !home.join("release").exists() {
@@ -1991,5 +1849,4 @@ fn concurrent_scratch_child() {
         std::thread::sleep(Duration::from_millis(5));
     }
     scratch.remove().unwrap();
-    fs::remove_file(temp).unwrap();
 }

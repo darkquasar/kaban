@@ -13,7 +13,7 @@ async fn links_resolve_only_active_same_workspace_nodes() {
     let mut rig = common::real::rig("kaban-e39-targets", "isolation");
     let ontology = kaban_core::shipped::resolved().unwrap();
     rig.store = std::sync::Arc::new(
-        kaban_store_sqlite::SqliteStore::open_memory()
+        kaban_storage_engine::SqliteStore::open_memory()
             .unwrap()
             .with_ontology(std::sync::Arc::new(ontology))
             .unwrap(),

@@ -7,7 +7,7 @@
 use crate::control::SNAPSHOT_COMMIT;
 use crate::error::ApiError;
 use crate::types::CodeRefWire;
-use kaban_codegraph::{CodeGraphReader, HeadInput, NodeKind, NodeRow, Resolved};
+use kaban_codegraph::{CodeGraphReader, HeadInput, NodeKind};
 use kaban_core::CodeRef;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -95,11 +95,10 @@ pub(crate) fn check_symbol(s: &str) -> Result<String, ApiError> {
     Ok(kaban_codegraph::format(&global_key(s)?))
 }
 
-/// The same key-form rule over a key derived from an admitted snapshot ([`global_key`];
-/// RW1-3): the snapshot's admission checks file and schema integrity, not key form, and
-/// `symbol_unique` checks a row count, so a uniquely stored versioned or `local` key reaches
-/// here and is refused. The key is checked, never rewritten (RU3-1: a structural key is never
-/// rewritten), so the stored form stays byte-equal to the snapshot's row.
+/// The same key-form rule over a key derived from an imported `Symbol` row ([`global_key`];
+/// RW1-3): the import checks the SCIP input, not key form, so a uniquely stored versioned or
+/// `local` key reaches here and is refused. The key is checked, never rewritten (RU3-1: a
+/// structural key is never rewritten), so the stored form stays byte-equal to the row's.
 ///
 /// # Errors
 /// `Invalid("refs[].symbol: symbol_invalid")`, the value never echoed.
@@ -108,19 +107,15 @@ pub(crate) fn check_derived_symbol(key: &str) -> Result<(), ApiError> {
 }
 
 /// The 40-hex canonical form of an admitted `snapshot_commit` (SO-2; cg-join-v1 §5): 40 hex is
-/// stored as given; 7 to 39 hex only when it prefixes exactly one of the resolved snapshot's
-/// commit and the head's ancestors (deduplicated, already fetched: no git call here); anything
-/// else, including a short value with no resolved snapshot and 41 to 64 hex, is refused. The
+/// stored as given; 7 to 39 hex only when it prefixes exactly one of the head and its
+/// ancestors (deduplicated, already fetched: no git call here); anything else, including a
+/// short value with no readable head and 41 to 64 hex, is refused. The
 /// control shape is re-checked first: a value the pre-parse scan treated as content (uppercase,
 /// non-hex) is refused here too.
 ///
 /// # Errors
 /// `Invalid("refs[].snapshot_commit")`, the value never echoed.
-pub(crate) fn canonical_commit(
-    value: &str,
-    resolved: Option<&Resolved>,
-    head: Option<&HeadInput>,
-) -> Result<String, ApiError> {
+pub(crate) fn canonical_commit(value: &str, head: Option<&HeadInput>) -> Result<String, ApiError> {
     if !SNAPSHOT_COMMIT.accepts(value) {
         return Err(snapshot_commit_invalid());
     }
@@ -130,11 +125,9 @@ pub(crate) fn canonical_commit(
     if value.len() > FULL_COMMIT_HEX {
         return Err(snapshot_commit_invalid());
     }
-    let resolved = resolved.ok_or_else(snapshot_commit_invalid)?;
-    let mut candidates: Vec<&str> = vec![resolved.r#ref.commit.as_str()];
-    if let Some(head) = head {
-        candidates.extend(head.ancestors.iter().map(String::as_str));
-    }
+    let head = head.ok_or_else(snapshot_commit_invalid)?;
+    let mut candidates: Vec<&str> = vec![head.commit.as_str()];
+    candidates.extend(head.ancestors.iter().map(String::as_str));
     candidates.sort_unstable();
     candidates.dedup();
     let mut matches = candidates.into_iter().filter(|c| c.starts_with(value));
@@ -159,32 +152,35 @@ pub(crate) fn name_of(name_path: &str) -> &str {
     }
 }
 
-/// The one `symbol` key of a file's rows for `name_path` (G1-F9, SD-6; RU3-7): exactly one of
-/// the file's rows named like the path's last segment that is `kind = symbol`, not external
-/// and carries a key is the candidate (zero or several rows, two sharing one key included, are
-/// `ambiguous_symbol`); the snapshot then confirms the key is unique snapshot-wide
-/// (`symbol_unique`, cg-join-v1 §6), so a key another file also defines is `ambiguous_symbol`
-/// too. A key the snapshot cannot confirm (a read failure) is not derived.
+/// The one `symbol` key of `path`'s symbols for `name_path` at the head's code `view` (G1-F9,
+/// SD-6; RU3-7; spec 11 T17: membership is the view's, not a historical row): exactly one
+/// non-external symbol defined in the file at the view and named like the path's last segment
+/// is the candidate, zero or several are `ambiguous_symbol`. A key is unique in its workspace
+/// (the row's dedup key), so no second check runs. The candidates are the view's rows of that
+/// name (`by_name`, one indexed named statement); `Ok(None)` when they cannot be read.
 ///
 /// # Errors
 /// `Invalid("refs[].name_path: ambiguous_symbol")`.
 pub(crate) fn derive_symbol(
-    snapshot: &(impl CodeGraphReader + ?Sized),
-    rows: &[NodeRow],
+    view: &dyn CodeGraphReader,
+    path: &str,
     name_path: &str,
-) -> Result<String, ApiError> {
-    let ambiguous = || ApiError::Invalid("refs[].name_path: ambiguous_symbol".into());
-    let name = name_of(name_path);
-    let mut keys = rows
-        .iter()
-        .filter(|r| r.kind == NodeKind::Symbol && !r.external && r.name == name)
-        .filter_map(|r| r.key.as_deref());
-    let (Some(key), None) = (keys.next(), keys.next()) else {
-        return Err(ambiguous());
+) -> Result<Option<String>, ApiError> {
+    let rows = match view.by_name(name_of(name_path)) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::debug!(error = %e, "symbol derivation skipped");
+            return Ok(None);
+        }
     };
-    match snapshot.symbol_unique(key) {
-        Ok(Some(_)) => Ok(key.to_owned()),
-        Ok(None) | Err(_) => Err(ambiguous()),
+    let mut found = rows
+        .into_iter()
+        .filter(|r| r.kind == NodeKind::Symbol && !r.external && r.path.as_deref() == Some(path));
+    match (found.next().and_then(|r| r.key), found.next()) {
+        (Some(key), None) => Ok(Some(key)),
+        _ => Err(ApiError::Invalid(
+            "refs[].name_path: ambiguous_symbol".into(),
+        )),
     }
 }
 

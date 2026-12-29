@@ -89,14 +89,9 @@ fn derive_edge_type_table() {
 // ---------------------------------------------------------------------------------------------
 // publication over the committed go-drivers fixture (G1-N5, §4.1 file protocol)
 
-use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
-
-use kaban_codegraph::{CodeGraphReader, SqliteSnapshot};
 use kaban_index::admit_index;
 use kaban_index::derive::{self, ProjectRoot, check_project_root};
-use kaban_index::writer::{self, PublishError, Rows};
-use rusqlite::{Connection, OpenFlags};
+use kaban_index::writer::{Rows, SnippetRow, SymbolRow};
 
 fn go_bytes() -> (Vec<u8>, Vec<u8>) {
     (
@@ -105,58 +100,31 @@ fn go_bytes() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-fn open_raw(path: &std::path::Path) -> Connection {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+fn rows_of(bytes: &[u8]) -> Rows {
+    common::derive(bytes, None, &common::test_policy())
 }
 
-fn sql_strings(conn: &Connection, sql: &str) -> Vec<String> {
-    let mut stmt = conn.prepare(sql).unwrap();
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
-    rows.map(Result::unwrap).collect()
-}
-
-fn count(conn: &Connection, sql: &str) -> i64 {
-    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+fn named<'r>(rows: &'r Rows, name: &str) -> Vec<&'r kaban_index::writer::SymbolRow> {
+    rows.symbols().iter().filter(|s| s.name == name).collect()
 }
 
 #[test]
 fn determinism_index_twice_go_drivers() {
     let policy = common::test_policy();
     let (a, b) = go_bytes();
-    let first = common::Scratch::new();
-    let second = common::Scratch::new();
-    let p1 = common::publish(
-        first.path(),
-        common::GO_DRIVERS_COMMIT,
-        &a,
-        Some(&b),
-        &policy,
-    );
-    let p2 = common::publish(
-        second.path(),
-        common::GO_DRIVERS_COMMIT,
-        &a,
-        Some(&b),
-        &policy,
-    );
-    let bytes1 = common::read(&p1);
-    let bytes2 = common::read(&p2);
+    let r1 = common::derive(&a, Some(&b), &policy);
+    let r2 = common::derive(&a, Some(&b), &policy);
+    assert_eq!(r1.files(), r2.files());
+    assert_eq!(r1.symbols(), r2.symbols());
+    assert_eq!(r1.edges(), r2.edges());
+    assert_eq!(r1.occurrences(), r2.occurrences());
+    let meta = common::meta_map(&r1, common::GO_DRIVERS_COMMIT, &policy);
     assert_eq!(
-        bytes1, bytes2,
-        "two publications from the same inputs differ"
+        meta,
+        common::meta_map(&r2, common::GO_DRIVERS_COMMIT, &policy),
+        "two derivations from the same inputs differ"
     );
-    assert_eq!(
-        p1.file_name().unwrap().to_str().unwrap(),
-        format!("{}.cg.db", common::GO_DRIVERS_COMMIT)
-    );
-    // mode 0600, no temp file left behind
-    let mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    let leftovers: Vec<_> = std::fs::read_dir(first.path()).unwrap().collect();
-    assert_eq!(leftovers.len(), 1, "only the final file remains");
     // the meta dump has no timestamp-like key and the §4.1 required keys
-    let snap = SqliteSnapshot::open_ro(&p1).expect("reader admits the published file");
-    let meta = snap.meta().unwrap();
     for key in meta.keys() {
         let k = key.to_ascii_lowercase();
         assert!(
@@ -189,124 +157,51 @@ fn determinism_index_twice_go_drivers() {
     assert_eq!(meta["languages"], "go");
     assert!(meta["indexer:go"].starts_with("scip-go 0.2.7 index"));
     assert!(!meta.contains_key("container_image_digest"));
-    // fixed page size (G1-N5)
-    let raw = open_raw(&p1);
-    assert_eq!(count(&raw, "PRAGMA page_size"), 4096);
-    assert_eq!(count(&raw, "SELECT count(*) FROM snippets"), 0);
-    assert_eq!(count(&raw, "SELECT count(*) FROM edge_types"), 7);
-}
-
-#[test]
-fn publish_refuses_existing_name() {
-    let policy = common::test_policy();
-    let (a, _) = go_bytes();
-    let dir = common::Scratch::new();
-    let first = common::publish(dir.path(), common::GO_DRIVERS_COMMIT, &a, None, &policy);
-    let before = common::read(&first);
-    let gated = common::gated(&a, &policy);
-    let admitted = admit_index(&gated);
-    let rows = Rows::derive(&admitted, None, &policy);
-    let err = writer::publish(
-        dir.path(),
-        &rows,
-        &common::meta(common::GO_DRIVERS_COMMIT),
-        &policy,
-    )
-    .expect_err("a second publication under the same name");
-    assert!(matches!(err, PublishError::Exists), "{err:?}");
-    assert_eq!(
-        common::read(&first),
-        before,
-        "the published file is untouched"
-    );
-    let names: BTreeSet<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        names,
-        BTreeSet::from([format!("{}.cg.db", common::GO_DRIVERS_COMMIT)]),
-        "the temp file was removed"
-    );
-    // a symlink at the temp name is refused too (O_EXCL|O_NOFOLLOW), nothing written through it
-    let dir2 = common::Scratch::new();
-    let target = dir2.path().join("elsewhere");
-    std::fs::write(&target, b"keep").unwrap();
-    let tmp = dir2.path().join(format!(
-        "{}.cg.db.tmp-{}",
-        common::GO_DRIVERS_COMMIT,
-        std::process::id()
-    ));
-    std::os::unix::fs::symlink(&target, &tmp).unwrap();
-    let err = writer::publish(
-        dir2.path(),
-        &rows,
-        &common::meta(common::GO_DRIVERS_COMMIT),
-        &policy,
-    )
-    .expect_err("temp name occupied by a symlink");
-    assert!(matches!(err, PublishError::TempExists), "{err:?}");
-    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    assert_eq!(r1.snippets(), &[] as &[SnippetRow]);
 }
 
 #[test]
 fn writer_duplicates_counted() {
     let policy = common::test_policy();
-    let dir = common::Scratch::new();
-    let bytes = common::synthetic_bytes("duplicate");
-    let path = common::publish(dir.path(), &common::commit(1), &bytes, None, &policy);
-    let raw = open_raw(&path);
-    let labels = sql_strings(&raw, "SELECT label FROM symbols WHERE name = 'Dup'");
-    assert_eq!(
-        labels,
-        vec!["Struct".to_owned()],
-        "the first in document order stays"
-    );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
-    assert_eq!(snap.meta().unwrap()["counts:duplicates_skipped"], "1");
+    let rows = rows_of(&common::synthetic_bytes("duplicate"));
+    let labels: Vec<_> = named(&rows, "Dup")
+        .iter()
+        .map(|s| s.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Struct"], "the first in document order stays");
+    let meta = common::meta_map(&rows, &common::commit(1), &policy);
+    assert_eq!(meta["counts:duplicates_skipped"], "1");
 }
 
 #[test]
 fn writer_grammar_failure_skips_row() {
     let policy = common::test_policy();
-    let dir = common::Scratch::new();
-    let bytes = common::synthetic_bytes("malformed");
-    let path = common::publish(dir.path(), &common::commit(2), &bytes, None, &policy);
-    let bytes = common::read(&path);
+    let rows = rows_of(&common::synthetic_bytes("malformed"));
     assert!(
-        !bytes
-            .windows(b"unterminated".len())
-            .any(|w| w == b"unterminated"),
-        "nothing of the malformed value is in the file"
+        !format!("{rows:?}").contains("unterminated"),
+        "nothing of the malformed value is in the rows"
     );
-    let raw = open_raw(&path);
+    assert_eq!(named(&rows, "Bad"), Vec::<&SymbolRow>::new());
     assert_eq!(
-        count(&raw, "SELECT count(*) FROM symbols WHERE name = 'Bad'"),
-        0
-    );
-    assert_eq!(
-        count(
-            &raw,
-            "SELECT count(*) FROM occurrences o JOIN symbols s ON s.id = o.symbol_id WHERE s.name = 'Bad'"
-        ),
-        0,
-        "the skipped row's definition and reference sites are absent"
-    );
-    assert_eq!(
-        count(&raw, "SELECT count(*) FROM occurrences"),
+        rows.occurrences().len(),
         1,
-        "Good's definition site stays"
+        "the skipped row's sites are absent, Good's definition site stays"
     );
-    let edges = count(
-        &raw,
-        "SELECT count(*) FROM edges WHERE type IN ('IMPLEMENTS', 'IMPLEMENTS_MEMBER')",
-    );
+    let edges = rows
+        .edges()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.r#type,
+                kaban_codegraph::EdgeType::Implements | kaban_codegraph::EdgeType::ImplementsMember
+            )
+        })
+        .count();
     assert_eq!(
         edges, 0,
         "the relationship of a skipped row creates no edge"
     );
-    let snap = SqliteSnapshot::open_ro(&path).unwrap();
-    let meta = snap.meta().unwrap();
+    let meta = common::meta_map(&rows, &common::commit(2), &policy);
     assert_eq!(meta["counts:grammar_skipped_rows"], "1");
     for v in meta.values() {
         assert!(
@@ -319,17 +214,9 @@ fn writer_grammar_failure_skips_row() {
 #[test]
 fn writer_signature_doc_bounds() {
     let policy = common::test_policy();
-    let dir = common::Scratch::new();
-    let bytes = common::synthetic_bytes("big-doc");
-    let path = common::publish(dir.path(), &common::commit(3), &bytes, None, &policy);
-    let raw = open_raw(&path);
-    let (sig, doc): (String, String) = raw
-        .query_row(
-            "SELECT signature, doc FROM symbols WHERE name = 'Big'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    let rows = common::derive(&common::synthetic_bytes("big-doc"), None, &policy);
+    let big = named(&rows, "Big").pop().unwrap();
+    let (sig, doc) = (big.signature.clone().unwrap(), big.doc.clone().unwrap());
     assert_eq!(sig.len(), derive::MAX_SIGNATURE_BYTES);
     assert!(sig.ends_with(derive::TRUNCATION_MARKER));
     assert_eq!(doc.len(), derive::MAX_DOC_BYTES);
@@ -348,79 +235,12 @@ fn regen_synthetic_fixtures() {
     }
 }
 
-/// The G1-S1 write inventory: every TEXT column of the published schema is either content the
-/// gate covers or a closed control vocabulary.
-#[test]
-fn writer_inventory_complete() {
-    const INVENTORY: &[&str] = &[
-        "files.path",
-        "symbols.ref",
-        "symbols.scip",
-        "symbols.key",
-        "symbols.name",
-        "symbols.signature",
-        "symbols.doc",
-        "snippets.text",
-        "meta.key",
-        "meta.value",
-        "symbols.ident_terms", // formed from gated name/key/label and re-scanned (CG3.3)
-    ];
-    const CONTROL: &[&str] = &[
-        "files.language", // closed set: kaban-index's detection
-        "symbols.kind",   // symbol | local | file
-        "symbols.label",  // scip.proto Kind names, File
-        "edges.type",     // the seven edge types
-        "edge_types.type",
-        "edge_types.source",     // fixed texts of §4.3
-        "edge_types.confidence", // measured | rule | heuristic
-    ];
-    let policy = common::test_policy();
-    let (a, _) = go_bytes();
-    let dir = common::Scratch::new();
-    let path = common::publish(dir.path(), common::GO_DRIVERS_COMMIT, &a, None, &policy);
-    let raw = open_raw(&path);
-    let tables = sql_strings(
-        &raw,
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-         AND name NOT LIKE 'symbols_fts%' ORDER BY name",
-    );
-    assert!(tables.len() >= 6, "{tables:?}");
-    let mut text_columns = BTreeSet::new();
-    for t in &tables {
-        let mut stmt = raw.prepare(&format!("PRAGMA table_info({t})")).unwrap();
-        let cols = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-            .unwrap();
-        for c in cols {
-            let (name, ty) = c.unwrap();
-            if ty.to_ascii_uppercase().contains("TEXT") {
-                text_columns.insert(format!("{t}.{name}"));
-            }
-        }
-    }
-    let covered: BTreeSet<String> = INVENTORY
-        .iter()
-        .chain(CONTROL.iter())
-        .map(|s| (*s).to_owned())
-        .collect();
-    let uncovered: Vec<_> = text_columns.difference(&covered).collect();
-    assert!(
-        uncovered.is_empty(),
-        "TEXT columns outside the inventory: {uncovered:?}"
-    );
-    let stale: Vec<_> = covered.difference(&text_columns).collect();
-    assert!(
-        stale.is_empty(),
-        "inventory names columns the schema lacks: {stale:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // negative paths
 
 /// `Rows` cannot be mutated outside the crate any more (RU1-2), so the dangling check is
-/// exercised on its own over the derived rows plus one invented edge; `publish` runs the same
-/// check first (see `writer.rs`), and the derivation debug-asserts it.
+/// exercised on its own over the derived rows plus one invented edge; the derivation
+/// debug-asserts it.
 #[test]
 fn dangling_edge_endpoint_is_detected() {
     let policy = common::test_policy();
@@ -431,7 +251,7 @@ fn dangling_edge_endpoint_is_detected() {
     assert!(derive::check_no_dangling(rows.symbols(), rows.edges()).is_ok());
     let beyond = kaban_codegraph::NodeId(i64::try_from(rows.symbols().len()).unwrap() + 1);
     let mut edges = rows.edges().to_vec();
-    edges.push(kaban_codegraph::write::EdgeRow {
+    edges.push(kaban_index::writer::EdgeRow {
         src: beyond,
         dst: kaban_codegraph::NodeId(1),
         r#type: kaban_codegraph::EdgeType::Contains,
@@ -497,10 +317,8 @@ fn nested_workspaces_land_as_coverage_meta_rows_and_are_absent_without_them() {
         "fixtures/rust/minimal".to_owned(),
         "tools/producer".to_owned(),
     ]);
-    let dir = common::Scratch::new();
-    let p = writer::publish(dir.path(), &named, &meta, &policy).unwrap();
-    let snap = SqliteSnapshot::open_ro(&p).unwrap();
-    let meta_rows = snap.meta().unwrap();
+    let meta_rows: std::collections::BTreeMap<_, _> =
+        named.meta_rows(&meta, &policy).rows.into_iter().collect();
     assert_eq!(meta_rows["coverage:nested_workspaces_not_indexed"], "2");
     assert_eq!(
         meta_rows["coverage:nested_workspace_paths"],

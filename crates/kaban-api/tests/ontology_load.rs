@@ -9,9 +9,11 @@
 mod common;
 
 use kaban_api::{ApiConfig, KabanApi};
-use kaban_core::{SchemaStore, TypeDef};
+use kaban_core::{
+    IngestStore, MemoryStore, NewNode, NodeId, Op, SchemaStore, SqlValue, TypeDef, WriteBatch,
+};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 /// The builtin `schema_type` rows exactly as `schema.rs` `SEED_LABELS` seeded them before E1.3
@@ -165,8 +167,16 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
         .iter()
         .map(|(n, d)| expected("rel", n, d))
         .collect();
-    assert_same(&described.labels, &labels);
-    assert_same(&described.relationships, &rels);
+    // the `code` (spec 11 T16) and `git` (T19) namespaces ship after these seed rows: their
+    // rows are their own
+    let seeded = |defs: &[TypeDef]| -> Vec<TypeDef> {
+        defs.iter()
+            .filter(|d| !matches!(d.ns.as_deref(), Some("code" | "git")))
+            .cloned()
+            .collect()
+    };
+    assert_same(&seeded(&described.labels), &labels);
+    assert_same(&seeded(&described.relationships), &rels);
     // E1.8 (E1.7 R1/R2): the declared columns are the shipped files' values, not the seed
     // placeholders; the `core` rels and the ungoverned kinds declare nothing
     let rel = |name: &str| {
@@ -184,15 +194,15 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
     assert!(label("Decision").declaration.rules.is_some());
     assert!(label("Fact").declaration.rules.is_none());
     assert!(
-        described
-            .relationships
+        seeded(&described.relationships)
             .iter()
             .all(|d| d.declaration == kaban_core::TypeDeclaration::default())
     );
     // the raw store rows carry their namespace, persisted since 0004 (E1.7): the stored
     // name is bare in the table and `ns` is read from the column
     let raw = store.schema().unwrap();
-    assert_eq!(raw.len(), 29);
+    // core and adr (29), code (3 kinds, 7 rels), git (2 kinds, 4 rels)
+    assert_eq!(raw.len(), 45);
     assert!(raw.iter().all(|d| d.ns.is_some() && d.builtin));
 }
 
@@ -226,9 +236,18 @@ struct Repo {
 
 impl Repo {
     fn new(name: &str) -> Self {
+        Self::with_catalog(name, kaban_core::config::CatalogCfg::default())
+    }
+
+    fn with_catalog(name: &str, catalog: kaban_core::config::CatalogCfg) -> Self {
         let scratch = common::Scratch::new("kaban-ontology", name);
         std::fs::create_dir_all(scratch.0.join(".kaban/ontology")).unwrap();
-        let store = Arc::new(SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap());
+        let store = Arc::new(
+            SqliteStore::open(&scratch.db(), &scratch.keys())
+                .unwrap()
+                .with_catalog_config(catalog)
+                .unwrap(),
+        );
         let api = api_over(&store);
         let registry = kaban_api::OntologyRegistry::new(Some(scratch.0.clone())).unwrap();
         Self {
@@ -321,6 +340,779 @@ fn incidents_yaml() -> String {
     INCIDENTS_YAML.to_owned()
 }
 
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "record observed extent states and independently checked public query results"
+)]
+fn the_work_file_loads_typed_columns_and_rollups_under_the_qualified_label() {
+    let repo = Repo::with_catalog(
+        "typed-work",
+        kaban_core::config::CatalogCfg {
+            seal_ops: kaban_core::config::SealOps {
+                text: 1,
+                graph: 1,
+                ..Default::default()
+            },
+            fold_depth: 1,
+            ..Default::default()
+        },
+    );
+    let file = repo.write(
+        "work.yaml",
+        include_str!("../../kaban-core/fixtures/ontology/work.yaml"),
+    );
+    repo.registry.load_file(&repo.api, &file).unwrap();
+    let task = repo
+        .api
+        .schema_describe()
+        .unwrap()
+        .labels
+        .into_iter()
+        .find(|label| label.name == "work:Task")
+        .unwrap();
+    let task = serde_json::to_value(task).unwrap();
+    assert_eq!(task["columns"][0]["name"], "state");
+    assert_eq!(task["rollups"][0]["name"], "tasks_by_state");
+    let epics: Vec<_> = (0..50).map(|_| NodeId::new()).collect();
+    let tasks: Vec<_> = (0..1000).map(|_| NodeId::new()).collect();
+    let initial = extent_counts(&repo);
+    write(
+        &repo,
+        vec![record(&NodeId::new(), "Entity", serde_json::json!({}))],
+    );
+    let core = extent_counts(&repo);
+    let core_classes = staged_classes(&initial, &core);
+    assert_eq!(
+        core_classes,
+        ["graph_layer".to_owned(), "text_tier".to_owned()]
+    );
+    for half in epics.chunks(25) {
+        write(
+            &repo,
+            half.iter()
+                .map(|id| record(id, "work:Epic", serde_json::json!({})))
+                .collect(),
+        );
+    }
+    let epic_counts = extent_counts(&repo);
+    assert_eq!(staged_classes(&core, &epic_counts), core_classes);
+    let mut ops = Vec::new();
+    for (i, id) in tasks.iter().enumerate() {
+        let state = if i % 4 == 0 { "done" } else { "open" };
+        ops.push(record(
+            id,
+            "work:Task",
+            serde_json::json!({"output":format!("taskmarker{i}"),"state":state}),
+        ));
+        ops.push(Op::UpsertEdge {
+            src: id.clone(),
+            dst: epics[i % epics.len()].clone(),
+            rel: "work:PART_OF".into(),
+            props: None,
+        });
+        if ops.len() == 1_000 {
+            write(&repo, std::mem::take(&mut ops));
+        }
+    }
+    assert_eq!(
+        staged_classes(&epic_counts, &extent_counts(&repo)),
+        core_classes
+    );
+    // The fixture's PART_OF points from the task to its epic. A distinct, outgoing
+    // edge from that epic returns the marker task's public identity through expansion.
+    let marker = 719;
+    let epic = &epics[marker % epics.len()];
+    write(
+        &repo,
+        vec![Op::UpsertEdge {
+            src: epic.clone(),
+            dst: tasks[marker].clone(),
+            rel: "RELATES_TO".into(),
+            props: None,
+        }],
+    );
+    let mut missing = Vec::new();
+    for stage in ["sediment", "sealed", "folded"] {
+        match stage {
+            "sealed" => assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Seal),
+            "folded" => {
+                // A fold needs a second sealed extent. These two independent core writes
+                // add two text packs and graph operations without changing the work corpus.
+                for _ in 0..2 {
+                    write(
+                        &repo,
+                        vec![record(&NodeId::new(), "Entity", serde_json::json!({}))],
+                    );
+                }
+                assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Seal);
+                let second = extent_counts(&repo);
+                for class in &core_classes {
+                    assert_eq!(second[class], (0, 2), "{class} before fold");
+                }
+                assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Fold);
+            }
+            _ => {}
+        }
+        let counts = extent_counts(&repo);
+        for class in &core_classes {
+            let (pending, live) = counts[class];
+            if stage == "sediment" {
+                assert!(pending > 0 && live == 0, "{stage} {class}: {counts:?}");
+            } else {
+                assert_eq!((pending, live), (0, 1), "{stage} {class}");
+            }
+        }
+        eprintln!("{stage} (pending,live): {counts:?}");
+        for (group, expected) in [("done", 250), ("open", 750)] {
+            assert_count(
+                &repo,
+                "work:Task",
+                "state",
+                group,
+                "tasks_by_state",
+                expected,
+            );
+        }
+        for (i, epic) in epics.iter().enumerate() {
+            let linked = repo
+                .store
+                .traverse(&kaban_core::TraverseQuery {
+                    start_ids: vec![epic.clone()],
+                    rels: vec!["work:PART_OF".into()],
+                    ..Default::default()
+                })
+                .unwrap()
+                .edges;
+            let actual = linked
+                .into_iter()
+                .map(|edge| edge.src)
+                .collect::<std::collections::BTreeSet<_>>();
+            let expected = tasks
+                .iter()
+                .skip(i)
+                .step_by(epics.len())
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        assert_search(&repo.store, "taskmarker719", &tasks[marker]);
+        let public = |sql: &str, params: Vec<SqlValue>| {
+            repo.store.query(
+                &kaban_core::Statement {
+                    sql: sql.into(),
+                    view: kaban_core::ViewName::Main,
+                    params,
+                },
+                &kaban_core::QueryLimits {
+                    rows: 1500,
+                    ..Default::default()
+                },
+            )
+        };
+        let target = SqlValue::Text(tasks[marker].to_string());
+        let parent = SqlValue::Text(epic.to_string());
+        let joined = public(
+            "SELECT s.id,p.id,c.id FROM search(?1,1) s
+            JOIN expand(s.id,'work:PART_OF',1,1) p JOIN expand(p.id,'RELATES_TO',1,1) c
+            WHERE p.kind='node' AND c.kind='node'",
+            vec![SqlValue::Text("taskmarker719".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            joined.rows,
+            vec![vec![target.clone(), parent.clone(), target.clone()]],
+            "{stage}"
+        );
+        assert!(!joined.truncated);
+        eprintln!(
+            "{stage} public search/task -> PART_OF/epic -> RELATES_TO/task matched all three IDs"
+        );
+        for (subject, result, expected) in [
+            (
+                "rollup",
+                public(
+                    "SELECT state,value FROM rollup_tasks_by_state ORDER BY state",
+                    vec![],
+                ),
+                vec![
+                    vec![SqlValue::Text("done".into()), SqlValue::Integer(250)],
+                    vec![SqlValue::Text("open".into()), SqlValue::Integer(750)],
+                ],
+            ),
+            (
+                "canonical edge endpoints",
+                public(
+                    "SELECT src,dst FROM edges WHERE rel='work:PART_OF' AND src=?1",
+                    vec![target.clone()],
+                ),
+                vec![vec![target.clone(), parent.clone()]],
+            ),
+            (
+                "declared relationship",
+                public(
+                    "SELECT dst FROM \"work:PART_OF\" WHERE src=?1",
+                    vec![target.clone()],
+                ),
+                vec![vec![parent.clone()]],
+            ),
+            (
+                "declared task",
+                public(
+                    "SELECT id,state FROM \"work:Task\" WHERE id=?1",
+                    vec![target.clone()],
+                ),
+                vec![vec![target, SqlValue::Text("open".into())]],
+            ),
+            (
+                "declared epic",
+                public(
+                    "SELECT id FROM \"work:Epic\" WHERE id=?1",
+                    vec![parent.clone()],
+                ),
+                vec![vec![parent]],
+            ),
+        ] {
+            match result {
+                Ok(set) => {
+                    assert_eq!(set.rows, expected, "{stage} {subject}");
+                    assert!(!set.truncated);
+                }
+                Err(e) => missing.push(format!("{stage} {subject}: {e}")),
+            }
+        }
+        match public("SELECT * FROM model()", vec![]) {
+            Ok(set) => {
+                assert!(!set.truncated);
+                for (view, column) in [
+                    ("work:Epic", "id"),
+                    ("work:Task", "state"),
+                    ("rollup_tasks_by_state", "value"),
+                ] {
+                    assert!(
+                        set.rows.iter().any(|row| [view, column]
+                            .into_iter()
+                            .all(|s| row.contains(&SqlValue::Text(s.into())))),
+                        "{stage}: {view}.{column}"
+                    );
+                }
+            }
+            Err(e) => missing.push(format!("{stage} model(): {e}")),
+        }
+    }
+    assert_eq!(
+        missing,
+        Vec::<String>::new(),
+        "admitted ontology query surface"
+    );
+}
+
+#[test]
+fn a_mixin_cannot_declare_label_local_columns_or_rollups() {
+    let repo = Repo::new("mixin-declarations");
+    for field in [
+        "columns: [{name: cost, ty: real}]",
+        "rollups: [{name: calls, label: 'work:Task', group_by: [], op: count}]",
+    ] {
+        let text = format!(
+            "ontology: work\nversion: 1\nmixins:\n  Measured:\n    {field}\nkinds:\n  Task: {{description: task, mixins: [Measured]}}\nrels: {{}}\n"
+        );
+        let path = repo.write("work.yaml", &text);
+        let err = repo.registry.load_file(&repo.api, &path).unwrap_err();
+        assert_eq!(err.to_string(), "ontology_conflict");
+        assert!(
+            !repo
+                .store
+                .schema()
+                .unwrap()
+                .iter()
+                .any(|d| d.name == "work:Task")
+        );
+    }
+}
+
+#[test]
+fn model_maps_colliding_sql_names_and_records_per_commit_relationships() {
+    let repo = Repo::new("query-model-names");
+    let path = repo.write(
+        "scoped.yaml",
+        r"ontology: scoped
+version: 1
+extends: [core]
+kinds: {}
+rels:
+  HISTORY: {from: [], to: [], directed: true, description: commit history, per_commit: true}
+  MEASURED:
+    from: []
+    to: []
+    directed: true
+    props_schema: {type: object, properties: {weight: {type: integer}}}
+",
+    );
+    repo.registry.load_file(&repo.api, &path).unwrap();
+    let prototype = repo
+        .store
+        .schema()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "Entity")
+        .unwrap();
+    for name in ["Nodes", "Topic", "TOPIC"] {
+        let mut def = prototype.clone();
+        def.name = name.into();
+        def.ns = None;
+        def.builtin = false;
+        def.description = "synthetic label".into();
+        def.declaration = kaban_core::TypeDeclaration::default();
+        if name == "Nodes" {
+            def.declaration.columns = serde_json::from_value(
+                serde_json::json!([{"name":"weight","ty":"integer"},{"name":"value","ty":"text"}]),
+            )
+            .unwrap();
+            def.declaration.rollups = serde_json::from_value(serde_json::json!([
+                {"name":"weight_counts","label":"Nodes","op":"count","group_by":["value","weight"]}
+            ]))
+            .unwrap();
+        }
+        repo.store.schema_extend(def).unwrap();
+    }
+    let query = |sql: &str, params: Vec<SqlValue>| {
+        repo.store.query(
+            &kaban_core::Statement {
+                sql: sql.into(),
+                params,
+                view: kaban_core::ViewName::Main,
+            },
+            &kaban_core::QueryLimits::default(),
+        )
+    };
+    let mut aliases = std::collections::BTreeSet::new();
+    for name in ["Nodes", "Topic", "TOPIC"] {
+        let id = NodeId::new();
+        write(
+            &repo,
+            vec![record(&id, name, serde_json::json!({"weight":37}))],
+        );
+        let params = vec![SqlValue::Text(name.into())];
+        let metadata = query(
+            "SELECT sql_name FROM model()
+                            WHERE kind='label' AND declared_name=?1 AND column_name='id'",
+            params,
+        )
+        .unwrap();
+        let [row] = metadata.rows.as_slice() else {
+            panic!("missing {name} mapping: {metadata:?}")
+        };
+        let [SqlValue::Text(sql_name)] = row.as_slice() else {
+            panic!("invalid name mapping")
+        };
+        assert!(aliases.insert(sql_name.to_ascii_lowercase()));
+        assert!(!sql_name.eq_ignore_ascii_case("nodes"));
+        let projection = if name == "Nodes" { "id,weight" } else { "id" };
+        let result = query(
+            &format!(
+                "SELECT {projection} FROM \"{}\"",
+                sql_name.replace('"', "\"\"")
+            ),
+            vec![],
+        )
+        .unwrap();
+        let mut expected = vec![SqlValue::Text(id.to_string())];
+        if name == "Nodes" {
+            expected.push(SqlValue::Integer(37));
+        }
+        assert_eq!(result.rows, vec![expected]);
+        assert_eq!(
+            query(
+                "SELECT label FROM nodes WHERE id=?1",
+                vec![SqlValue::Text(id.to_string())]
+            )
+            .unwrap()
+            .rows,
+            vec![vec![SqlValue::Text(name.into())]]
+        );
+    }
+    let groups = query(
+        "SELECT sql_column FROM model() WHERE sql_name='rollup_weight_counts'
+                      AND column_name='value' AND sql_column <> 'value'",
+        vec![],
+    )
+    .unwrap();
+    let [row] = groups.rows.as_slice() else {
+        panic!("missing group column: {groups:?}")
+    };
+    let [SqlValue::Text(group)] = row.as_slice() else {
+        panic!("invalid group column")
+    };
+    let sql = format!(
+        "SELECT \"{}\",weight,value FROM rollup_weight_counts",
+        group.replace('"', "\"\"")
+    );
+    assert_eq!(
+        query(&sql, vec![]).unwrap().rows,
+        vec![vec![
+            SqlValue::Null,
+            SqlValue::Integer(37),
+            SqlValue::Integer(1)
+        ]]
+    );
+    let (src, dst) = (NodeId::new(), NodeId::new());
+    write(
+        &repo,
+        vec![
+            record(&src, "Entity", serde_json::json!({})),
+            record(&dst, "Entity", serde_json::json!({})),
+            Op::UpsertEdge {
+                src: src.clone(),
+                dst: dst.clone(),
+                rel: "scoped:MEASURED".into(),
+                props: Some(serde_json::json!({"weight":41})),
+            },
+        ],
+    );
+    // a per-commit relation is never a row edge (spec 11 T16): it lives in code views only
+    let history = repo.store.apply_batch(
+        WriteBatch::new(
+            kaban_core::WorkspaceId::default(),
+            vec![Op::UpsertEdge {
+                src: src.clone(),
+                dst: dst.clone(),
+                rel: "scoped:HISTORY".into(),
+                props: None,
+            }],
+        ),
+        &kaban_core::WriteCtx::new(kaban_core::WorkspaceId::default(), kaban_core::Actor::Agent),
+    );
+    assert!(
+        matches!(
+            &history,
+            Err(kaban_core::StoreError::CodeRefused("per_commit_rel"))
+        ),
+        "{history:?}"
+    );
+    assert_eq!(
+        query("SELECT src,dst,weight FROM \"scoped:MEASURED\"", vec![])
+            .unwrap()
+            .rows,
+        vec![vec![
+            SqlValue::Text(src.to_string()),
+            SqlValue::Text(dst.to_string()),
+            SqlValue::Integer(41)
+        ]]
+    );
+    assert_eq!(
+        query("SELECT rel FROM edges", vec![]).unwrap().rows,
+        vec![vec![SqlValue::Text("scoped:MEASURED".into())]]
+    );
+    // Rows and graph agree at one view: a per-commit relation is reached at a code view only.
+    let history_expand = query(
+        "SELECT id FROM expand(?1,'scoped:HISTORY',1,10)",
+        vec![SqlValue::Text(src.to_string())],
+    );
+    assert!(
+        matches!(&history_expand, Err(kaban_core::StoreError::QueryRefused { reason, .. })
+            if reason.contains("scoped:HISTORY") && reason.contains("code@")),
+        "{history_expand:?}"
+    );
+    let arguments = query(
+        "SELECT column_name FROM model() WHERE kind='function'
+                         AND sql_name='search' AND role='argument' ORDER BY column_name",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        arguments.rows,
+        vec![
+            vec![SqlValue::Text("k".into())],
+            vec![SqlValue::Text("q".into())]
+        ]
+    );
+    let history = query(
+        "SELECT per_commit,sql_name FROM model()
+                       WHERE kind='rel' AND declared_name='scoped:HISTORY'",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        history.rows,
+        vec![vec![SqlValue::Integer(1), SqlValue::Null]]
+    );
+    assert!(query("SELECT * FROM \"scoped:HISTORY\"", vec![]).is_err());
+}
+
+/// Class names map to (pending sediment rows, live extents).
+fn extent_counts(repo: &Repo) -> std::collections::BTreeMap<String, (u64, u64)> {
+    repo.store
+        .catalog_status()
+        .unwrap()
+        .classes
+        .into_iter()
+        .map(|c| (c.class, (c.sediment_rows, c.live)))
+        .collect()
+}
+
+fn staged_classes(
+    before: &std::collections::BTreeMap<String, (u64, u64)>,
+    after: &std::collections::BTreeMap<String, (u64, u64)>,
+) -> Vec<String> {
+    after
+        .iter()
+        .filter(|(name, (pending, _))| *pending > before.get(*name).map_or(0, |c| c.0))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn assert_work_compaction(repo: &Repo, kind: kaban_storage_engine::WorkKind) {
+    let report = repo.store.compact().unwrap();
+    for class in ["graph_layer", "text_tier"] {
+        assert!(
+            report
+                .published
+                .iter()
+                .any(|unit| unit.class == class && unit.kind == kind),
+            "expected {class} {kind:?}, got {report:?}"
+        );
+    }
+}
+
+fn record(id: &NodeId, kind: &str, props: serde_json::Value) -> Op {
+    Op::UpsertNode {
+        id: id.clone(),
+        node: NewNode {
+            kind: kind.into(),
+            text: format!("Record {id}"),
+            props: Some(props),
+            ..Default::default()
+        },
+    }
+}
+
+fn write(repo: &Repo, ops: Vec<Op>) {
+    repo.store
+        .apply_batch(
+            WriteBatch::new(kaban_core::WorkspaceId::default(), ops),
+            &kaban_core::WriteCtx::new(
+                kaban_core::WorkspaceId::default(),
+                kaban_core::Actor::Agent,
+            ),
+        )
+        .unwrap();
+}
+
+fn assert_count(repo: &Repo, label: &str, field: &str, group: &str, name: &str, expected: i64) {
+    let raw = rusqlite::Connection::open(repo.scratch.db()).unwrap();
+    let count = raw.query_row("SELECT count(*) FROM node WHERE kind=? AND lifecycle='active' AND json_extract(props,?)=?",
+        rusqlite::params![label,format!("$.{field}"),group],|row| row.get::<_,i64>(0)).unwrap();
+    assert_eq!(count, expected);
+    assert_eq!(
+        repo.store
+            .rollup(name, &[SqlValue::Text(group.into())])
+            .unwrap(),
+        SqlValue::Integer(count)
+    );
+}
+
+fn assert_search(store: &SqliteStore, term: &str, id: &NodeId) {
+    let hits = store
+        .recall(&kaban_core::RecallQuery {
+            query: term.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        hits.iter().any(|hit| hit.node.id == id.as_str()),
+        "declared output field must be searchable for {term}"
+    );
+}
+
+#[test]
+fn schema_extend_registers_the_tool_call_columns_and_rollups() {
+    let repo = Repo::new("typed-api");
+    let request = serde_json::json!({
+        "kind":"label", "name":"ToolCall", "description":"A tool invocation",
+        "fts_fields":["props.output"],
+        "columns":[{"name":"tool","ty":"text","indexed":true},{"name":"ms","ty":"integer"}],
+        "rollups":[{"name":"calls_by_tool","label":"ToolCall","group_by":["tool"],"op":"count"}]
+    });
+    let result = repo
+        .api
+        .schema_extend(serde_json::from_value(request).unwrap())
+        .unwrap();
+    let result = serde_json::to_value(result).unwrap();
+    assert_eq!(result["columns"][0]["name"], "tool");
+    assert_eq!(result["rollups"][0]["name"], "calls_by_tool");
+    let ids: Vec<_> = (0..100).map(|_| NodeId::new()).collect();
+    let mut ops = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let tool = if i % 5 == 0 { "edit" } else { "read" };
+        ops.push(record(
+            id,
+            "ToolCall",
+            serde_json::json!({"tool":tool,"ms":i,"output":format!("toolmarker{i}")}),
+        ));
+        if i > 0 {
+            ops.push(Op::UpsertEdge {
+                src: id.clone(),
+                dst: ids[i - 1].clone(),
+                rel: "RELATES_TO".into(),
+                props: None,
+            });
+        }
+    }
+    write(&repo, ops);
+    assert_count(&repo, "ToolCall", "tool", "edit", "calls_by_tool", 20);
+    assert_count(&repo, "ToolCall", "tool", "read", "calls_by_tool", 80);
+    let last = repo.store.get(&ids[99], false).unwrap().unwrap();
+    assert_eq!(last.props["ms"], 99);
+    let edges = repo
+        .store
+        .traverse(&kaban_core::TraverseQuery {
+            start_ids: vec![ids[99].clone()],
+            ..Default::default()
+        })
+        .unwrap()
+        .edges;
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.src == ids[99].as_str() && e.dst == ids[98].as_str())
+    );
+    assert_search(&repo.store, "toolmarker99", &ids[99]);
+    let reopened = SqliteStore::open(&repo.scratch.db(), &repo.scratch.keys()).unwrap();
+    assert_search(&reopened, "toolmarker99", &ids[99]);
+}
+
+#[test]
+fn changing_declared_text_reprojects_existing_rows_or_rolls_back_the_declaration() {
+    let repo = Repo::new("reproject-label");
+    let extend = |kind: &str, fields: &[&str]| {
+        repo.api.schema_extend(
+            serde_json::from_value(serde_json::json!({
+                "kind":"label", "name":kind, "description":"record", "fts_fields":fields
+            }))
+            .unwrap(),
+        )
+    };
+    extend("Report", &[]).unwrap();
+    extend("Memo", &["props.note"]).unwrap();
+    let other = SqliteStore::open(&repo.scratch.db(), &repo.scratch.keys()).unwrap();
+    let id = NodeId::new();
+    let memo = NodeId::new();
+    write(
+        &repo,
+        vec![
+            record(
+                &id,
+                "Report",
+                serde_json::json!({"note":"ultramarine", "next":"cinnabar"}),
+            ),
+            record(&memo, "Memo", serde_json::json!({"note":"saffron"})),
+        ],
+    );
+    let previous_ident = repo.meta("ident_fields_resolved");
+    let raw = rusqlite::Connection::open(repo.scratch.db()).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_projection BEFORE INSERT ON cat_sediment
+        WHEN new.class='text_tier' BEGIN SELECT raise(ABORT,'projection refused'); END;",
+    )
+    .unwrap();
+    let metadata = repo.meta("fts_fields_resolved");
+    assert!(
+        extend("Report", &["props.note"]).is_err(),
+        "a failed text stage must refuse schema_extend"
+    );
+    assert_eq!(repo.meta("fts_fields_resolved"), metadata);
+    assert_eq!(
+        repo.store
+            .schema()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "Report")
+            .unwrap()
+            .declaration
+            .fts_fields,
+        Vec::<String>::new()
+    );
+    raw.execute_batch("DROP TRIGGER refuse_projection").unwrap();
+    extend("Report", &["props.note"]).unwrap();
+    assert_search(&other, "ultramarine", &id);
+    extend("Report", &["props.next"]).unwrap();
+    assert_search(&other, "cinnabar", &id);
+    assert_search(&other, "saffron", &memo);
+    assert!(
+        other
+            .recall(&kaban_core::RecallQuery {
+                query: "ultramarine".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .all(|hit| hit.node.id != id.as_str())
+    );
+    assert_eq!(repo.meta("ident_fields_resolved"), previous_ident);
+    assert_eq!(
+        repo.meta("ident_terms_version").as_deref(),
+        Some(kaban_core::ident::TEXT_ANALYZER_VERSION)
+    );
+    repo.store
+        .set_index_meta("ident_terms_version", "pending")
+        .unwrap();
+    extend("Report", &[]).unwrap();
+    assert_eq!(repo.meta("ident_terms_version").as_deref(), Some("pending"));
+    let reopened = SqliteStore::open(&repo.scratch.db(), &repo.scratch.keys()).unwrap();
+    assert_search(&reopened, "saffron", &memo);
+    assert!(
+        reopened
+            .recall(&kaban_core::RecallQuery {
+                query: "cinnabar".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .all(|hit| hit.node.id != id.as_str())
+    );
+}
+
+#[test]
+fn declaration_strings_pass_the_schema_write_and_read_policy() {
+    let repo = Repo::new("declaration-policy");
+    let policy = Policy::parse(b"words: [{term: nightjar, action: reject, id: codename}]").unwrap();
+    let strict = KabanApi::with_config(
+        Arc::clone(&repo.store) as Arc<dyn kaban_core::GraphStore>,
+        Policy::from_file(policy, "test".into()).unwrap(),
+        repo.store.signer(),
+        ApiConfig::default(),
+    );
+    let request = || {
+        serde_json::from_value(serde_json::json!({
+            "kind": "label", "name": "Report", "description": "A report",
+            "columns": [{"name": "nightjar", "ty": "text"}]
+        }))
+        .unwrap()
+    };
+    let err = strict.schema_extend(request()).unwrap_err();
+    assert!(
+        matches!(&err, kaban_api::ApiError::Rejected {rules, ..} if rules.iter().any(|rule| rule == "codename"))
+    );
+    assert!(!err.to_string().contains("nightjar"));
+    assert!(
+        repo.store
+            .schema()
+            .unwrap()
+            .iter()
+            .all(|d| d.name != "Report")
+    );
+    repo.api.schema_extend(request()).unwrap();
+    assert!(
+        strict
+            .schema_describe()
+            .unwrap()
+            .labels
+            .iter()
+            .all(|d| d.name != "Report")
+    );
+}
+
 /// EN-F2: a user namespace loads under stored `ns:Kind` names, `schema_describe` shows the
 /// namespace and the stored name, `index_meta` records the blake3 hash and the version, and a
 /// reload with the same bytes writes nothing (`changed: false`, zero `changes` rows).
@@ -398,7 +1190,7 @@ fn a_user_namespace_loads_under_stored_names_records_its_hash_and_reloads_idempo
     let list = repo.registry.list();
     assert_eq!(
         list.iter().map(|o| o.ns.as_str()).collect::<Vec<_>>(),
-        ["core", "adr", "incidents"]
+        ["core", "adr", "code", "git", "incidents"]
     );
 }
 
@@ -559,6 +1351,7 @@ fn schema_extend_accepts_stored_names_keeps_todays_rejections_and_remember_round
             to_kinds: vec![],
             directed: None,
             props_schema: None,
+            ..Default::default()
         })
     };
     for bad in ["vendor", "Vendor-X", "INCIDENTS:Decision"] {
@@ -679,4 +1472,60 @@ fn the_json_declaration_columns_are_written_at_the_load_seam_and_described() {
             "{plain} declares none"
         );
     }
+}
+
+#[test]
+fn redeploying_ontology_keeps_runtime_text_and_drops_old_ontology_only_fields() {
+    let repo = Repo::new("runtime-redeploy");
+    repo.api
+        .schema_extend(
+            serde_json::from_value(serde_json::json!({
+                "kind":"label","name":"Report","description":"record","fts_fields":["props.note"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let report = NodeId::new();
+    let fact = NodeId::new();
+    write(
+        &repo,
+        vec![
+            record(&report, "Report", serde_json::json!({"note":"saffron"})),
+            record(
+                &fact,
+                "Fact",
+                serde_json::json!({"transient":"ultramarine"}),
+            ),
+        ],
+    );
+    let mut overlay = kaban_core::shipped::resolved().unwrap();
+    let kind = overlay
+        .kinds
+        .iter_mut()
+        .find(|(name, _)| kaban_core::stored_name(name) == "Fact")
+        .unwrap()
+        .1;
+    kind.fts_fields = vec!["props.transient".into()];
+    let store = SqliteStore::open(&repo.scratch.db(), &repo.scratch.keys())
+        .unwrap()
+        .with_ontology(Arc::new(overlay))
+        .unwrap();
+    assert_search(&store, "ultramarine", &fact);
+    assert_search(&store, "saffron", &report);
+    let mut replacement = kaban_core::shipped::resolved().unwrap();
+    replacement
+        .kinds
+        .retain(|name, _| kaban_core::stored_name(name) != "Fact");
+    let store = store.with_ontology(Arc::new(replacement)).unwrap();
+    assert_search(&store, "saffron", &report);
+    assert!(
+        store
+            .recall(&kaban_core::RecallQuery {
+                query: "ultramarine".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .all(|hit| hit.node.id != fact.as_str())
+    );
 }

@@ -363,7 +363,7 @@ expression: today
       "readOnlyHint": true,
       "title": "Recall"
     },
-    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). Use full_text=true to get bodies and props.",
+    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). limit counts cards (default 10, ceiling 1500); each expansion statement reaches at most recall.expand_cap distinct nodes (shipped 1500); a cut sets truncated. Use full_text=true to get bodies and props.",
     "inputSchema": {
       "$defs": {
         "CodeRefFilter": {
@@ -453,7 +453,7 @@ expression: today
           "type": "array"
         },
         "limit": {
-          "description": "Max results (default 10, max 100).",
+          "description": "Max results (default 10; above 1500 is refused, and at most 300 ranked candidates are\never materialized).",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -928,11 +928,17 @@ expression: today
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "A cut dropped a candidate: `limit`, the 300 ranked candidates or the expansion cap\n(`recall.expand_cap` distinct nodes per expansion statement) (QRY-09).",
+          "type": "boolean"
         }
       },
       "required": [
         "count",
         "results",
+        "truncated",
         "follow_ups"
       ],
       "type": "object"
@@ -1590,6 +1596,56 @@ expression: today
     "name": "schema_describe",
     "outputSchema": {
       "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty",
+            "indexed"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
         "Naming": {
           "description": "Naming conventions echoed by `schema_describe`.",
           "properties": {
@@ -1608,6 +1664,62 @@ expression: today
           ],
           "type": "object"
         },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "group_by",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "TypeDef": {
           "description": "A schema entry: a node kind (`label`) or a relationship type (`rel`).",
           "properties": {
@@ -1618,6 +1730,13 @@ expression: today
             },
             "column_weights": {
               "description": "The `column_weights` block (EN-F29)."
+            },
+            "columns": {
+              "description": "Typed columns projected from this label's properties.",
+              "items": {
+                "$ref": "#/$defs/ColumnDecl"
+              },
+              "type": "array"
             },
             "description": {
               "description": "Human description.",
@@ -1642,6 +1761,13 @@ expression: today
               },
               "type": "array"
             },
+            "fts_fields": {
+              "description": "Extra property paths searchable through the text index.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "kind": {
               "description": "`\"label\"` or `\"rel\"`.",
               "type": "string"
@@ -1658,12 +1784,23 @@ expression: today
                 "null"
               ]
             },
+            "per_commit": {
+              "description": "Relationship edges live in a commit graph, without a SQL row view.",
+              "type": "boolean"
+            },
             "props_schema": {
               "default": null,
               "description": "Optional JSON schema for props."
             },
             "rank": {
               "description": "The `rank` block (EN-F29)."
+            },
+            "rollups": {
+              "description": "Named aggregates over active rows of the label.",
+              "items": {
+                "$ref": "#/$defs/RollupDecl"
+              },
+              "type": "array"
             },
             "rules": {
               "description": "The `rules` block (EN-F4)."
@@ -1700,6 +1837,15 @@ expression: today
           },
           "type": "array"
         },
+        "model": {
+          "default": [],
+          "description": "The query model: one object per name a `query` statement may use (each view column,\nfunction column and function argument, and each per-commit relation), with `kind`,\n`ontology`, `declared_name`, `sql_name`, `column_name`, `sql_column`, `role`,\n`per_commit`, `description` and, for a relation, `from_kinds` and `to_kinds`\n(comma-separated; empty for any).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
         "naming": {
           "$ref": "#/$defs/Naming",
           "description": "Naming conventions."
@@ -1715,7 +1861,8 @@ expression: today
       "required": [
         "labels",
         "relationships",
-        "naming"
+        "naming",
+        "model"
       ],
       "type": "object"
     }
@@ -1730,8 +1877,122 @@ expression: today
     },
     "description": "Register a new node kind (label, PascalCase) or relationship type (rel, UPPER_SNAKE_CASE) with a description and optional endpoint constraints, so the graph can grow new shapes at runtime. Builtin types cannot be changed.",
     "inputSchema": {
+      "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "columns": {
+          "default": [],
+          "description": "Typed columns projected from this label's properties.",
+          "items": {
+            "$ref": "#/$defs/ColumnDecl"
+          },
+          "type": "array"
+        },
         "description": {
           "description": "Human description (required).",
           "type": "string"
@@ -1751,6 +2012,14 @@ expression: today
           },
           "type": "array"
         },
+        "fts_fields": {
+          "default": [],
+          "description": "Extra property paths searchable through the text index.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "kind": {
           "description": "\"label\" (node kind) or \"rel\" (relationship type)",
           "type": "string"
@@ -1761,6 +2030,14 @@ expression: today
         },
         "props_schema": {
           "description": "Optional JSON schema for props."
+        },
+        "rollups": {
+          "default": [],
+          "description": "Named counts and sums over the label's active rows.",
+          "items": {
+            "$ref": "#/$defs/RollupDecl"
+          },
+          "type": "array"
         },
         "to_kinds": {
           "default": [],
@@ -1780,6 +2057,114 @@ expression: today
     },
     "name": "schema_extend",
     "outputSchema": {
+      "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty",
+            "indexed"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "group_by",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "builtin": {
@@ -1789,6 +2174,13 @@ expression: today
         },
         "column_weights": {
           "description": "The `column_weights` block (EN-F29)."
+        },
+        "columns": {
+          "description": "Typed columns projected from this label's properties.",
+          "items": {
+            "$ref": "#/$defs/ColumnDecl"
+          },
+          "type": "array"
         },
         "description": {
           "description": "Human description.",
@@ -1813,6 +2205,13 @@ expression: today
           },
           "type": "array"
         },
+        "fts_fields": {
+          "description": "Extra property paths searchable through the text index.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "kind": {
           "description": "`\"label\"` or `\"rel\"`.",
           "type": "string"
@@ -1829,12 +2228,23 @@ expression: today
             "null"
           ]
         },
+        "per_commit": {
+          "description": "Relationship edges live in a commit graph, without a SQL row view.",
+          "type": "boolean"
+        },
         "props_schema": {
           "default": null,
           "description": "Optional JSON schema for props."
         },
         "rank": {
           "description": "The `rank` block (EN-F29)."
+        },
+        "rollups": {
+          "description": "Named aggregates over active rows of the label.",
+          "items": {
+            "$ref": "#/$defs/RollupDecl"
+          },
+          "type": "array"
         },
         "rules": {
           "description": "The `rules` block (EN-F4)."
@@ -2205,7 +2615,7 @@ expression: today
       "readOnlyHint": true,
       "title": "Traverse"
     },
-    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them.",
+    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (shipped default 50, ceiling 1500; a server may configure lower); a cut keeps the lowest row ids of its depth and sets truncated.",
     "inputSchema": {
       "$defs": {
         "EdgeFilter": {
@@ -2284,7 +2694,7 @@ expression: today
           "description": "Follow only the edges that pass every clause: a producer in `producers`, a method in\n`methods`, a score of at least `min_score`. An edge without a value in a filtered column\n(a structural edge carries no method or score) does not pass that clause. Default:\nevery edge."
         },
         "limit": {
-          "description": "Max nodes (default 100, max 500).",
+          "description": "The most nodes returned, the starts among them (shipped default 50, ceiling 1500; a\nserver may configure lower); above the server's maximum, or 0, is refused. A cut sets\n`truncated`.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2293,7 +2703,7 @@ expression: today
           ]
         },
         "max_depth": {
-          "description": "1..4 (default 1)",
+          "description": "Hops from the starts (default 1); 0, or above the server's maximum (shipped ceiling 4),\nis refused.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -2573,11 +2983,16 @@ expression: today
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "description": "The node limit left reached nodes out: the lowest row ids of the cut depth are kept.",
+          "type": "boolean"
         }
       },
       "required": [
         "nodes",
-        "edges"
+        "edges",
+        "truncated"
       ],
       "type": "object"
     }

@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 kaban-core.workspace = true
+kaban-storage-engine.workspace = true # `index --db`: the commit imports through `apply_batch` (spec 11 T16)
 kaban-codegraph.workspace = true
 kaban-policy.workspace = true
 scip.workspace = true           # Apache-2.0 (stage1-plan §3, OWN-4): the pinned `index.scip` schema
@@ -34,6 +35,7 @@ kaban-codegraph = { workspace = true, features = ["instrumented"] }
 # Row dumps, the schema walk and the FTS `MATCH` assertions over a published snapshot in `tests/`
 # only (GM3 deviation 1); production sources carry no SQL (`sql_boundary`).
 rusqlite.workspace = true
+kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # the query allocator before the first SQLite call
 
 [lints]
 workspace = true

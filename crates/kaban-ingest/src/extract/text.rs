@@ -4,7 +4,7 @@
 
 use super::{Block, CHECK_EVERY_BYTES, Extracted, Extractor, SectionDraft, decode};
 use crate::cancel::{ExtractCtx, ExtractError};
-use crate::model::{Format, SectionKind};
+use crate::model::SectionKind;
 use serde_json::Value;
 
 /// `.txt` (and `Code` with `--include-code`) as one section of blank-line paragraphs.
@@ -16,10 +16,6 @@ impl super::private::Sealed for TextExtractor {}
 impl Extractor for TextExtractor {
     fn id(&self) -> &'static str {
         "chardetng@1.0.0+encoding_rs@0.8.42"
-    }
-
-    fn formats(&self) -> &'static [Format] {
-        &[Format::Text, Format::Code]
     }
 
     fn extract(&self, bytes: &[u8], ctx: &ExtractCtx) -> Result<Extracted, ExtractError> {

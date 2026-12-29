@@ -659,6 +659,17 @@ fn worktree_reciprocal_validation() {
     );
 }
 
+// T19: a bounded git failure (the output cap, an unreaped status) is a failed query, never
+// malformed output: `trust_refused` on the CLI and `not_a_repository` in doctor, as before.
+#[test]
+fn a_bounded_git_failure_is_not_a_repository() {
+    let err = identity_cli::IdentityCliError::from(kaban_core::git::GitError::Output);
+    assert!(
+        matches!(err, identity_cli::IdentityCliError::NotARepository),
+        "{err:?}"
+    );
+}
+
 // --- slice 8: the gate before `repo_id`, keyed ids -------------------------------------------
 
 fn policy_file(dir: &Path, action: &str, pattern: &str) -> PathBuf {

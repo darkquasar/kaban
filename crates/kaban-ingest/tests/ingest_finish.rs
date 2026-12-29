@@ -28,7 +28,7 @@ fn rig(name: &str) -> common::real::Rig {
     let mut rig = common::real::rig("kaban-e310-finish", name);
     let ontology = kaban_core::shipped::resolved().unwrap();
     rig.store = std::sync::Arc::new(
-        kaban_store_sqlite::SqliteStore::open_memory()
+        kaban_storage_engine::SqliteStore::open_memory()
             .unwrap()
             .with_ontology(std::sync::Arc::new(ontology))
             .unwrap(),

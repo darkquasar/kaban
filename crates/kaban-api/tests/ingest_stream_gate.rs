@@ -3,7 +3,7 @@
 
 use kaban_api::KabanApi;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
 

@@ -4,7 +4,7 @@
 //! [`Sink`] seam over the `ChangeLog`, id/time helpers and the store error type.
 //!
 //! Everything above this crate (policy, service layer, adapters) speaks in nodes, typed edges,
-//! labels and traversals, never SQL. `kaban-store-sqlite` is the first implementation; a
+//! labels and traversals, never SQL. `kaban-storage-engine` is the first implementation; a
 //! Cypher-capable engine would implement the same trait.
 
 // Modules are private; the supported surface is the flat re-export list below
@@ -15,6 +15,7 @@ mod canon;
 mod changelog;
 pub mod config;
 mod error;
+pub mod git;
 pub mod ident;
 mod ids;
 mod lease;
@@ -47,12 +48,13 @@ pub use lifecycle::{
     StoreScope, is_lifecycle_rel, lifecycle_transition, reconciliation_transition,
 };
 pub use model::{
-    BatchReport, BodyLocation, CodeRef, CodeRefFilter, ConventionProps, DecisionProps, Edge,
-    EdgeDiff, EdgeFilter, EdgeRescanAction, Evidence, FailureProps, ForgetMode, ForgetOutcome, Hit,
-    IndexMeta, LinkReq, Location, NewNode, Node, Op, OpOutcome, OutcomeKind, RecallMode,
-    RecallQuery, RedactedStrings, RememberOutcome, RescanAction, RescanCursor, RescanJudge,
-    RescanReport, TraverseDirection, TraverseQuery, TraverseResult, TypeDeclaration, TypeDef,
-    WorkspaceFilter, WriteBatch,
+    BatchReport, BodyLocation, CodeEdge, CodeKind, CodeLayerInput, CodeNode, CodeOccurrence,
+    CodeRange, CodeRef, CodeRefFilter, CodeRel, ConventionProps, DecisionProps, Edge, EdgeDiff,
+    EdgeFilter, EdgeRescanAction, Evidence, FailureProps, ForgetMode, ForgetOutcome, Hit,
+    IndexMeta, LinkReq, Location, NewNode, Node, Op, OpOutcome, OutcomeKind, ROLE_DEFINITION,
+    ROLE_TEST, RecallMode, RecallQuery, RedactedStrings, RememberOutcome, RescanAction,
+    RescanCursor, RescanJudge, RescanReport, SCIP_KIND_NAMES, SqlValue, TraverseDirection,
+    TraverseQuery, TraverseResult, TypeDeclaration, TypeDef, WorkspaceFilter, WriteBatch,
 };
 // view names and commit ids (spec 11 T5)
 pub use validator::{
@@ -87,11 +89,19 @@ pub mod shipped {
     pub const KABAN_CORE_YAML: &str = include_str!("../ontology/kaban-core.yaml");
     /// `adr.yaml`: the `adr` namespace (extends `core`).
     pub const ADR_YAML: &str = include_str!("../ontology/adr.yaml");
+    /// `code.yaml`: the `code` namespace (extends `core`): the code graph's rows and relations.
+    pub const CODE_YAML: &str = include_str!("../ontology/code.yaml");
+    /// `git.yaml`: the `git` namespace (extends `core`): the git history producer's rows.
+    pub const GIT_YAML: &str = include_str!("../ontology/git.yaml");
     /// The meta-schema every ontology file is validated against (EN-F1).
     pub const META_SCHEMA_YAML: &str = crate::ontology::meta::META_SCHEMA_YAML;
     /// The shipped files in load order, with the name each is known by.
-    pub const FILES: [(&str, &str); 2] =
-        [("kaban-core.yaml", KABAN_CORE_YAML), ("adr.yaml", ADR_YAML)];
+    pub const FILES: [(&str, &str); 4] = [
+        ("kaban-core.yaml", KABAN_CORE_YAML),
+        ("adr.yaml", ADR_YAML),
+        ("code.yaml", CODE_YAML),
+        ("git.yaml", GIT_YAML),
+    ];
 
     /// The shipped files parsed, in load order.
     ///
@@ -116,7 +126,8 @@ pub mod shipped {
 #[allow(deprecated)] // the EN-E10b alias, re-exported for one minor version (removed in 3.2)
 pub use store::OutboxStore;
 pub use store::{
-    ChangeLogStore, GraphStore, IngestStore, LeaseStore, MemoryStore, SchemaStore, SessionStore,
+    ChangeLogStore, GraphStore, IngestStore, LeaseStore, MemoryStore, QueryExecution, QueryLimits,
+    RowSet, SchemaStore, SessionStore, Statement,
 };
 pub use store::{
     DatabaseFileModes, DocumentIndexSummary, FailedDocumentRow, MaintenanceOutcome,
@@ -127,8 +138,5 @@ pub use store::{
     JobFinishStateUpdate, JobId, JobLease, JobOpenRequest, JobStatus, JobSubmitContract,
     JobSubmitReceipt, JobSubmitRequest, JobSubmitStateUpdate, PendingJob,
 };
-// the CG-JOIN v1 attach and anchor types (engine-plan E2.6; cg-join-v1 §2, §7)
-pub use store::{
-    AnchorPredicates, AttachHandle, SNAPSHOT_SYMBOL_PAGE, SnapshotAttach, SnapshotSymbol,
-    SymbolPage,
-};
+// the CG-JOIN v1 anchor predicates (engine-plan E2.6; cg-join-v1 §3)
+pub use store::AnchorPredicates;

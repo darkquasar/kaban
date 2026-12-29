@@ -11,7 +11,7 @@ use common::Scratch;
 use kaban_api::{ApiConfig, KabanApi, OntologyRegistry, RememberRequest};
 use kaban_core::WorkspaceId;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 /// A file-backed repository scratch (`<root>/.kaban/ontology/`) with one store and one

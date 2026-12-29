@@ -10,19 +10,21 @@ keys, or snapshots as a first response.
 
 ## Missing code-graph snapshot
 
-`no_snapshot` means the reader could not resolve a compatible snapshot for the
-repository and commit. Plain memory and document search do not need that snapshot.
+`no_snapshot` means the reader could not resolve a compatible code layer for the
+repository and commit. Plain memory and document search do not need a code layer.
 
 - Start the server inside the intended checkout; its own working directory
   identifies the repository, not an arbitrary tool argument.
-- Confirm the server and indexer share `KABAN_HOME`. The reader needs the existing
-  `keys/codegraph.key` and the matching `codegraph/` snapshot tree.
+- Confirm the indexer's `--db` named the database the server opens and that both
+  share `KABAN_HOME` (the repository identity needs the existing `keys/codegraph.key`).
+- `doctor` lists layers marked `needs_reimport` (after `kaban.kbx` was rebuilt, or
+  retired by `kaban compact` retention); re-import those commits.
 - If an index is actually needed, follow the [code-graph trust and setup guide](../guides/code-graph.mdx)
   and supply the required language tooling. This example requires isolation and
   refuses to proceed if an isolating tier is unavailable:
 
 ```bash
-kaban-index index --repo /absolute/path/to/repo --isolation required
+kaban-index index --repo /absolute/path/to/repo --db /absolute/path/to/kaban.db --isolation required
 ```
 
 This is a separate, mutating indexing operation; `serve` will not launch it for
@@ -104,11 +106,11 @@ using `--include-forgotten`, changes that behavior.
 
 ## Stale derived state or a refused database
 
-An open that fails with "database schema version N is not the version 14 this kaban
+An open that fails with "database schema version N is not the version 15 this kaban
 serves: no upgrade path exists; create a fresh project and re-ingest" found a database of
 another schema version. There is no migration: every verb, `serve` and the library refuse
 it with a non-zero exit, and its files and directory stay unchanged. Point kaban at a fresh
-database and re-ingest. "the database is not a kaban v14 project" means the main file
+database and re-ingest. "the database is not a kaban v15 project" means the main file
 records no kaban schema while a non-empty `-wal` lies beside it; move both aside or create
 a fresh project. `doctor` reports either refusal as a failed `schema_version` check and
 exits `0`; a hook prints `{}`, notes the refusal on stderr and exits `0`.

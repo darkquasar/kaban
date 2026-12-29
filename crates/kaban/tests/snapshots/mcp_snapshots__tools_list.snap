@@ -9,9 +9,9 @@ expression: tools
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
-      "title": "Code context"
+      "title": "Blame"
     },
-    "description": "Everything about one node of the code-graph snapshot in one call: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); the answer carries the definition card (signature, doc, snippet), up to 3 callers and 3 callees over REFERENCES edges (approximate: true until a call graph is derived), up to 3 TESTED_BY test links and last_change (the commit, author date and subject of the last commit touching the defining file; null when git is slow or the file is unknown, never an error).",
+    "description": "Why a symbol or line changed, from the indexed git history (kaban git-index): intro's commits (earliest first), each paired with the document chunks that mention the symbol and that a hunk of the same commit (distance 0) or of a parent or child commit (distance 1) touched, a commit's chunks by distance, then MENTIONS score descending, then id (mentions are ranked, not trusted); a commit no chunk explains is one row without a chunk; the target is exactly one of symbol, ref, {label, name} (several matches are ambiguous_symbol) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line, not the symbol defined there); code the indexing host cannot see answers no rows; a row is one commit and chunk pair (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -68,6 +68,285 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Resolve the target at this commit's code view instead of the current head's (the\nhistory itself is every indexed commit's); as the other code tools' `commit` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`\nsays more existed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/SymbolSelector",
+          "description": "The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or\n{path, line}; {path, line} names the innermost symbols whose enclosing range holds the\n0-based line, not the symbol defined there. Nothing matching answers no rows (code the\nindexing host cannot see has no history); several matches are `ambiguous_symbol`."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "blame",
+    "outputSchema": {
+      "$defs": {
+        "HistoryChunk": {
+          "description": "The explaining chunk of a `blame` row.",
+          "properties": {
+            "distance": {
+              "description": "0: touched by the same commit; 1: by a parent or child commit.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "description": "The chunk's node id (read its text with `query` and `body(id)`).",
+              "type": "string"
+            },
+            "score": {
+              "description": "The `MENTIONS` score (ranked, not trusted: GIT-05).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "distance",
+            "score"
+          ],
+          "type": "object"
+        },
+        "HistoryRow": {
+          "description": "One commit of an `intro` or `blame` answer.",
+          "properties": {
+            "chunk": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryChunk"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`blame` only: a document chunk that mentions the symbol and that a hunk of this commit\n(`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none."
+            },
+            "commit": {
+              "description": "The commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "committed_at": {
+              "description": "The committer time, seconds since the epoch.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "subject": {
+              "description": "The subject line (empty when the policy dropped it).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "committed_at",
+            "subject"
+          ],
+          "type": "object"
+        },
+        "SnapshotRefWire": {
+          "description": "The resolved snapshot every `code_*` response reports (stage1-spec G1-F8, §6\n`SnapshotRef`; cg-join-v1 §4): the wire form of [`kaban_codegraph::SnapshotRef`].",
+          "properties": {
+            "commit": {
+              "description": "The snapshot's commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "exact": {
+              "description": "Whether it is the snapshot of the current `HEAD` (else the nearest ancestor's).",
+              "type": "boolean"
+            },
+            "isolation": {
+              "description": "The isolation tier the indexer ran under: `namespaces | container | none`.",
+              "type": "string"
+            },
+            "policy": {
+              "description": "`current` when the snapshot was built under the live denylist policy, `off` when the\ncontent scan was disabled at index time (nothing was gated), else `stale`.",
+              "type": "string"
+            },
+            "schema_version": {
+              "description": "The snapshot's schema major.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commit",
+            "exact",
+            "schema_version",
+            "policy",
+            "isolation"
+          ],
+          "type": "object"
+        },
+        "TargetNote": {
+          "description": "How the name selector reached its node when not by an exact `(label, name)` match (Q-2,\nbacklog 21; R-3 consumer request 2): the one node of another label that carries the\nname (`label_corrected` names the label that answered), or the external placeholder matched\nby name (`external`). A response carries it only in those two cases.",
+          "properties": {
+            "external": {
+              "description": "The node is an external placeholder (defined outside the repository, label unknown).",
+              "type": "boolean"
+            },
+            "label_corrected": {
+              "description": "The label that answered when the request named another one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The node that answered (pass it back as `target.ref`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref",
+            "external"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "count": {
+          "description": "Rows returned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "results": {
+          "description": "`intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,\ncommits earliest first, a commit's chunks by distance, score descending, then id.",
+          "items": {
+            "$ref": "#/$defs/HistoryRow"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotRefWire",
+          "description": "The snapshot the target was resolved at."
+        },
+        "symbols": {
+          "description": "The refs of the symbols the target resolved to (none: no history).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetNote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the name selector did beyond an exact match (Q-2); absent when the target matched\nas asked."
+        },
+        "truncated": {
+          "description": "Rows beyond the limit existed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "snapshot",
+        "symbols",
+        "count",
+        "results",
+        "truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Code context"
+    },
+    "description": "Everything about one node of the code-graph snapshot in one call: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); the answer carries the definition card (signature, doc, snippet), up to 3 callers and 3 callees over REFERENCES edges (approximate: true until a call graph is derived), up to 3 TESTED_BY test links and last_change (the commit, author date and subject of the last commit touching the defining file; null when git is slow or the file is unknown, never an error); commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
+    "inputSchema": {
+      "$defs": {
+        "SymbolSelector": {
+          "additionalProperties": false,
+          "description": "The target of a `code_*` tool (stage1-spec §6, G1-F12, RS-12): exactly one of `symbol`,\n`ref`, `{label, name}` (with an optional `path` keeping one file), `{path, line}` or `path`\n(where the tool allows it); anything else is `selector_invalid`. Name lookups are exact and\ncase-sensitive; a name matching several nodes is `ambiguous_symbol` with the candidates\n(Q-2), never a merged answer; a wrong label corrects to the one other kind of that name\n(`target_note.label_corrected`) or suggests `did_you_mean`; an external placeholder\n(a dependency's trait) answers by name whatever label it lacks (`target_note.external`).",
+          "properties": {
+            "label": {
+              "description": "A SCIP kind name or `File`, together with `name` (control: closed enum).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "A 0-based line in `path`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The exact display name, together with `label` (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "A repository-relative path: with `line` the nodes defined at that line, with `{label,\nname}` the file the named node must be defined in, alone the file node (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The exact row identity in this snapshot: `scip:<scip>`, `local:<path>:<scip>` or\n`file:<path>` (content; the discriminated parse runs after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "symbol": {
+              "description": "The normalised cross-commit SCIP key (content; grammar-checked after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: every card's `distance` is\nmeasured from it and the legs are ranked by it (content; G1-F16).",
           "type": [
@@ -559,7 +838,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code definition"
     },
-    "description": "The definition card of one node in the code-graph snapshot (kind, label, name, path, definition and enclosing ranges, signature, doc): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file), {path, line} or path; a target matching several nodes is ambiguous_symbol with the candidates (label, name, path, line, ref), select by ref instead.",
+    "description": "The definition card of one node in the code-graph snapshot (kind, label, name, path, definition and enclosing ranges, signature, doc): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file), {path, line} or path; a target matching several nodes is ambiguous_symbol with the candidates (label, name, path, line, ref), select by ref instead; commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -616,6 +895,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: the card's `distance` is measured\nfrom it (content; G1-F16).",
           "type": [
@@ -988,7 +1274,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code implementers"
     },
-    "description": "Implementers of an interface or type in the code-graph snapshot of the current commit: the target is exactly one of symbol (the normalised SCIP key), ref (an exact row ref), {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates to pick a ref from; an external trait or interface answers by name too, target_note.external true) or {path, line}; results are CodeNode cards sorted by path then ref (default 50, max 200, truncated flag), external implementers only with include_external.",
+    "description": "Implementers of an interface or type in the code-graph snapshot of the current commit: the target is exactly one of symbol (the normalised SCIP key), ref (an exact row ref), {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates to pick a ref from; an external trait or interface answers by name too, target_note.external true) or {path, line}; results are CodeNode cards sorted by path then ref (default 50, max 1500, truncated flag), external implementers only with include_external; commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -1045,6 +1331,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: results are ranked by path\ndistance from it (content; G1-F16).",
           "type": [
@@ -1063,7 +1356,7 @@ expression: tools
           "type": "boolean"
         },
         "limit": {
-          "description": "Max rows (default 50, max 200); `truncated: true` says more existed.",
+          "description": "Max rows (default 50, max 1500); `truncated: true` says more existed.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -1456,7 +1749,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code members"
     },
-    "description": "Direct members (CONTAINS children) of a symbol or file in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates, never a merged list), {path, line} or path (the file node); labels keeps only members with those SCIP kind names (for example [\"Method\"]); results are CodeNode cards sorted by path then ref (default 50, max 200, truncated flag).",
+    "description": "Direct members (CONTAINS children) of a symbol or file in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates, never a merged list), {path, line} or path (the file node); labels keeps only members with those SCIP kind names (for example [\"Method\"]); results are CodeNode cards sorted by path then ref (default 50, max 1500, truncated flag); commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -1513,6 +1806,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: results are ranked by path\ndistance from it (content; G1-F16).",
           "type": [
@@ -1534,7 +1834,7 @@ expression: tools
           "type": "array"
         },
         "limit": {
-          "description": "Max rows (default 50, max 200); `truncated: true` says more existed.",
+          "description": "Max rows (default 50, max 1500); `truncated: true` says more existed.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -1927,7 +2227,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code neighbours"
     },
-    "description": "The neighbourhood of exactly one node in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); depth is 1 to 3 hops in both directions, edge_types keeps only those edge types (CONTAINS, DEFINED_IN, IMPLEMENTS, IMPLEMENTS_MEMBER, REFERENCES, TESTED_BY, TYPE_OF; empty keeps every type); document-local symbols (parameters and variables) are hidden and counted in locals_hidden unless include_locals; nodes come start first then by depth and ref, the limit cuts the nodes after the start (default 50, max 200), edges are kept when both ends survive, and truncated also reports the 200-per-hub and 500-total traversal bounds.",
+    "description": "The neighbourhood of exactly one node in the code-graph snapshot: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); depth is 1 to 3 hops in both directions, edge_types keeps only those edge types (CONTAINS, DEFINED_IN, IMPLEMENTS, IMPLEMENTS_MEMBER, REFERENCES, TESTED_BY, TYPE_OF; empty keeps every type); document-local symbols (parameters and variables) are hidden and counted in locals_hidden unless include_locals; nodes come start first then by depth and ref, the limit cuts the nodes after the start (default 50, max 1500), edges are kept when both ends survive, and truncated also reports the 1500-per-hub and 1500-total traversal bounds; commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -1984,6 +2284,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: every node's `distance` is\nmeasured from it; the `(depth, ref)` order stands (content; G1-F16).",
           "type": [
@@ -2018,7 +2325,7 @@ expression: tools
           "type": "boolean"
         },
         "limit": {
-          "description": "Max nodes after the start (default 50, max 200); an edge is kept when both of its ends\nsurvive the cut, `truncated: true` says the cut or a traversal bound dropped something.",
+          "description": "Max nodes after the start (default 50, max 1500); an edge is kept when both of its ends\nsurvive the cut, `truncated: true` says the cut or a traversal bound dropped something.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2369,7 +2676,7 @@ expression: tools
           "description": "What the name selector did beyond an exact match (Q-2): the node of another label it\nanswered (`label_corrected`), or an external placeholder matched by name (`external`);\nabsent when the target matched as asked."
         },
         "truncated": {
-          "description": "The limit or a traversal bound (200 per hub, 500 in total) dropped something.",
+          "description": "The limit or a traversal bound (1500 per hub, 1500 in total) dropped something.",
           "type": "boolean"
         }
       },
@@ -2392,7 +2699,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code references"
     },
-    "description": "Reference sites of a symbol or file in the code-graph snapshot, grouped by enclosing node (a symbol, or the file node when the site has no enclosing symbol): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; sites in test files only with include_tests; groups come by path then ref with their sites in range order and SCIP SymbolRole names, and the limit counts sites (default 50, max 200, truncated flag).",
+    "description": "Reference sites of a symbol or file in the code-graph snapshot, grouped by enclosing node (a symbol, or the file node when the site has no enclosing symbol): the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; sites in test files only with include_tests; groups come by path then ref with their sites in range order and SCIP SymbolRole names, and the limit counts sites (default 50, max 1500, truncated flag); commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -2449,6 +2756,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: groups are ranked by the path\ndistance of their enclosing node from it (content; G1-F16).",
           "type": [
@@ -2467,7 +2781,7 @@ expression: tools
           "type": "boolean"
         },
         "limit": {
-          "description": "Max sites (default 50, max 200); `truncated: true` says more existed.",
+          "description": "Max sites (default 50, max 1500); `truncated: true` says more existed.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2902,7 +3216,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Code tests for"
     },
-    "description": "Tests linked to a symbol or file in the code-graph snapshot, in three labelled tiers (how): direct = the target's own TESTED_BY links (a symbol target takes the reference form, matched_by reference; a path target or file: ref the file's naming form, matched_by naming, heuristic true); via = the TESTED_BY links of the target's callers, one REFERENCES hop, the first 50 callers by path, each row naming its caller in via (tests reached only through a wrapper function); textual = only when direct and via are both empty, a heuristic (matched_by naming, heuristic true): test functions whose path or snippet spell every word of the target's name (black-box tests that spawn the binary for a CLI handler). The target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; rows are ranked by path then ref within their tier, tiers in order, then cut (default 50, max 200, truncated flag).",
+    "description": "Tests linked to a symbol or file in the code-graph snapshot, in three labelled tiers (how): direct = the target's own TESTED_BY links (a symbol target takes the reference form, matched_by reference; a path target or file: ref the file's naming form, matched_by naming, heuristic true); via = the TESTED_BY links of the target's callers, one REFERENCES hop, the first 50 callers by path, each row naming its caller in via (tests reached only through a wrapper function); textual = only when direct and via are both empty, a heuristic (matched_by naming, heuristic true): test functions whose path or snippet spell every word of the target's name (black-box tests that spawn the binary for a CLI handler). The target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches answer ambiguous_symbol with the candidates), {path, line} or path; rows are ranked by path then ref within their tier, tiers in order, then cut (default 50, max 1500, truncated flag); commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
     "inputSchema": {
       "$defs": {
         "SymbolSelector": {
@@ -2959,6 +3273,13 @@ expression: tools
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "commit": {
+          "description": "Read the code view of this commit instead of the current head's: a commit id (full or\nabbreviated) or any revision git resolves to one (a tag, `HEAD~1`). That commit's own\nview answers, never an ancestor's: a revision git cannot resolve is `commit_unknown`, a\ncommit with no imported view `commit_not_indexed` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_path": {
           "description": "The caller's current file, a repository-relative path: links are ranked by the path\ndistance of the test from it (content; G1-F16).",
           "type": [
@@ -2972,7 +3293,7 @@ expression: tools
           "type": "boolean"
         },
         "limit": {
-          "description": "Max rows (default 50, max 200); `truncated: true` says more existed.",
+          "description": "Max rows (default 50, max 1500); `truncated: true` says more existed.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -3973,6 +4294,27 @@ expression: tools
           ],
           "type": "object"
         },
+        "FoldPolicy": {
+          "description": "When the catalog folds a view's layers into one base: [`IndexStatus::fold`].",
+          "properties": {
+            "delta_ratio": {
+              "description": "A view folds once its layers' bytes pass this ratio of its base's.",
+              "format": "double",
+              "type": "number"
+            },
+            "depth": {
+              "description": "A view folds once its chain holds this many layers.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "depth",
+            "delta_ratio"
+          ],
+          "type": "object"
+        },
         "GazetteerTelemetry": {
           "description": "Content-free counters for the run-local gazetteer.",
           "properties": {
@@ -4059,6 +4401,17 @@ expression: tools
             "$ref": "#/$defs/FailedDocument"
           },
           "type": "array"
+        },
+        "fold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FoldPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The catalog's fold thresholds (Q9), absent where the service does not know them."
         },
         "gazetteer": {
           "anyOf": [
@@ -6576,6 +6929,278 @@ expression: tools
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Intro"
+    },
+    "description": "The commits that introduced and changed a symbol, from the indexed git history (kaban git-index): every commit whose diff hunks touch the symbol, earliest first (the first is the first touch within the indexed history, not necessarily the symbol's birth); the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches are ambiguous_symbol with the candidates) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line); code the indexing host cannot see (cfg-gated or feature-gated code, nested crates) has no symbol and answers no rows; rows are {commit, committed_at, subject} (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
+    "inputSchema": {
+      "$defs": {
+        "SymbolSelector": {
+          "additionalProperties": false,
+          "description": "The target of a `code_*` tool (stage1-spec §6, G1-F12, RS-12): exactly one of `symbol`,\n`ref`, `{label, name}` (with an optional `path` keeping one file), `{path, line}` or `path`\n(where the tool allows it); anything else is `selector_invalid`. Name lookups are exact and\ncase-sensitive; a name matching several nodes is `ambiguous_symbol` with the candidates\n(Q-2), never a merged answer; a wrong label corrects to the one other kind of that name\n(`target_note.label_corrected`) or suggests `did_you_mean`; an external placeholder\n(a dependency's trait) answers by name whatever label it lacks (`target_note.external`).",
+          "properties": {
+            "label": {
+              "description": "A SCIP kind name or `File`, together with `name` (control: closed enum).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "A 0-based line in `path`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The exact display name, together with `label` (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "A repository-relative path: with `line` the nodes defined at that line, with `{label,\nname}` the file the named node must be defined in, alone the file node (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The exact row identity in this snapshot: `scip:<scip>`, `local:<path>:<scip>` or\n`file:<path>` (content; the discriminated parse runs after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "symbol": {
+              "description": "The normalised cross-commit SCIP key (content; grammar-checked after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "commit": {
+          "description": "Resolve the target at this commit's code view instead of the current head's (the\nhistory itself is every indexed commit's); as the other code tools' `commit` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`\nsays more existed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/SymbolSelector",
+          "description": "The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or\n{path, line}; {path, line} names the innermost symbols whose enclosing range holds the\n0-based line, not the symbol defined there. Nothing matching answers no rows (code the\nindexing host cannot see has no history); several matches are `ambiguous_symbol`."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "intro",
+    "outputSchema": {
+      "$defs": {
+        "HistoryChunk": {
+          "description": "The explaining chunk of a `blame` row.",
+          "properties": {
+            "distance": {
+              "description": "0: touched by the same commit; 1: by a parent or child commit.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "description": "The chunk's node id (read its text with `query` and `body(id)`).",
+              "type": "string"
+            },
+            "score": {
+              "description": "The `MENTIONS` score (ranked, not trusted: GIT-05).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "distance",
+            "score"
+          ],
+          "type": "object"
+        },
+        "HistoryRow": {
+          "description": "One commit of an `intro` or `blame` answer.",
+          "properties": {
+            "chunk": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryChunk"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`blame` only: a document chunk that mentions the symbol and that a hunk of this commit\n(`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none."
+            },
+            "commit": {
+              "description": "The commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "committed_at": {
+              "description": "The committer time, seconds since the epoch.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "subject": {
+              "description": "The subject line (empty when the policy dropped it).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "committed_at",
+            "subject"
+          ],
+          "type": "object"
+        },
+        "SnapshotRefWire": {
+          "description": "The resolved snapshot every `code_*` response reports (stage1-spec G1-F8, §6\n`SnapshotRef`; cg-join-v1 §4): the wire form of [`kaban_codegraph::SnapshotRef`].",
+          "properties": {
+            "commit": {
+              "description": "The snapshot's commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "exact": {
+              "description": "Whether it is the snapshot of the current `HEAD` (else the nearest ancestor's).",
+              "type": "boolean"
+            },
+            "isolation": {
+              "description": "The isolation tier the indexer ran under: `namespaces | container | none`.",
+              "type": "string"
+            },
+            "policy": {
+              "description": "`current` when the snapshot was built under the live denylist policy, `off` when the\ncontent scan was disabled at index time (nothing was gated), else `stale`.",
+              "type": "string"
+            },
+            "schema_version": {
+              "description": "The snapshot's schema major.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commit",
+            "exact",
+            "schema_version",
+            "policy",
+            "isolation"
+          ],
+          "type": "object"
+        },
+        "TargetNote": {
+          "description": "How the name selector reached its node when not by an exact `(label, name)` match (Q-2,\nbacklog 21; R-3 consumer request 2): the one node of another label that carries the\nname (`label_corrected` names the label that answered), or the external placeholder matched\nby name (`external`). A response carries it only in those two cases.",
+          "properties": {
+            "external": {
+              "description": "The node is an external placeholder (defined outside the repository, label unknown).",
+              "type": "boolean"
+            },
+            "label_corrected": {
+              "description": "The label that answered when the request named another one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The node that answered (pass it back as `target.ref`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref",
+            "external"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "count": {
+          "description": "Rows returned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "results": {
+          "description": "`intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,\ncommits earliest first, a commit's chunks by distance, score descending, then id.",
+          "items": {
+            "$ref": "#/$defs/HistoryRow"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotRefWire",
+          "description": "The snapshot the target was resolved at."
+        },
+        "symbols": {
+          "description": "The refs of the symbols the target resolved to (none: no history).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetNote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the name selector did beyond an exact match (Q-2); absent when the target matched\nas asked."
+        },
+        "truncated": {
+          "description": "Rows beyond the limit existed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "snapshot",
+        "symbols",
+        "count",
+        "results",
+        "truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
       "readOnlyHint": false,
       "title": "Link"
     },
@@ -6722,9 +7347,92 @@ expression: tools
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
+      "title": "Query"
+    },
+    "description": "Run one read-only SQL statement over the memory graph at one snapshot: the nodes and edges views, a view per declared label and relationship, rollups, text search, every graph function and node bodies. schema_describe lists every usable name in its model. 50 rows by default, rows up to 1500; long_running opts in to the project's larger time and memory ceilings. Every string is filtered by the read policy.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "long_running": {
+          "default": false,
+          "description": "Run under the project's long-running time and memory ceilings (`query.long_time_ms`,\n`query.long_memory_mib`) instead of the ordinary ones. Default false.",
+          "type": "boolean"
+        },
+        "params": {
+          "default": [],
+          "description": "Values for the statement's placeholders, in order: null, a boolean (bound as 1 or 0), a\nnumber or a string.",
+          "items": true,
+          "type": "array"
+        },
+        "rows": {
+          "description": "The most rows to return: 50 by default, at most 1500.",
+          "format": "uint32",
+          "maximum": 1500,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sql": {
+          "description": "One read-only statement over the views and functions that `schema_describe` lists in\n`model`.",
+          "type": "string"
+        },
+        "view": {
+          "description": "The view every read uses: `main` (default) or `code@<40 lowercase hex commit>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "type": "object"
+    },
+    "name": "query",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "columns": {
+          "description": "Column names in projection order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rows": {
+          "description": "Rows in the statement's order. A node id is its text, a blob lowercase hex, a real that\nis not finite null; a row the read policy hides is omitted.",
+          "items": {
+            "items": true,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "Whether a cut omitted results: the row cap, a search `k` or a graph function's `cap`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "columns",
+        "rows",
+        "truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
       "title": "Recall"
     },
-    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). Use full_text=true to get bodies and props.",
+    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). limit counts cards (default 10, ceiling 1500); each expansion statement reaches at most recall.expand_cap distinct nodes (shipped 1500); a cut sets truncated. Use full_text=true to get bodies and props.",
     "inputSchema": {
       "$defs": {
         "CodeRefFilter": {
@@ -6814,7 +7522,7 @@ expression: tools
           "type": "array"
         },
         "limit": {
-          "description": "Max results (default 10, max 100).",
+          "description": "Max results (default 10; above 1500 is refused, and at most 300 ranked candidates are\never materialized).",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -7289,11 +7997,17 @@ expression: tools
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "A cut dropped a candidate: `limit`, the 300 ranked candidates or the expansion cap\n(`recall.expand_cap` distinct nodes per expansion statement) (QRY-09).",
+          "type": "boolean"
         }
       },
       "required": [
         "count",
         "results",
+        "truncated",
         "follow_ups"
       ],
       "type": "object"
@@ -7951,6 +8665,56 @@ expression: tools
     "name": "schema_describe",
     "outputSchema": {
       "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty",
+            "indexed"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
         "Naming": {
           "description": "Naming conventions echoed by `schema_describe`.",
           "properties": {
@@ -7969,6 +8733,62 @@ expression: tools
           ],
           "type": "object"
         },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "group_by",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "TypeDef": {
           "description": "A schema entry: a node kind (`label`) or a relationship type (`rel`).",
           "properties": {
@@ -7979,6 +8799,13 @@ expression: tools
             },
             "column_weights": {
               "description": "The `column_weights` block (EN-F29)."
+            },
+            "columns": {
+              "description": "Typed columns projected from this label's properties.",
+              "items": {
+                "$ref": "#/$defs/ColumnDecl"
+              },
+              "type": "array"
             },
             "description": {
               "description": "Human description.",
@@ -8003,6 +8830,13 @@ expression: tools
               },
               "type": "array"
             },
+            "fts_fields": {
+              "description": "Extra property paths searchable through the text index.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "kind": {
               "description": "`\"label\"` or `\"rel\"`.",
               "type": "string"
@@ -8019,12 +8853,23 @@ expression: tools
                 "null"
               ]
             },
+            "per_commit": {
+              "description": "Relationship edges live in a commit graph, without a SQL row view.",
+              "type": "boolean"
+            },
             "props_schema": {
               "default": null,
               "description": "Optional JSON schema for props."
             },
             "rank": {
               "description": "The `rank` block (EN-F29)."
+            },
+            "rollups": {
+              "description": "Named aggregates over active rows of the label.",
+              "items": {
+                "$ref": "#/$defs/RollupDecl"
+              },
+              "type": "array"
             },
             "rules": {
               "description": "The `rules` block (EN-F4)."
@@ -8061,6 +8906,15 @@ expression: tools
           },
           "type": "array"
         },
+        "model": {
+          "default": [],
+          "description": "The query model: one object per name a `query` statement may use (each view column,\nfunction column and function argument, and each per-commit relation), with `kind`,\n`ontology`, `declared_name`, `sql_name`, `column_name`, `sql_column`, `role`,\n`per_commit`, `description` and, for a relation, `from_kinds` and `to_kinds`\n(comma-separated; empty for any).",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
         "naming": {
           "$ref": "#/$defs/Naming",
           "description": "Naming conventions."
@@ -8076,7 +8930,8 @@ expression: tools
       "required": [
         "labels",
         "relationships",
-        "naming"
+        "naming",
+        "model"
       ],
       "type": "object"
     }
@@ -8091,8 +8946,122 @@ expression: tools
     },
     "description": "Register a new node kind (label, PascalCase) or relationship type (rel, UPPER_SNAKE_CASE) with a description and optional endpoint constraints, so the graph can grow new shapes at runtime. Builtin types cannot be changed.",
     "inputSchema": {
+      "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "columns": {
+          "default": [],
+          "description": "Typed columns projected from this label's properties.",
+          "items": {
+            "$ref": "#/$defs/ColumnDecl"
+          },
+          "type": "array"
+        },
         "description": {
           "description": "Human description (required).",
           "type": "string"
@@ -8112,6 +9081,14 @@ expression: tools
           },
           "type": "array"
         },
+        "fts_fields": {
+          "default": [],
+          "description": "Extra property paths searchable through the text index.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "kind": {
           "description": "\"label\" (node kind) or \"rel\" (relationship type)",
           "type": "string"
@@ -8122,6 +9099,14 @@ expression: tools
         },
         "props_schema": {
           "description": "Optional JSON schema for props."
+        },
+        "rollups": {
+          "default": [],
+          "description": "Named counts and sums over the label's active rows.",
+          "items": {
+            "$ref": "#/$defs/RollupDecl"
+          },
+          "type": "array"
         },
         "to_kinds": {
           "default": [],
@@ -8141,6 +9126,114 @@ expression: tools
     },
     "name": "schema_extend",
     "outputSchema": {
+      "$defs": {
+        "ColumnDecl": {
+          "additionalProperties": false,
+          "description": "A typed column projected from the property of the same name.",
+          "properties": {
+            "indexed": {
+              "default": false,
+              "description": "Create a secondary index on the column.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "Property and column name.",
+              "type": "string"
+            },
+            "ty": {
+              "$ref": "#/$defs/ColumnType",
+              "description": "Required type of non-null values."
+            }
+          },
+          "required": [
+            "name",
+            "ty",
+            "indexed"
+          ],
+          "type": "object"
+        },
+        "ColumnType": {
+          "description": "The scalar types a label can store in a column.",
+          "oneOf": [
+            {
+              "const": "integer",
+              "description": "Signed 64-bit integer.",
+              "type": "string"
+            },
+            {
+              "const": "real",
+              "description": "Floating-point number.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "UTF-8 text.",
+              "type": "string"
+            },
+            {
+              "const": "timestamp",
+              "description": "A timestamp stored as text.",
+              "type": "string"
+            }
+          ]
+        },
+        "RollupDecl": {
+          "additionalProperties": false,
+          "description": "A named aggregate over active rows of one label.",
+          "properties": {
+            "group_by": {
+              "default": [],
+              "description": "Ordered columns forming a group key; empty for a total.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "label": {
+              "description": "Canonical stored label name.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Database-wide aggregate name.",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/RollupOp",
+              "description": "Aggregate maintained for each group."
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "group_by",
+            "op"
+          ],
+          "type": "object"
+        },
+        "RollupOp": {
+          "description": "How a row contributes to its group.",
+          "oneOf": [
+            {
+              "const": "count",
+              "description": "Count all eligible rows.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Sum the non-null values of the named numeric column.",
+              "properties": {
+                "sum": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sum"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "builtin": {
@@ -8150,6 +9243,13 @@ expression: tools
         },
         "column_weights": {
           "description": "The `column_weights` block (EN-F29)."
+        },
+        "columns": {
+          "description": "Typed columns projected from this label's properties.",
+          "items": {
+            "$ref": "#/$defs/ColumnDecl"
+          },
+          "type": "array"
         },
         "description": {
           "description": "Human description.",
@@ -8174,6 +9274,13 @@ expression: tools
           },
           "type": "array"
         },
+        "fts_fields": {
+          "description": "Extra property paths searchable through the text index.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "kind": {
           "description": "`\"label\"` or `\"rel\"`.",
           "type": "string"
@@ -8190,12 +9297,23 @@ expression: tools
             "null"
           ]
         },
+        "per_commit": {
+          "description": "Relationship edges live in a commit graph, without a SQL row view.",
+          "type": "boolean"
+        },
         "props_schema": {
           "default": null,
           "description": "Optional JSON schema for props."
         },
         "rank": {
           "description": "The `rank` block (EN-F29)."
+        },
+        "rollups": {
+          "description": "Named aggregates over active rows of the label.",
+          "items": {
+            "$ref": "#/$defs/RollupDecl"
+          },
+          "type": "array"
         },
         "rules": {
           "description": "The `rules` block (EN-F4)."
@@ -8566,7 +9684,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Traverse"
     },
-    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them.",
+    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (shipped default 50, ceiling 1500; a server may configure lower); a cut keeps the lowest row ids of its depth and sets truncated.",
     "inputSchema": {
       "$defs": {
         "EdgeFilter": {
@@ -8645,7 +9763,7 @@ expression: tools
           "description": "Follow only the edges that pass every clause: a producer in `producers`, a method in\n`methods`, a score of at least `min_score`. An edge without a value in a filtered column\n(a structural edge carries no method or score) does not pass that clause. Default:\nevery edge."
         },
         "limit": {
-          "description": "Max nodes (default 100, max 500).",
+          "description": "The most nodes returned, the starts among them (shipped default 50, ceiling 1500; a\nserver may configure lower); above the server's maximum, or 0, is refused. A cut sets\n`truncated`.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -8654,7 +9772,7 @@ expression: tools
           ]
         },
         "max_depth": {
-          "description": "1..4 (default 1)",
+          "description": "Hops from the starts (default 1); 0, or above the server's maximum (shipped ceiling 4),\nis refused.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -8934,11 +10052,16 @@ expression: tools
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "description": "The node limit left reached nodes out: the lowest row ids of the cut depth are kept.",
+          "type": "boolean"
         }
       },
       "required": [
         "nodes",
-        "edges"
+        "edges",
+        "truncated"
       ],
       "type": "object"
     }

@@ -116,7 +116,7 @@ fn history() -> Vec<Records> {
 /// Seal `batches` one by one over `base` and `layers`.
 fn sealed(base: Option<&Base>, mut layers: Vec<Layer>, batches: &[Records]) -> Vec<Layer> {
     for r in batches {
-        let bytes = seal(&view::<Records>(base, &layers, &[]), r);
+        let bytes = seal(&view::<Records>(base, &layers, &[]), r, &oracle::budget()).unwrap();
         layers.push(open_layer(bytes));
     }
     layers
@@ -124,14 +124,14 @@ fn sealed(base: Option<&Base>, mut layers: Vec<Layer>, batches: &[Records]) -> V
 
 /// Fold base + layers + sediment into a fresh base.
 fn folded(base: Option<&Base>, layers: &[Layer], sediment: &[Records]) -> Base {
-    open_base(fold(&view(base, layers, sediment), &[]))
+    open_base(fold(&view(base, layers, sediment), &[], None).unwrap())
 }
 
 /// The view after `history()` split at every kind of boundary.
 fn arrangements(h: &[Records], check: &dyn Fn(&View<'_>, &str)) {
     // Everything in sediment.
     check(&view(None, &[], h), "all sediment");
-    let b0 = open_base(build_base(&h[0], 0));
+    let b0 = open_base(build_base(&h[0], 0, &oracle::budget()).unwrap());
     check(&view(Some(&b0), &[], &h[1..]), "base + sediment");
     let layers = sealed(Some(&b0), Vec::new(), &h[1..]);
     check(&view::<Records>(Some(&b0), &layers, &[]), "base + layers");
@@ -199,7 +199,7 @@ fn folding_at_any_boundary_keeps_the_view() {
         for r in &batches {
             oracle.apply(r);
         }
-        let b0 = open_base(build_base(&batches[0], 0));
+        let b0 = open_base(build_base(&batches[0], 0, &oracle::budget()).unwrap());
         let ctx = format!("seed {seed} sediment");
         assert_matches(&view(Some(&b0), &[], &batches[1..]), &oracle, ids, &ctx);
         for k in 1..batches.len() {
@@ -224,7 +224,7 @@ fn a_depth_mismatch_disables_the_union_shortcut() {
         edges: vec![edge(0, 0, 3, 1)],
         ..Records::default()
     };
-    let base = open_base(build_base(&base_recs, 0));
+    let base = open_base(build_base(&base_recs, 0, &oracle::budget()).unwrap());
     let a = vec![Records {
         edges: vec![edge(1, 0, 2, 5)],
         ..Records::default()
@@ -260,14 +260,18 @@ fn a_depth_mismatch_disables_the_union_shortcut() {
 /// sealed bytes.
 #[test]
 fn sealing_ignores_the_parent_sediment() {
-    let base = open_base(build_base(
-        &Records {
-            nodes: vec![node(1, OpKind::Add), node(2, OpKind::Add)],
-            edges: vec![edge(1, 0, 2, 5), edge(2, 0, 1, 6)],
-            facts: vec![fact(1, 0, b"old"), fact(2, 0, b"keep")],
-        },
-        0,
-    ));
+    let base = open_base(
+        build_base(
+            &Records {
+                nodes: vec![node(1, OpKind::Add), node(2, OpKind::Add)],
+                edges: vec![edge(1, 0, 2, 5), edge(2, 0, 1, 6)],
+                facts: vec![fact(1, 0, b"old"), fact(2, 0, b"keep")],
+            },
+            0,
+            &oracle::budget(),
+        )
+        .unwrap(),
+    );
     // R removes and re-adds node 1 with nothing of its own.
     let r = Records {
         nodes: vec![node(1, OpKind::Remove), node(1, OpKind::Add)],
@@ -284,9 +288,14 @@ fn sealing_ignores_the_parent_sediment() {
         vec![other.clone()],
         vec![other, r.clone()],
     ];
-    let chain_only = seal(&view::<Records>(Some(&base), &[], &[]), &r);
+    let chain_only = seal(
+        &view::<Records>(Some(&base), &[], &[]),
+        &r,
+        &oracle::budget(),
+    )
+    .unwrap();
     for (i, sediment) in sediments.iter().enumerate() {
-        let sealed = seal(&view(Some(&base), &[], sediment), &r);
+        let sealed = seal(&view(Some(&base), &[], sediment), &r, &oracle::budget()).unwrap();
         assert_eq!(
             sealed, chain_only,
             "sediment variant {i} changed the sealed layer"
@@ -296,7 +305,14 @@ fn sealing_ignores_the_parent_sediment() {
     // The review's case: R both in the parent's sediment and sealed. Reopened over the base,
     // node 1 has no old edge (either direction) and no old fact.
     let parent_sediment = vec![r.clone()];
-    let layer = open_layer(seal(&view(Some(&base), &[], &parent_sediment), &r));
+    let layer = open_layer(
+        seal(
+            &view(Some(&base), &[], &parent_sediment),
+            &r,
+            &oracle::budget(),
+        )
+        .unwrap(),
+    );
     let layers = [layer];
     let v = view::<Records>(Some(&base), &layers, &[]);
     let mut oracle = Oracle::default();

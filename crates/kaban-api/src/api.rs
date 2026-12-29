@@ -9,6 +9,7 @@
 pub(crate) mod doctor;
 mod mutate;
 mod query;
+mod query_sql;
 mod remember;
 mod schema;
 
@@ -19,13 +20,12 @@ use crate::types::{
     CatalogStatus, CatalogVerify, CompactReport, ReceiptIdentities, ReindexReport, ReindexTarget,
     WriteReceipt,
 };
-use kaban_codegraph::SnapshotProvider;
 use kaban_core::config::EngineConfig;
 use kaban_core::{
-    Actor, Durability, GraphStore, NodeId, RuleSet, StoreError, WorkspaceId, WriteCtx,
+    Actor, CommitSha, Durability, GraphStore, NodeId, RuleSet, StoreError, WorkspaceId, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 const MAX_PROPS_BYTES: usize = 16 * 1024;
@@ -53,11 +53,22 @@ pub struct ApiConfig {
 /// The catalog maintenance of the store a service writes through (spec 11 T6): the store's
 /// operations the role traits do not carry, wired by the binary ([`KabanApi::with_catalog`]).
 pub trait CatalogMaintenance: Send + Sync {
-    /// Seal, fold and reclaim by the configured policy, then vacuum and checkpoint.
+    /// Seal, fold and reclaim by the configured policy, then vacuum and checkpoint. Retention
+    /// keeps the views of `git_live` (the commits the repository's refs and worktree heads
+    /// name, Q7) and their ancestry; `None` (the refs could not be read) skips it.
     ///
     /// # Errors
     /// Store errors (a unit its budget refuses is a skip, not an error).
-    fn compact(&self) -> Result<CompactReport, StoreError>;
+    fn compact(&self, git_live: Option<&[CommitSha]>) -> Result<CompactReport, StoreError>;
+    /// Whether the store's code was imported from the repository `repo_id` (the id
+    /// `kaban-index` derives); `None` when it holds no code, as a catalog without one does.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn code_repository_is(&self, repo_id: &str) -> Result<Option<bool>, StoreError> {
+        let _ = repo_id;
+        Ok(None)
+    }
     /// Clear what a crashed process left (stale claims, unpublished ranges); a one-line
     /// summary of what it did.
     ///
@@ -89,6 +100,24 @@ pub trait CatalogMaintenance: Send + Sync {
     fn reindex_graph(&self) -> Result<(), StoreError>;
 }
 
+/// Why [`KabanApi::repo_id`] derived no id.
+#[derive(Debug)]
+pub(crate) enum RepoIdError {
+    /// Git, the path gate or a missing key left no id: no code of this repository can resolve.
+    Unknown(String),
+    /// `codegraph.key` exists but fails the private-file checks (its class).
+    KeyRefused(String),
+}
+
+impl std::fmt::Display for RepoIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(why) => write!(f, "the repository is unknown ({why})"),
+            Self::KeyRefused(why) => write!(f, "the codegraph key is refused ({why})"),
+        }
+    }
+}
+
 /// The capability surface: store + denylist policy + keyed-hash signer.
 #[derive(Clone)]
 pub struct KabanApi {
@@ -105,14 +134,6 @@ pub struct KabanApi {
     /// shipped files only until the binary hands over the one it loads at startup
     /// ([`Self::with_registry`]); shared by every clone of the service.
     pub(crate) registry: Arc<OntologyRegistry>,
-    /// `<KABAN_HOME>/codegraph/<repo-id>`, the one directory the code side reads snapshots
-    /// from (stage1-spec G1-F8, G1-S7; stage1-plan CG5.2): set by `kaban serve` together with
-    /// the provider, `None` in every other process (hooks, tests without a code graph).
-    pub(crate) codegraph_dir: Option<PathBuf>,
-    /// The snapshot resolver the engine's adapter (`snapshot.rs`, E2.6) calls with
-    /// `ApiConfig.repo` as the join identity (cg-join-v1 §4, SD-5); `None` means every
-    /// `code_*` call reports `no_snapshot`. Shared by every clone of the service.
-    pub(crate) snapshot_provider: Option<Arc<dyn SnapshotProvider>>,
     /// The per-process head state of the code side (`code/head.rs`, CG7.1): the cached
     /// `HeadInput` (the ancestors of the last seen sha; `rev-parse HEAD` runs every call).
     /// Shared by every clone of the service.
@@ -174,8 +195,6 @@ impl KabanApi {
             git: crate::git::GitRunner::default(),
             enrichers: Vec::new(),
             registry: Arc::new(OntologyRegistry::shipped_default()),
-            codegraph_dir: None,
-            snapshot_provider: None,
             head: Arc::new(crate::code::HeadSource::default()),
             catalog: None,
             durability: Durability::Normal,
@@ -201,16 +220,81 @@ impl KabanApi {
         self.catalog.as_ref()
     }
 
-    /// Compact the catalog (`kaban compact`, PC-7).
+    /// Compact the catalog (`kaban compact`, PC-7). Retention keeps the git-live commits of
+    /// the repository this process runs in ([`crate::GitRunner::live_commits`], Q7), and only
+    /// when the store's code was imported from that repository: its id is derived as
+    /// `kaban-index` derives it, under the key in `keys`. Without a repository, when the store
+    /// holds no code or another repository's, or when the refs cannot be read, retention is
+    /// skipped for the pass and `retention_skipped` says why.
     ///
     /// # Errors
     /// `ApiError::Invalid` when no catalog is wired; store errors.
-    pub fn compact(&self) -> Result<CompactReport, ApiError> {
+    pub fn compact(&self, keys: &Path) -> Result<CompactReport, ApiError> {
         let catalog = self
             .catalog
             .as_ref()
             .ok_or_else(|| ApiError::Invalid("compact needs the store's catalog".into()))?;
-        Ok(catalog.compact()?)
+        let git_live = match self.config.repo_root.as_deref() {
+            None => Err("no git repository".to_owned()),
+            Some(root) => match self.repo_id(root, keys) {
+                Err(why) => Err(why.to_string()),
+                Ok(id) => match catalog.code_repository_is(&id)? {
+                    None => Err("no code imported".to_owned()),
+                    Some(false) => Err("the code was imported from another repository".to_owned()),
+                    Some(true) => self
+                        .git
+                        .live_commits(root)
+                        .map_err(|e| format!("the git refs could not be read ({e})")),
+                },
+            },
+        };
+        let mut report = catalog.compact(git_live.as_deref().ok())?;
+        report.retention_skipped = git_live
+            .err()
+            .map(|why| format!("{why}: retention skipped"));
+        Ok(report)
+    }
+
+    /// The id `kaban-index` keys the repository at `root` by: its canonical git common
+    /// directory, gated as the indexer gates it (a path the policy would mask or reject is not
+    /// a path code is keyed on), under the key `keys/codegraph.key`. The key is read through the
+    /// private-file checks and never created here (`kaban-index` creates it).
+    ///
+    /// # Errors
+    /// [`RepoIdError::Unknown`] when git, the path gate or a missing key leaves no id;
+    /// [`RepoIdError::KeyRefused`] when the key exists but fails the checks.
+    pub(crate) fn repo_id(&self, root: &Path, keys: &Path) -> Result<String, RepoIdError> {
+        use kaban_codegraph::identity;
+        use std::io::Read as _;
+        let unknown = |e: &dyn std::fmt::Display| RepoIdError::Unknown(e.to_string());
+        let common = self
+            .git
+            .run(root, &["rev-parse", "--git-common-dir"])
+            .map_err(|e| unknown(&e))?;
+        let (_, common) = identity::resolve_common_dir(root, &common).map_err(|e| unknown(&e))?;
+        let common = common
+            .to_str()
+            .ok_or_else(|| unknown(&"a non-UTF-8 path"))?;
+        let verdict = self.pol().scan(common);
+        if verdict.rejected || !verdict.hits.is_empty() {
+            return Err(unknown(&"the repository path is refused"));
+        }
+        let mut file = match identity::open_private_file(&keys.join("codegraph.key")) {
+            Ok(file) => file,
+            Err(identity::PrivateFileError::NotFound) => return Err(unknown(&"no codegraph key")),
+            Err(e) => return Err(RepoIdError::KeyRefused(e.to_string())),
+        };
+        let mut bytes = [0u8; 32];
+        let mut rest = [0u8; 1];
+        let read = file
+            .read_exact(&mut bytes)
+            .and_then(|()| file.read(&mut rest));
+        let key = identity::RepoIdKey::new(bytes);
+        bytes.fill(0);
+        match read {
+            Ok(0) => Ok(identity::repo_id(&key, common)),
+            Ok(_) | Err(_) => Err(RepoIdError::KeyRefused("not 32 bytes".to_owned())),
+        }
     }
 
     /// Rebuild the derived indexes `which` names from the canonical rows (`kaban reindex`,
@@ -237,27 +321,23 @@ impl KabanApi {
         })
     }
 
-    /// The same service resolving code-graph snapshots through `provider` over
-    /// `codegraph_dir` (`kaban serve` after it derived `<repo-id>`; tests inject
-    /// `kaban_codegraph::testing::FixedSnapshot`). Nothing is opened here.
-    #[must_use]
-    pub fn with_snapshot_provider(
-        mut self,
-        codegraph_dir: PathBuf,
-        provider: Arc<dyn SnapshotProvider>,
-    ) -> Self {
-        self.codegraph_dir = Some(codegraph_dir);
-        self.snapshot_provider = Some(provider);
-        self
-    }
-
     /// The same service with its code-side head pinned to `commit` (40 lowercase hex, no
-    /// ancestors): `resolve_current` hands the provider this head and never runs git
-    /// (stage1-plan CG7.3: the bench harness over a `FixedSnapshot`; `kaban serve` never pins).
-    /// Set before the service is cloned, like the provider.
+    /// ancestors): `resolve_current` reads this head's code view and never runs git
+    /// (stage1-plan CG7.3: a bench or test with no repository; `kaban serve` never pins).
+    /// Set before the service is cloned.
     #[must_use]
     pub fn with_pinned_head(mut self, commit: &str) -> Self {
         self.head = Arc::new(crate::code::HeadSource::pinned(commit));
+        self
+    }
+
+    /// The same service resolving code only when the store's code was imported from its
+    /// repository: the id `kaban-index` derives under the `codegraph` key in `keys`, checked
+    /// through the catalog (another clone at the same commit has another id). Replaces a
+    /// pinned head; a service without it (a test or bench store) skips the check.
+    #[must_use]
+    pub fn with_code_binding(mut self, keys: &Path) -> Self {
+        self.head = Arc::new(crate::code::HeadSource::bound(keys));
         self
     }
 
@@ -333,16 +413,6 @@ impl KabanApi {
         &self.config.engine
     }
 
-    /// The code-graph snapshot resolver, when `serve` wired one (cg-join-v1 §4).
-    pub fn snapshot_provider(&self) -> Option<&Arc<dyn SnapshotProvider>> {
-        self.snapshot_provider.as_ref()
-    }
-
-    /// `<KABAN_HOME>/codegraph/<repo-id>` of this process, when `serve` derived one.
-    pub fn codegraph_dir(&self) -> Option<&Path> {
-        self.codegraph_dir.as_deref()
-    }
-
     /// Workspace filter for a read: the request's explicit workspace, `None` (no filter) for
     /// the `"*"` selector, otherwise the bound workspace (core-spec S6).
     pub(crate) fn read_workspace(&self, requested: Option<&str>) -> Option<String> {
@@ -397,7 +467,7 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code: failures are the assertion
 
     use super::*;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
 
     #[test]
     fn a_durable_service_commits_every_write_with_a_full_sync() {
@@ -417,7 +487,7 @@ mod tests {
     struct StatusOnly;
 
     impl CatalogMaintenance for StatusOnly {
-        fn compact(&self) -> Result<CompactReport, StoreError> {
+        fn compact(&self, _: Option<&[CommitSha]>) -> Result<CompactReport, StoreError> {
             Ok(CompactReport::default())
         }
         fn recover(&self) -> Result<String, StoreError> {

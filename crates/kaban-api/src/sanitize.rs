@@ -461,7 +461,7 @@ impl KabanApi {
     }
 
     /// [`Self::scan_json`] with the key context of the enclosing object (see [`inner_key`]).
-    fn scan_json_under(
+    pub(crate) fn scan_json_under(
         &self,
         tool: &str,
         field: &str,

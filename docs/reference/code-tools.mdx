@@ -44,8 +44,9 @@ Each candidate row carries `label`, `name`, `path` (`null` for an external node)
 | Field | Tools | Meaning |
 | --- | --- | --- |
 | `target` | all | the selector above |
-| `limit` | the list tools, `code_neighbours` | default 50, max 200; `truncated: true` says more existed. `code_references` counts sites, `code_neighbours` nodes after the start |
+| `limit` | the list tools, `code_neighbours` | default 50, max 1500, a larger limit is refused; `truncated: true` says more existed. `code_references` counts sites, `code_neighbours` nodes after the start |
 | `current_path` | all | the caller's current file, repository-relative; results are ranked by path distance from it (`distance` on every card) |
+| `commit` | all | read the code view of exactly this commit instead of the current head's: a full or abbreviated commit id, or any revision git resolves to one (a tag, `HEAD~1`); never an ancestor's view. `code_context` reads `last_change` at that commit |
 | `include_snippets` | the list tools, `code_neighbours` | include each card's source snippet (`code_definition` and `code_context` always carry it) |
 | `include_external` | `code_implementers` | also list implementers defined outside the repository |
 | `labels` | `code_members` | keep only members with these SCIP kind names, for example `["Method"]` |
@@ -60,7 +61,7 @@ Every response carries these three objects:
 
 | Field | Meaning |
 | --- | --- |
-| `snapshot` | `commit` (40 hex), `exact` (`true` for the HEAD snapshot, `false` for the nearest indexed ancestor), `schema_version`, `policy` (`off` when the content scan was disabled at index time, `current` when the snapshot's policy version is the live one, else `stale`), `isolation` (`namespaces`, `container` or `none`) |
+| `snapshot` | `commit` (40 hex), `exact` (`true` when the snapshot is the requested revision's own: HEAD's, or the explicit `commit`'s; `false` for the nearest indexed ancestor of HEAD), `schema_version`, `policy` (`off` when the content scan was disabled at index time, `current` when the snapshot's policy version is the live one, else `stale`), `isolation` (`namespaces`, `container` or `none`) |
 | `target_note` | present only when the name selector did more than an exact match: `ref` (pass it back as `target.ref`), `label_corrected`, `external` |
 | `coverage` | what the snapshot does not cover, below |
 
@@ -72,7 +73,7 @@ Then, per tool:
 | `code_members`, `code_implementers` | `count`, `results` (cards), `truncated`, `ranking` (`full` or `partial`), `follow_ups` |
 | `code_references` | `count` (sites over every group), `by_enclosing[]` of `{enclosing: card, sites[]: {site: range, path, roles[]}}` grouped by the enclosing symbol (or the file node when a site has none), `truncated`, `follow_ups` |
 | `code_tests_for` | `tests[]` of `{test: card, how: "direct" \| "via" \| "textual", via, matched_by: "reference" \| "naming", heuristic}`: `direct` tests reference the target; `via` tests reference a function that references the target (`via` names that function; at most 50 intermediates); `textual` tests only mention the target's name words in their path or signature and are consulted only when the graph has nothing (`heuristic: true`, may be wrong by construction). Added 2026-10-26 (TESTS-1). `truncated`, `follow_ups` |
-| `code_neighbours` | `nodes[]` (the start first, then by depth and ref), `edges[]` of `{from, type, to}` kept when both ends survive the cut, `truncated` (the limit, or the 200-per-hub and 500-total traversal bounds), `locals_hidden` (edges to document-local symbols left out; 0 with `include_locals`) |
+| `code_neighbours` | `nodes[]` (the start first, then by depth and ref), `edges[]` of `{from, type, to}` kept when both ends survive the cut, `truncated` (the limit, or the 1500-per-hub and 1500-total traversal bounds), `locals_hidden` (edges to document-local symbols left out; 0 with `include_locals`) |
 | `code_context` | `definition`, `callers` and `callees` (up to 3 each over `REFERENCES` edges, `approximate: true` because no call graph is derived), `tests` (up to 3 links), `last_change` (`commit`, `author_date`, `summary` of the last commit touching the file; `null` when git is slow or the file unknown), `follow_ups` |
 
 `follow_ups` is empty in this release. A card (`CodeNode`) carries `kind`, `label`,
@@ -110,11 +111,14 @@ Each failure is a fixed first sentence that never echoes a request value:
 | --- | --- |
 | `no_snapshot` | no code-graph snapshot for this repository and commit; run `kaban-index index` |
 | `snapshot_too_new` | the code-graph snapshot was written by a newer kaban-index; upgrade kaban or re-index |
+| `commit_not_indexed` | no code-graph snapshot of the requested commit; run `kaban-index index` at that commit |
+| `commit_unknown` | git cannot resolve the requested commit in this repository |
 | `selector_invalid` | target must set exactly one of symbol, ref, {label, name} (with an optional path), {path, line} or path |
 | `symbol_invalid` | target.symbol is not a SCIP symbol |
 | `ref_invalid` | target.ref is not a scip:, local: or file: ref |
 | `unknown_symbol` | no node matches the target in the resolved snapshot; then `did_you_mean: [...]` when there are same-named rows of other labels |
 | `ambiguous_symbol` | several nodes match the target; select by ref; then `candidates: [...]` and `candidates_total: <n>` |
+| `out_of_range` | the request exceeds the `<argument>` bound; narrow it (`<argument>` is the fixed bound name, `rows` or `depth`) |
 
 ## The `kaban://code-index` resource
 

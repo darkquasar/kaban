@@ -1,0 +1,210 @@
+---
+title: "Query memory with SQL and patterns"
+description: "Read the memory and code views with one read-only SQL statement, walk the graph with GRAPH_TABLE patterns, and know what each refusal means."
+---
+
+The `query` tool (CLI `kaban query`) runs one read-only SQL statement against one
+view: `main`, the memory view (the default), or `code@<commit>`, the code graph of
+one indexed commit. The `schema_describe` tool lists the names readable at `main`.
+To find code-view names such as `code_symbol_names`, query `model()` at the
+selected `code@<commit>` view. Inside the SQL, a `GRAPH_TABLE` clause holds
+a graph pattern written in a subset of openCypher; it is rewritten to plain SQL
+over the same views before the statement runs.
+
+```mermaid
+flowchart LR
+  S[SQL statement] --> R[GRAPH_TABLE rewrite]
+  R --> G[Read guard]
+  G --> V[Public views and table functions]
+  V --> O[Rows, truncated flag]
+```
+
+## The SQL surface
+
+Each label is a view (`Fact`, `Entity`, ...) with its declared columns; `nodes`
+and `edges` hold the core fields of every node and edge. A statement reads only
+these names and the table functions below; anything else is refused.
+
+```sql
+-- A label view, joined to the core fields of its nodes.
+SELECT e.*, n.summary, n.status FROM Entity e JOIN nodes n ON n.id = e.id;
+
+-- What a node reaches in two hops along two relations: rels is one
+-- comma-separated text, cap bounds the distinct nodes reached.
+SELECT id, depth FROM expand(?1, 'RELATES_TO,MENTIONS', 2, 100)
+WHERE kind = 'node';
+
+-- The top five search hits.
+SELECT id, score FROM search('harbor', 5);
+
+-- Every name, column and table function argument the view publishes.
+SELECT * FROM model();
+```
+
+`expand(src, rels, max_depth, cap[, dir])` follows outgoing edges unless `dir` is
+`in` or `both`; the other traversals (`degree`, `common_neighbours`, ...) require
+their direction. `model()` gives each function's arguments in call order and what
+it returns.
+
+A result carries `truncated`. It is set when the final row cap (default 50, at most
+1500) cut the rows, when `search` met its `k`, or when a ranking or traversal
+reached its `cap`. A truncated result is a correct prefix, never a full answer.
+
+### Parameters
+
+Placeholders are numbered: `?1`, `?2`, ... in SQL, given in order with
+`--param` (JSON values such as `3`, `"text"`, `null`). Inside a pattern write
+`$1`, `$2`, ...; each becomes the SQL placeholder with the same number, so `$1` in
+a pattern and `?1` outside it read the same value. Inside a pattern, named
+parameters (`$who`) and `$0` are refused.
+
+## Patterns
+
+A pattern is a `GRAPH_TABLE` clause in the `FROM` list. It names the graph
+`kaban`, holds one or more Cypher clauses, and ends with `COLUMNS (...)`, the items
+it returns, each with an alias:
+
+```sql
+SELECT x, n FROM GRAPH_TABLE(kaban
+  MATCH (a:Entity)-[:RELATES_TO]->(b)
+  WHERE a.summary = $1
+  COLUMNS (b.summary AS x, degree(b, 'RELATES_TO', 'in') AS n)
+) ORDER BY x;
+```
+
+What a pattern accepts:
+
+- **Nodes.** `(a)`, `(a:Label)` (one label), property maps `(a {summary: 'log'})`
+  and inline `WHERE`. A label reads its view; core fields (`summary`, `status`,
+  ...) come from `nodes`.
+- **One-step edges.** `-[r:R]->`, `<-[:R]-`, `-[:R|S]-` and untyped `-->`.
+  Direction is the stored direction: `(a)-[:R]->(b)` matches an edge stored from
+  `a` to `b`, `<-` swaps the ends, and an undirected hop matches either.
+- **Variable length.** `-[:R*m..n]->` with `1 <= m <= n <= 255`, in any direction,
+  undirected included. The upper bound is required.
+- **`shortestPath((a)-[:R*..n]->(b))`** without a path variable.
+- **Shaping.** Several `MATCH` clauses, `OPTIONAL MATCH`, `WITH` (with `WHERE`),
+  `ORDER BY`, `SKIP` and `LIMIT` (an integer or a parameter, never negative),
+  and the aggregates `count` (also `count(DISTINCT x)`), `sum`, `avg`, `min`,
+  `max` and `collect`. Items without an aggregate group the rows.
+- **Composition.** `UNION` and `UNION ALL` (earlier arms end in `RETURN`, the last
+  in `COLUMNS`), `EXISTS { MATCH ... }` and `exists(pattern)` as conditions, and
+  `CASE`, simple or searched.
+- **Graph functions** as values (see below).
+
+```sql
+SELECT x FROM GRAPH_TABLE(kaban
+  MATCH (a:Entity) RETURN a.summary AS x
+  UNION
+  MATCH (a:Fact) WHERE EXISTS { MATCH (a)-[:MENTIONS]->() } COLUMNS (a.summary AS x)
+);
+```
+
+### Variable-length hops (GRA-08)
+
+A variable-length hop reads one `expand` stream from its start node and gives one
+row per stream row: each node reached at depths `m` to `n`, once, at the depth it
+was first reached, and each edge met, once. Naming the relationship,
+`-[r:R*1..3]->`, gives the same rows and makes the stream's fields readable as
+`r.kind` (`node` or `edge`), `r.depth`, `r.from_id`, `r.rel` and the far node's id.
+On a node row the far node is the reached node. An edge row binds the far node to
+the edge's stored head (`dst`) in every direction, so on an incoming or undirected
+hop it can be the node the hop came from.
+
+This differs from openCypher, which returns one row per path with no edge used
+twice. The conformance scenarios filtered out are the ones that depend on that:
+
+- relationship uniqueness along a variable-length path (edge isomorphism);
+- counting routes, where several paths to one node give several rows;
+- unbounded `[*]`, `[*m..]` and zero-length `[*0..n]` hops, which are refused.
+
+### shortestPath
+
+`shortestPath` gives one row for each start and end pair joined by at least one
+route of `1..n` hops. With several shortest routes the end node still appears once;
+which route was taken is not observable. A node is never paired with itself, even
+through a cycle back to the start: a cycle is not a match. This differs from the
+SQL function, where `shortest_path(a, a, ...)` answers a zero-length path.
+
+### Traversal caps
+
+Every traversal a pattern lowers runs with cap 1500, which counts distinct reached
+nodes only. The edge rows of a hop are not counted, so on a dense graph one hop can
+return many more than 1500 rows. When the cap cuts a traversal,
+the statement is refused with `QueryLimit { limit: "cap", value: 1500 }`
+rather than read as complete; exactly 1500 reached nodes is a complete answer. This
+is separate from the final row cap, which only truncates the rows returned.
+
+One false refusal is accepted: in a statement that holds a pattern, a traversal
+written in plain SQL with cap exactly 1500 that the cap cuts is refused the same
+way, although outside a pattern it would only report `truncated`. Use another cap
+there.
+
+### Graph functions in patterns
+
+The functions take their SQL arguments in `model()` order, and a node variable
+stands for its id. The argument count is checked by name.
+
+- One-value functions (`degree`, `reachable`, `jaccard`, `adamic_adar`,
+  `clustering`, `triangle_count`) are values:
+  `degree(a, 'RELATES_TO', 'out')`.
+- Ranked functions take the node first, then their own arguments, and give that
+  node's value: `pagerank(a, rels, cap)`, `ppr(a, seeds, rels, cap)`,
+  `wcc(a, rels, cap)` (its component). A node the ranking does not hold gives NULL.
+- Multi-row functions (`expand`, `closure`, `reverse_closure`,
+  `time_window_expand`, `shortest_path`, `weighted_shortest_path`, `meet`,
+  `common_neighbours`, `topo_order`, `search`) are read only as
+  `x IN fn(...)`. For the `expand` family only node rows count, so an edge row
+  never makes its start node a member.
+
+An outer SQL `WITH` table named like a function does not replace the function
+inside a pattern.
+
+### Results
+
+- `collect(x)` returns a JSON array as text and skips nulls; a group with none
+  gives `[]`.
+- `sum` of no values is `0`.
+- `ORDER BY` puts nulls last when ascending and first when descending.
+- `UNION DISTINCT` is `UNION`. One statement uses either `UNION` or `UNION ALL`,
+  never both.
+- In a simple `CASE`, `WHEN 1, 2 THEN x` matches either value.
+
+## Refusals
+
+A refusal names the construct (`QueryRefused { construct, reason }`); a limit names
+the limit (`QueryLimit { limit, value }`). The same words inside strings, comments
+and quoted names are ordinary text. A pattern is never run with an unsupported
+part dropped.
+
+| Construct | Refused as |
+| --- | --- |
+| Writes: `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`, `FOREACH` | the clause name |
+| `CALL` procedures and subqueries, `LOAD CSV`, schema commands (`CREATE INDEX`, `DROP`) | the clause name |
+| `MATCH (a), (b)` | `multi-pattern MATCH` (write two `MATCH` clauses) |
+| Path variables `p = ...`, so `nodes(p)`, `relationships(p)`, `length(p)` | `path binding` |
+| `allShortestPaths` | `allShortestPaths` |
+| Path modes `TRAIL`, `ACYCLIC`, `SIMPLE`, `WALK` | the mode |
+| `[*]`, `[*m..]`; `[*0..n]` | `unbounded [*]`; `zero-length relationship` |
+| `NOT EXISTS {...}`, `NOT (a)-->()`, `NOT exists(...)` | `negated pattern predicate` |
+| List comprehensions, `reduce` | `list comprehension`, `reduce` |
+| Temporal and spatial functions, other unknown functions | the function name |
+| Betweenness, Louvain, k-core, articulation points, label propagation, path enumeration | the function name |
+| A function with the wrong argument count | the function name |
+| `$name`, `$0` | `named parameter`, `parameter $0` |
+| More than one label on a node | `multiple labels` |
+| A per-commit relationship at `main` | the relationship name |
+| Bracket depth, token count, memory | `pattern_depth`, `pattern_tokens`, `memory_bytes` |
+
+Some forms openCypher answers are refused here for now, each by name:
+
+- a leading `OPTIONAL MATCH`, and `OPTIONAL MATCH` of a variable already bound
+  (`OPTIONAL MATCH`);
+- `UNION` arms with the same columns in a different order (`UNION`);
+- `UNION` mixed with `UNION ALL` (`UNION`);
+- an outer relationship variable used again inside `EXISTS` (the variable);
+- `WITH a AS x, a AS X`, names that differ only in case (`WITH`);
+- `EXISTS { MATCH ... RETURN ... }`, a full subquery (`RETURN`); write
+  `EXISTS { MATCH ... }`;
+- `exists(pattern)` inside `CASE WHEN` (`pattern syntax`); write
+  `EXISTS { MATCH pattern }` there.

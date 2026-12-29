@@ -115,6 +115,9 @@ pub struct Recall {
     pub judged_min_queries: u32,
     /// BM25F column weights by column name.
     pub column_weights: BTreeMap<String, f64>,
+    /// The most distinct nodes one expansion statement of a recall hop reaches (QRY-09; shipped
+    /// and ceiling 1500): past it the lowest row ids are kept and the recall is `truncated`.
+    pub expand_cap: u32,
 }
 
 impl Default for Recall {
@@ -129,6 +132,7 @@ impl Default for Recall {
                 ("tags".to_owned(), 1.0),
                 ("ident_terms".to_owned(), 2.0),
             ]),
+            expand_cap: 1500,
         }
     }
 }
@@ -396,6 +400,8 @@ pub struct CatalogCfg {
     pub maintenance_memory_mib: u64,
     /// Deadline of one maintenance unit of work, in ms.
     pub maintenance_deadline_ms: u64,
+    /// Deadline of one code import (`kaban-index index --db`), in ms.
+    pub code_import_deadline_ms: u64,
     /// Live views besides `main` that compaction keeps, newest by last use (amendment 3.2):
     /// the older ones are marked `needs_reimport` and their extents retire.
     pub view_retention: u32,
@@ -413,6 +419,9 @@ impl Default for CatalogCfg {
             maintenance_memory_mib: default_maintenance_memory_mib(physical_memory_mib()),
             // 7.6 (2026-11-18): fold of 5M edges, VmHWM 1,605,864 KiB, ran 9.9 s (debug build)
             maintenance_deadline_ms: 30_000,
+            // owner decision 2026-12-28: the base import of a commit of kaban itself ran past
+            // 30 s; five minutes holds a repository of that size with room to spare
+            code_import_deadline_ms: 300_000,
             // amendment 3.2: the retention count of views besides `main`
             view_retention: 200,
         }
@@ -506,6 +515,10 @@ impl CatalogCfg {
                 "catalog.maintenance_deadline_ms",
                 self.maintenance_deadline_ms < MIN_MAINTENANCE_DEADLINE_MS,
             ),
+            (
+                "catalog.code_import_deadline_ms",
+                self.code_import_deadline_ms < MIN_MAINTENANCE_DEADLINE_MS,
+            ),
             ("catalog.view_retention", self.view_retention == 0),
         ];
         match refused.into_iter().find(|(_, out_of_range)| *out_of_range) {
@@ -545,6 +558,118 @@ pub struct EngineConfig {
     pub bench: Bench,
     /// `[catalog]`
     pub catalog: CatalogCfg,
+    /// `[query]`
+    pub query: QueryCfg,
+    /// `[traverse]`
+    pub traverse: Traverse,
+}
+
+/// `[traverse]`: the row bounds of `traverse` (QRY-09, GRA-04). `limit` counts returned nodes,
+/// the starts among them; a request above a maximum, or of depth 0, is refused naming the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Traverse {
+    /// The node limit of a request that names none, at most 50 (QRY-09) and `max_limit`.
+    pub default_limit: u32,
+    /// The largest node limit a request may name, at most 1500 (QRY-09).
+    pub max_limit: u32,
+    /// The largest depth a request may name, at most 4.
+    pub max_depth: u8,
+}
+
+impl Default for Traverse {
+    fn default() -> Self {
+        // owner decision 4 of 5 (QRY-09): 50 by default, 1500 at most
+        Self {
+            default_limit: 50,
+            max_limit: 1500,
+            max_depth: 4,
+        }
+    }
+}
+
+impl Traverse {
+    /// Refuse a maximum above its ceiling or a default outside `1..=50` or above `max_limit`,
+    /// naming its key.
+    ///
+    /// # Errors
+    /// [`ConfigError::Range`] with the key's dotted path (the first refused key).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let ceiling = Self::default();
+        let refused = [
+            (
+                "traverse.max_limit",
+                self.max_limit == 0 || self.max_limit > ceiling.max_limit,
+            ),
+            (
+                "traverse.max_depth",
+                self.max_depth == 0 || self.max_depth > ceiling.max_depth,
+            ),
+            (
+                "traverse.default_limit",
+                self.default_limit == 0
+                    || self.default_limit > ceiling.default_limit
+                    || self.default_limit > self.max_limit,
+            ),
+        ];
+        match refused.into_iter().find(|(_, refused)| *refused) {
+            Some((path, _)) => Err(ConfigError::Range {
+                path: path.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `[query]`: the time and memory of one query statement (QRY-10). An ordinary request gets
+/// `time_ms` and `memory_mib`; a request that opts in to long-running mode gets the ceilings
+/// `long_time_ms` and `long_memory_mib`, which a project may raise. Rows are not configurable:
+/// 50 by default, 1500 at most per request (QRY-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct QueryCfg {
+    /// Time of an ordinary statement, in milliseconds.
+    pub time_ms: u64,
+    /// Memory of an ordinary statement, in MiB.
+    pub memory_mib: u64,
+    /// Time of a long-running statement, in milliseconds.
+    pub long_time_ms: u64,
+    /// Memory of a long-running statement, in MiB.
+    pub long_memory_mib: u64,
+}
+
+impl Default for QueryCfg {
+    fn default() -> Self {
+        // owner decision 2026-11-21 (QRY-10)
+        Self {
+            time_ms: 2_000,
+            memory_mib: 64,
+            long_time_ms: 30_000,
+            long_memory_mib: 256,
+        }
+    }
+}
+
+impl QueryCfg {
+    /// Refuse a zero value or a long-running ceiling below its ordinary value, naming its key.
+    ///
+    /// # Errors
+    /// [`ConfigError::Range`] with the key's dotted path (the first refused key).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let refused = [
+            ("query.time_ms", self.time_ms == 0),
+            ("query.memory_mib", self.memory_mib == 0),
+            ("query.long_time_ms", self.long_time_ms < self.time_ms),
+            (
+                "query.long_memory_mib",
+                self.long_memory_mib < self.memory_mib,
+            ),
+        ];
+        match refused.into_iter().find(|(_, out_of_range)| *out_of_range) {
+            Some((path, _)) => Err(ConfigError::Range { path: path.into() }),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Why a configuration file failed to load. Content-free: an I/O class, a field path.
@@ -642,7 +767,14 @@ fn parse(text: &str) -> Result<EngineConfig, ConfigError> {
         });
     }
     cfg.recall.effective_rrf_k()?;
+    if cfg.recall.expand_cap == 0 || cfg.recall.expand_cap > Recall::default().expand_cap {
+        return Err(ConfigError::Range {
+            path: "recall.expand_cap".into(),
+        });
+    }
     cfg.catalog.validate()?;
+    cfg.query.validate()?;
+    cfg.traverse.validate()?;
     let flat = flatten(&cfg);
     for budget in BUDGETS {
         if flat.get(budget).is_some_and(|v| v.as_u64() == Some(0)) {
@@ -808,6 +940,41 @@ mod catalog_tests {
     }
 
     #[test]
+    fn a_query_value_out_of_range_is_refused_naming_its_key() {
+        for (yaml, key) in [
+            ("{time_ms: 0}", "query.time_ms"),
+            ("{memory_mib: 0}", "query.memory_mib"),
+            ("{long_time_ms: 1999}", "query.long_time_ms"),
+            ("{memory_mib: 300}", "query.long_memory_mib"),
+        ] {
+            let refused = parse(&format!("query: {yaml}\n"));
+            assert_eq!(
+                refused,
+                Err(ConfigError::Range { path: key.into() }),
+                "{yaml}"
+            );
+        }
+        let raised = parse("query: {long_time_ms: 60000, long_memory_mib: 1024}\n").unwrap();
+        assert_eq!(raised.query.long_memory_mib, 1024);
+        assert_eq!(raised.query.time_ms, 2000);
+    }
+
+    #[test]
+    fn a_traverse_default_above_50_or_the_maximum_is_refused() {
+        for yaml in ["{default_limit: 51}", "{max_limit: 40, default_limit: 45}"] {
+            assert_eq!(
+                parse(&format!("traverse: {yaml}\n")),
+                Err(ConfigError::Range {
+                    path: "traverse.default_limit".into()
+                }),
+                "{yaml}"
+            );
+        }
+        let lower = parse("traverse: {max_limit: 40, default_limit: 40}\n").unwrap();
+        assert_eq!(lower.traverse.default_limit, 40);
+    }
+
+    #[test]
     fn a_catalog_value_out_of_range_is_refused_naming_its_key() {
         let mut cases = vec![
             ("seal_ops: {text: 0}", "catalog.seal_ops.text"),
@@ -831,6 +998,10 @@ mod catalog_tests {
             (
                 "maintenance_deadline_ms: 0",
                 "catalog.maintenance_deadline_ms",
+            ),
+            (
+                "code_import_deadline_ms: 99",
+                "catalog.code_import_deadline_ms",
             ),
             (
                 "maintenance_deadline_ms: 99",

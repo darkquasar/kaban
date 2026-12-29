@@ -74,6 +74,9 @@ pub struct ResultConstraint {
     /// The right-hand value, when SQLite knows it at plan time (a literal); `None` when it comes
     /// from an outer loop or a parameter.
     pub value: Option<Value>,
+    /// Whether the comparison uses the `BINARY` collation (byte equality): only then may a
+    /// function answer it by comparing bytes.
+    pub binary: bool,
 }
 
 /// A constraint the chosen plan consumes, with its value, as the scan receives it.

@@ -6,6 +6,22 @@ use crate::lifecycle::{Lifecycle, StoreScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A SQL scalar used in rollup keys and results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum SqlValue {
+    /// SQL NULL.
+    Null,
+    /// Signed 64-bit integer.
+    Integer(i64),
+    /// Binary64 real.
+    Real(f64),
+    /// UTF-8 text, including text timestamps.
+    Text(String),
+    /// Arbitrary bytes.
+    Blob(Vec<u8>),
+}
+
 /// Input for creating a node. Every string has already passed the denylist gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NewNode {
@@ -341,6 +357,18 @@ pub struct TypeDef {
 /// `canon.rs`), `None` where the kind declares none.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TypeDeclaration {
+    /// Relationship edges live in a commit graph, without a SQL row view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub per_commit: bool,
+    /// Typed columns projected from this label's properties.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<crate::ontology::ColumnDecl>,
+    /// Named aggregates over active rows of the label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rollups: Vec<crate::ontology::RollupDecl>,
+    /// Extra property paths searchable through the text index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fts_fields: Vec<String>,
     /// The `rules` block (EN-F4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Value>,
@@ -368,6 +396,10 @@ impl TypeDeclaration {
             serde_json::from_str(&crate::canon::canonical_json(&value)).ok()
         }
         Self {
+            columns: kind.columns.clone(),
+            per_commit: false,
+            rollups: kind.rollups.clone(),
+            fts_fields: kind.fts_fields.clone(),
             rules: kind.rules.as_ref().and_then(canon),
             rank: kind.rank.as_ref().and_then(canon),
             column_weights: kind.column_weights.as_ref().and_then(canon),
@@ -454,7 +486,9 @@ pub struct RecallQuery {
     pub tags: Vec<String>,
     /// Restrict to this workspace.
     pub workspace_id: Option<String>,
-    /// Max results (0 = default 10, capped at 100).
+    /// Max results (0 = default 10). Above 1500 the recall is refused naming `limit`
+    /// (QRY-09); at most the 300 best-ranked candidates are materialized, so a larger limit
+    /// returns at most 300 and reports the cut as `truncated`.
     pub limit: usize,
     /// Graph expansion hops (capped at 2).
     pub hops: u8,
@@ -488,16 +522,6 @@ pub enum WorkspaceFilter {
     Only(String),
     /// Every workspace (the explicit `"*"` selector).
     All,
-}
-
-impl WorkspaceFilter {
-    /// The workspace name to filter on, `None` for every workspace.
-    pub fn as_option(&self) -> Option<&str> {
-        match self {
-            Self::Only(ws) => Some(ws),
-            Self::All => None,
-        }
-    }
 }
 
 impl From<Option<String>> for WorkspaceFilter {
@@ -657,15 +681,16 @@ pub struct TraverseQuery {
     /// Which edges to follow (default both).
     #[serde(default)]
     pub direction: TraverseDirection,
-    /// Depth 1..4.
+    /// Hops from the starts, `1..=[traverse] max_depth` (the caller refuses others).
     pub max_depth: u8,
     /// Keep only these node kinds (empty = any; EN-F46 `kinds`). The store refuses an entry
     /// the loaded ontology does not declare (`UnknownKind`) instead of matching nothing.
     pub node_kinds: Vec<String>,
-    /// EN-F46: the edge-level filter, appended to every neighbour query before the hub cut.
+    /// EN-F46: the edge-level filter, applied to every hop before the node limit cuts.
     #[serde(default)]
     pub edge_filter: Option<EdgeFilter>,
-    /// Max nodes (0 = default 100, capped at 500).
+    /// The most nodes returned, the starts among them (`1..=[traverse] max_limit`; the caller
+    /// refuses others, QRY-09).
     pub limit: usize,
     /// Restrict to this workspace (`None` = any); start ids outside it are not found and
     /// neighbours outside it are not returned (core-spec S6).
@@ -674,7 +699,7 @@ pub struct TraverseQuery {
 }
 
 impl Default for TraverseQuery {
-    /// No start, depth 1, both directions, the store's default limit (`0` = 100), no filter.
+    /// No start, depth 1, both directions, the default limit (50), no filter.
     fn default() -> Self {
         Self {
             start_ids: Vec::new(),
@@ -683,7 +708,7 @@ impl Default for TraverseQuery {
             max_depth: 1,
             node_kinds: Vec::new(),
             edge_filter: None,
-            limit: 0,
+            limit: 50,
             workspace_id: None,
         }
     }
@@ -692,10 +717,12 @@ impl Default for TraverseQuery {
 /// Result of a traversal: active nodes and the edges among them.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraverseResult {
-    /// Nodes reached (start nodes are kept regardless of status).
+    /// Nodes reached, in (depth, row id) order, the starts first.
     pub nodes: Vec<Node>,
-    /// Edges whose endpoints are both in `nodes`.
+    /// Edges whose endpoints are both in `nodes`, by edge id.
     pub edges: Vec<Edge>,
+    /// The node limit left reached nodes out (QRY-09).
+    pub truncated: bool,
 }
 
 /// What `forget` left behind.
@@ -773,6 +800,11 @@ pub struct WriteBatch {
     /// does not opt in keeps today's bytes; the ingest pipeline opts in with `Owned`.
     #[serde(default)]
     pub edge_diff: EdgeDiff,
+    /// One commit's code graph (spec 11 T16, COD-01): its `Symbol`, `CodeFile` and `CodeLocal`
+    /// rows are upserted by stable key and its layer is published as `code@<commit>` in the
+    /// batch's own commit, after the ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_layer: Option<CodeLayerInput>,
 }
 
 impl WriteBatch {
@@ -785,8 +817,352 @@ impl WriteBatch {
             artifacts: Vec::new(),
             gazetteer_claim_sets: Vec::new(),
             edge_diff: EdgeDiff::None,
+            code_layer: None,
         }
     }
+}
+
+/// The seven code relations (spec 11 T16, PC-13): the code graph's edges, each declared
+/// `per_commit` in the shipped `code` ontology, so they exist only at a `code@` view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CodeRel {
+    /// Enclosing symbol to member (descriptor grammar).
+    Contains,
+    /// Symbol to the file of its definition.
+    DefinedIn,
+    /// Implementation to interface (non-members).
+    Implements,
+    /// Member to interface member.
+    ImplementsMember,
+    /// Enclosing symbol or file to referenced symbol; the weight is the site count.
+    References,
+    /// Symbol to test function, or file to test file.
+    TestedBy,
+    /// Symbol to its type definition.
+    TypeOf,
+}
+
+impl CodeRel {
+    /// Every relation, in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::Contains,
+        Self::DefinedIn,
+        Self::Implements,
+        Self::ImplementsMember,
+        Self::References,
+        Self::TestedBy,
+        Self::TypeOf,
+    ];
+
+    /// The declared name in the `code` ontology.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contains => "CONTAINS",
+            Self::DefinedIn => "DEFINED_IN",
+            Self::Implements => "IMPLEMENTS",
+            Self::ImplementsMember => "IMPLEMENTS_MEMBER",
+            Self::References => "REFERENCES",
+            Self::TestedBy => "TESTED_BY",
+            Self::TypeOf => "TYPE_OF",
+        }
+    }
+
+    /// The stored (namespace-qualified) relation name that statements and rows use.
+    #[must_use]
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Contains => "code:CONTAINS",
+            Self::DefinedIn => "code:DEFINED_IN",
+            Self::Implements => "code:IMPLEMENTS",
+            Self::ImplementsMember => "code:IMPLEMENTS_MEMBER",
+            Self::References => "code:REFERENCES",
+            Self::TestedBy => "code:TESTED_BY",
+            Self::TypeOf => "code:TYPE_OF",
+        }
+    }
+}
+
+/// The kind of a code node's row (spec 11 T16, PC-12): each is keyed by its own stable key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeKind {
+    /// A global symbol, keyed by its normalised symbol key.
+    Symbol,
+    /// A file, keyed by its repository path.
+    File,
+    /// A document-local symbol, keyed by its file and definition position.
+    Local,
+}
+
+impl CodeKind {
+    /// The short kind name (`symbol`, `file`, `local`), as serialised.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::File => "file",
+            Self::Local => "local",
+        }
+    }
+
+    /// The stored kind name of the row.
+    #[must_use]
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Symbol => "code:Symbol",
+            Self::File => "code:CodeFile",
+            Self::Local => "code:CodeLocal",
+        }
+    }
+}
+
+/// The closed code-node `label` vocabulary (stage1-spec §6.1 `label`, G1-S2): every
+/// `SymbolInformation.Kind` name of the pinned `scip.proto` 0.10.0, in declaration order. `File`
+/// (a file's label) is one of them. `kaban-api` never links `scip`, so the list is pinned
+/// here and `kaban-index/tests/labels.rs` asserts it against `Kind::enum_descriptor()`.
+pub const SCIP_KIND_NAMES: &[&str] = &[
+    "UnspecifiedKind",
+    "AbstractMethod",
+    "Accessor",
+    "Array",
+    "Assertion",
+    "AssociatedType",
+    "Attribute",
+    "Axiom",
+    "Boolean",
+    "Class",
+    "Concept",
+    "Constant",
+    "Constructor",
+    "Contract",
+    "DataFamily",
+    "Delegate",
+    "Enum",
+    "EnumMember",
+    "Error",
+    "Event",
+    "Extension",
+    "Fact",
+    "Field",
+    "File",
+    "Function",
+    "Getter",
+    "Grammar",
+    "Instance",
+    "Interface",
+    "Key",
+    "Lang",
+    "Lemma",
+    "Library",
+    "Macro",
+    "Method",
+    "MethodAlias",
+    "MethodReceiver",
+    "MethodSpecification",
+    "Message",
+    "Mixin",
+    "Modifier",
+    "Module",
+    "Namespace",
+    "Null",
+    "Number",
+    "Object",
+    "Operator",
+    "Package",
+    "PackageObject",
+    "Parameter",
+    "ParameterLabel",
+    "Pattern",
+    "Predicate",
+    "Property",
+    "Protocol",
+    "ProtocolMethod",
+    "PureVirtualMethod",
+    "Quasiquoter",
+    "SelfParameter",
+    "Setter",
+    "Signature",
+    "SingletonClass",
+    "SingletonMethod",
+    "StaticDataMember",
+    "StaticEvent",
+    "StaticField",
+    "StaticMethod",
+    "StaticProperty",
+    "StaticVariable",
+    "String",
+    "Struct",
+    "Subscript",
+    "Tactic",
+    "Theorem",
+    "ThisParameter",
+    "Trait",
+    "TraitMethod",
+    "Type",
+    "TypeAlias",
+    "TypeClass",
+    "TypeClassMethod",
+    "TypeFamily",
+    "TypeParameter",
+    "Union",
+    "Value",
+    "Variable",
+];
+
+/// The SCIP occurrence role bit for a definition (`SymbolRole.Definition`); a site with this
+/// bit set is not a reference (`REFERENCES`).
+pub const ROLE_DEFINITION: u32 = 1;
+
+/// The standard SCIP `SymbolRole.Test` occurrence bit. A test-only site need not have
+/// its own definition or test enclosing symbol; test exclusion also checks this bit.
+pub const ROLE_TEST: u32 = 32;
+
+/// A source range: 0-based lines and columns, end exclusive (SCIP coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CodeRange {
+    /// Start line.
+    pub sl: u32,
+    /// Start column.
+    pub sc: u32,
+    /// End line.
+    pub el: u32,
+    /// End column.
+    pub ec: u32,
+}
+
+/// One occurrence of a code node at a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeOccurrence {
+    /// The stable key of the file it occurs in.
+    pub file: String,
+    /// The site.
+    pub range: CodeRange,
+    /// SCIP `SymbolRole` bits.
+    pub roles: u32,
+    /// The stable key of the enclosing node, `None` when attributed to the file.
+    pub enclosing: Option<String>,
+}
+
+/// One node of a commit's code graph: its row (upserted by `kind` and `key`) and its facts at
+/// the commit. An external symbol has no file and no ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeNode {
+    /// The stable key: the normalised symbol key, the repository path, or `path:line:col` of a
+    /// local's definition.
+    pub key: String,
+    /// The row's kind.
+    pub kind: CodeKind,
+    /// The last descriptor's identifier, or the file name.
+    pub name: String,
+    /// SCIP `SymbolInformation.Kind` name, or `File`.
+    pub label: String,
+    /// The repository path of the defining file.
+    pub path: Option<String>,
+    /// Signature text, gated.
+    pub signature: Option<String>,
+    /// Documentation text, gated.
+    pub doc: Option<String>,
+    /// Defined outside the repository.
+    pub external: bool,
+    /// The stable key of the defining file.
+    pub file: Option<String>,
+    /// Definition range.
+    pub def: Option<CodeRange>,
+    /// Enclosing range.
+    pub enclosing: Option<CodeRange>,
+    /// SCIP `SymbolRole` bits of the definition occurrence (0 without one).
+    pub roles: u32,
+    /// Every occurrence, in file and position order.
+    pub occurrences: Vec<CodeOccurrence>,
+    /// Bounded, scanned source text of the definition.
+    pub snippet: Option<String>,
+    /// The raw SCIP symbol (a file has none).
+    pub raw: Option<String>,
+    /// The file's language (files only).
+    pub language: Option<String>,
+    /// Defined in a test file, or a test item (`committed_tests`).
+    pub is_test: bool,
+}
+
+/// One edge of a commit's code graph, between the stable keys of two of its nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeEdge {
+    /// Source node key.
+    pub src: String,
+    /// The relation.
+    pub rel: CodeRel,
+    /// Destination node key.
+    pub dst: String,
+    /// Site count for `REFERENCES`, 1 otherwise.
+    pub weight: u32,
+}
+
+/// A commit id on the wire: its 40 hex characters, validated on the way in.
+mod commit_text {
+    use crate::CommitSha;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(c: &CommitSha, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(c)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<CommitSha, D::Error> {
+        let text = String::deserialize(d)?;
+        CommitSha::parse(&text).ok_or_else(|| D::Error::custom("invalid commit id"))
+    }
+
+    pub(super) mod option {
+        use crate::CommitSha;
+        use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+        #[expect(clippy::ref_option, reason = "the signature serde's `with` calls")]
+        pub(in super::super) fn serialize<S: Serializer>(
+            c: &Option<CommitSha>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match c {
+                Some(c) => s.collect_str(c),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub(in super::super) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<CommitSha>, D::Error> {
+            Option::<String>::deserialize(d)?
+                .map(|t| CommitSha::parse(&t).ok_or_else(|| D::Error::custom("invalid commit id")))
+                .transpose()
+        }
+    }
+}
+
+/// One commit's code graph, complete (spec 11 T16): every node present at `commit` and every
+/// edge between them. The store diffs it against `parent`'s view, so a node, edge or fact the
+/// parent holds and this input does not is removed at `commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeLayerInput {
+    /// The identity of the indexed repository: a project indexes one repository, and the
+    /// store refuses an input from another.
+    pub repo: String,
+    /// The indexed commit.
+    #[serde(with = "commit_text")]
+    pub commit: crate::CommitSha,
+    /// The parent commit whose view the layer goes over (`None`, or one not imported: a base).
+    #[serde(with = "commit_text::option")]
+    pub parent: Option<crate::CommitSha>,
+    /// The commit time in epoch milliseconds (code edges carry no time: a layered and a
+    /// standalone view of the commit agree).
+    pub committed_at_ms: i64,
+    /// The nodes present at `commit`.
+    pub nodes: Vec<CodeNode>,
+    /// The edges present at `commit`.
+    pub edges: Vec<CodeEdge>,
+    /// The view's meta (`(key, value)`, sorted by key): the producer's policy, coverage and
+    /// counts, read back at `code@<commit>` beside the store's import report.
+    #[serde(default)]
+    pub meta: Vec<(String, String)>,
 }
 
 /// The end-of-batch edge diff rule (engine-spec EN-E4; docs-ingest-spec D5 [A-3]; OWN-83
@@ -918,7 +1294,8 @@ pub enum OutcomeKind {
 /// What a [`WriteBatch`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BatchReport {
-    /// Sources skipped because the producer's expected revision is no longer current.
+    /// Sources skipped because the producer's expected revision is no longer current, or
+    /// history versions of a forgotten path (spec 11 T19): the batch wrote nothing.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_source: u32,
     /// Nodes created.
@@ -943,6 +1320,10 @@ pub struct BatchReport {
     pub outbox_first_seq: Option<u64>,
     /// Last outbox `seq` written by the batch's transaction, if any.
     pub outbox_last_seq: Option<u64>,
+    /// The meta stored with the code view when the batch's code layer replayed a live commit
+    /// (nothing written): what the view holds, not what the replaying producer sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_replay_meta: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` signature
@@ -1312,8 +1693,6 @@ pub struct FixedError;
 impl Fixed {
     /// Zero confidence.
     pub const ZERO: Self = Self(0);
-    /// Unit confidence.
-    pub const ONE: Self = Self(10_000);
 
     /// Validate integer confidence without clamping.
     /// # Errors

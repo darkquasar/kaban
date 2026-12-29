@@ -5,13 +5,14 @@ use crate::error::ApiError;
 use crate::types::{Naming, SchemaExtendRequest, SchemaResponse};
 use kaban_core::TypeDef;
 use kaban_core::ontology::resolve::normalise_stored;
+use serde_json::Value;
 
 impl KabanApi {
     /// Describe the current graph schema: the declared kinds and rels database-wide, each
-    /// with its namespace.
+    /// with its namespace, and every row of the query model (`model()`, QRY-05), complete.
     ///
     /// # Errors
-    /// Store errors.
+    /// Store errors, including a query model too large to read in one statement.
     pub fn schema_describe(&self) -> Result<SchemaResponse, ApiError> {
         let defs = self.store.schema()?;
         // every definition passes the read gate (review R1-4): masked or hidden; `ns` is the
@@ -26,6 +27,24 @@ impl KabanApi {
             })
             .filter_map(|d| self.project_typedef(d))
             .partition(|d| d.kind == "label");
+        // the query model in one snapshot; a row the read gate rejects is dropped
+        let set = self.store.query_model()?;
+        let model = set
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let fields = set
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(row.into_iter().map(super::query_sql::cell))
+                    .collect();
+                match self.project_row(Value::Object(fields)) {
+                    Some(Value::Object(fields)) => Some(fields),
+                    _ => None,
+                }
+            })
+            .collect();
         Ok(SchemaResponse {
             labels,
             relationships,
@@ -33,6 +52,7 @@ impl KabanApi {
                 label: "PascalCase".into(),
                 rel: "UPPER_SNAKE_CASE".into(),
             },
+            model,
         })
     }
 
@@ -60,6 +80,15 @@ impl KabanApi {
             Some(v) => Some(self.gate_json(t, "props_schema", v, &mut red)?),
             None => None,
         };
+        let declaration = kaban_core::TypeDeclaration {
+            columns: p.columns,
+            rollups: p.rollups,
+            fts_fields: p.fts_fields,
+            ..Default::default()
+        };
+        let fields = serde_json::to_value(&declaration)
+            .map_err(|_| ApiError::Invalid("invalid label declaration".into()))?;
+        self.gate_json(t, "declaration", &fields, &mut red)?;
         if !red.is_empty() {
             // schema entries cannot be redacted; record the redaction verdicts, then refuse
             return Err(ApiError::Invalid(
@@ -77,7 +106,7 @@ impl KabanApi {
             directed: p.directed.unwrap_or(true),
             props_schema,
             builtin: false,
-            declaration: kaban_core::TypeDeclaration::default(),
+            declaration,
         };
         Ok(self.store.schema_extend(def)?)
     }
