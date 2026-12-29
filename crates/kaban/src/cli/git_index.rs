@@ -60,21 +60,14 @@ pub(crate) fn run(mut cli: Cli, flags: &Flags, format: Format) -> ExitCode {
     // the workspace kaban-index writes this repository's code views to: `--workspace` /
     // `KABAN_WORKSPACE`, else the repository root's name (never the caller's directory's)
     if cli.workspace.is_none() {
-        let name = root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty());
         // a derived name is a path component stored in rows and ids: gated as the repository
-        // path is (`repo_id_gated`), refused before the store opens, its content never named
-        if name.is_some_and(|n| {
-            let verdict = policy.scan(n);
-            verdict.rejected || !verdict.hits.is_empty()
-        }) {
+        // path is, refused before the store opens, its content never named
+        let Ok(name) = identity_cli::derived_workspace(&policy, &root) else {
             output::print_error(
                 "error: git-index: the repository directory name is refused by policy",
             );
             return ExitCode::from(EXIT_INVALID);
-        }
+        };
         cli.workspace = Some(name.unwrap_or(WorkspaceId::DEFAULT).to_owned());
     }
     let durability = if cli.durable {

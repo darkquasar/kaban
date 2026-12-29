@@ -102,9 +102,19 @@ pub(crate) fn run(
             return ExitCode::from(EXIT_INVALID);
         }
         Some(ws) => WorkspaceId::new(ws.clone()),
-        None => std::env::current_dir()
-            .map(|cwd| crate::default_workspace(&cwd))
-            .unwrap_or_default(),
+        None => match std::env::current_dir() {
+            Ok(cwd) => {
+                let Ok(ws) = crate::default_workspace(&policy, &cwd) else {
+                    print_failure(
+                        &"the repository directory name is refused by policy; name a \
+                          workspace with --workspace",
+                    );
+                    return ExitCode::from(EXIT_INVALID);
+                };
+                ws
+            }
+            Err(_) => WorkspaceId::default(),
+        },
     };
     // the enclosing repository binds `stale_anchors` to its `CodeRef`s
     let repo_root = std::env::current_dir()

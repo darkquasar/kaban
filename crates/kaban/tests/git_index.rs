@@ -152,6 +152,60 @@ fn git_index_refuses_a_derived_workspace_the_policy_refuses() {
     assert!(!s.db().exists(), "refused before the store opens");
 }
 
+/// The service binds the same derived workspace when none is named: inside that worktree a
+/// write is refused at bind time, content-free, and nothing reaches the store (R-M4).
+#[test]
+fn service_refuses_a_derived_workspace_the_policy_refuses() {
+    let s = Scratch::new("kaban-git-index", "service-ws");
+    let repo = fixture(&s);
+    let linked = s.0.join("secretword");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&linked)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let policy = s.0.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "words:\n  - {term: secretword, action: reject, id: path-word}\n",
+    )
+    .unwrap();
+    let kaban = |dir: &Path, args: &[&str], policy: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kaban"));
+        cmd.current_dir(dir)
+            .args(["--json", "--db", s.db().to_str().unwrap()])
+            .args(args)
+            .env("KABAN_HOME", s.home())
+            .env_remove("KABAN_DB")
+            .env_remove("KABAN_WORKSPACE")
+            .env_remove("KABAN_POLICY")
+            .stdin(Stdio::null());
+        if let Some(p) = policy {
+            cmd.env("KABAN_POLICY", p);
+        }
+        cmd.output().unwrap()
+    };
+    let out = kaban(
+        &linked,
+        &["remember", "Fact", "never stored"],
+        Some(&policy),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert_eq!(out.stdout, [] as [u8; 0]);
+    assert!(!stderr.contains("secretword"), "content-free:\n{stderr}");
+    // nothing was written under the derived name
+    let read = kaban(&s.0, &["--workspace", "secretword", "stats"], None);
+    assert!(read.status.success());
+    let counts: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(counts["by_kind"]["Fact"], Value::Null, "{counts}");
+}
+
 #[test]
 fn git_index_refuses_a_process_git_admission_refuses() {
     let s = Scratch::new("kaban-git-index", "refused");

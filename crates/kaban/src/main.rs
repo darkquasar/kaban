@@ -218,11 +218,17 @@ fn parse_actor_id(s: &str) -> Result<kaban_core::ActorId, kaban_core::InvalidAct
 }
 
 /// The workspace bound when `--workspace`/`KABAN_WORKSPACE` is absent: the directory name of
-/// the git repository root enclosing `start`, else [`WorkspaceId::DEFAULT`].
-fn default_workspace(start: &std::path::Path) -> WorkspaceId {
-    repo_root(start)
-        .and_then(|root| repo_name(&root))
-        .map_or_else(WorkspaceId::default, WorkspaceId::new)
+/// the git repository root enclosing `start`, else [`WorkspaceId::DEFAULT`]. The name is gated
+/// as `git-index` and `kaban-index` gate it (a hit refuses, its content never named).
+fn default_workspace(
+    policy: &kaban_policy::Policy,
+    start: &std::path::Path,
+) -> Result<WorkspaceId, kaban_index::identity_cli::IdentityCliError> {
+    let Some(root) = repo_root(start) else {
+        return Ok(WorkspaceId::default());
+    };
+    Ok(kaban_index::identity_cli::derived_workspace(policy, &root)?
+        .map_or_else(WorkspaceId::default, WorkspaceId::new))
 }
 
 /// `$KABAN_HOME` or `~/.kaban`: holds `keys/<db-id>.key` (and later tokens, global store).
@@ -432,7 +438,12 @@ fn assemble_api_with(
             )));
         }
         Some(ws) => WorkspaceId::new(ws),
-        None => default_workspace(&cwd),
+        None => default_workspace(&policy, &cwd).map_err(|_| {
+            OpenError::Config(anyhow::anyhow!(
+                "the repository directory name is refused by policy; name a workspace with \
+                 --workspace"
+            ))
+        })?,
     };
     // repository identity, computed once without a subprocess (M3-23)
     let repo_root = repo_root(&cwd);
@@ -546,11 +557,13 @@ mod tests {
         let nested = repo.join("crates").join("deep");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        assert_eq!(default_workspace(&nested).as_str(), "nightjar-service");
-        assert_eq!(default_workspace(&repo).as_str(), "nightjar-service");
+        let policy = kaban_policy::Policy::empty();
+        let ws = |dir: &std::path::Path| default_workspace(&policy, dir).unwrap();
+        assert_eq!(ws(&nested).as_str(), "nightjar-service");
+        assert_eq!(ws(&repo).as_str(), "nightjar-service");
         let plain = base.join("no-repo-here");
         std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(default_workspace(&plain).as_str(), "default");
+        assert_eq!(ws(&plain).as_str(), "default");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

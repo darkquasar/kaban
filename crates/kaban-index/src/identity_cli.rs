@@ -13,6 +13,7 @@
 //!                 ==> git rev-list --max-parents=0 HEAD ==> identity::root_commits
 //!                 ==> Resolved { identity, handle, canonical_common_dir, canonical_repo }
 //!   repo_id_gated(policy, key, canonical) ==> Ok(id) | Err(RepoPathRefused)   (exit 4)
+//!   derived_workspace(policy, root) ==> Ok(root's name) | Err(RepoPathRefused)  (exit 4)
 //!   admit_repo_dir(home, id) ==> AdmittedDir (DirHandle + path), created 0700 when missing
 //! ```
 //!
@@ -253,6 +254,31 @@ pub fn repo_id_gated(
         return Err(IdentityCliError::RepoPathRefused);
     }
     Ok(identity::repo_id(key, canonical_common_dir))
+}
+
+/// The workspace a repository root's name derives when none is named (`kaban`'s, `kaban-index`'s
+/// and `git-index`'s rule): `None` for a root without a usable name. The name is a path
+/// component stored in rows and ids, so it passes the gate the common directory does
+/// ([`repo_id_gated`]): any hit is `repo_path_refused` and nothing is derived (a linked
+/// worktree's name is not part of the common directory).
+///
+/// # Errors
+/// [`IdentityCliError::RepoPathRefused`].
+pub fn derived_workspace<'a>(
+    policy: &Policy,
+    root: &'a Path,
+) -> Result<Option<&'a str>, IdentityCliError> {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty());
+    if name.is_some_and(|n| {
+        let v = policy.scan(n);
+        v.rejected || !v.hits.is_empty()
+    }) {
+        return Err(IdentityCliError::RepoPathRefused);
+    }
+    Ok(name)
 }
 
 /// The live path as `trust`, `status` and `doctor` show it: scanned, redact hits masked, a

@@ -724,6 +724,14 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
     let located = locate(VERB, policy, args.repo)?;
     ctx.repo_id = Some(located.repo_id.clone());
     let repo = located.resolved.canonical_repo.clone();
+    // the workspace `kaban` binds in this repository: `--workspace`/`KABAN_WORKSPACE`, else the
+    // repository root's name, gated as the repository path is before anything runs
+    let workspace = match &args.workspace {
+        Some(ws) => WorkspaceId::new(ws.clone()),
+        None => identity_cli::derived_workspace(policy, &repo)
+            .map_err(|e| Box::new(cli_failure(VERB, &e)))?
+            .map_or_else(WorkspaceId::default, WorkspaceId::new),
+    };
 
     // preconditions: trusted and the identity revalidates (G1-S6)
     trust::revalidate(&located.dir.handle, &located.resolved.identity)
@@ -1261,17 +1269,6 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
             4,
         )
     })?;
-    // the workspace `kaban` binds in this repository: `--workspace`/`KABAN_WORKSPACE`, else the
-    // repository root's name
-    let workspace = args.workspace.clone().map_or_else(
-        || {
-            repo.file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .map_or_else(WorkspaceId::default, WorkspaceId::new)
-        },
-        WorkspaceId::new,
-    );
     let mut batch = WriteBatch::new(workspace.clone(), Vec::new());
     batch.code_layer = Some(rows.code_layer(
         &located.repo_id,

@@ -1354,6 +1354,62 @@ fn project_root_hit_is_masked_and_counted_but_the_valid_root_is_not_refused() {
     );
 }
 
+/// A linked worktree whose directory name the policy refuses: the common git directory passes
+/// the gate, but the workspace derived from the checkout's name would carry the refused word
+/// into the import's rows. It is refused as the repository path is, before anything runs or
+/// is written, the diagnostic naming no content (R-M4, as `kaban git-index`).
+#[test]
+fn index_refuses_a_derived_workspace_the_policy_refuses() {
+    let s = Scratch::new("derived-ws");
+    let home = s.home();
+    let repo = go_repo(&s.path().join("repo"));
+    let linked = s.path().join("secretword");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let linked = fs::canonicalize(&linked).unwrap();
+    trust(&home, &linked);
+    let policy = s.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        "words:\n  - {term: secretword, action: reject, id: path-word}\n",
+    )
+    .unwrap();
+    let scip = fakes(&s).join("linked.scip");
+    fs::write(
+        &scip,
+        scip_bytes(&format!("file://{}", linked.display()), "scip-go", None),
+    )
+    .unwrap();
+    let fake = copying_indexer_named(&fakes(&s), "scip-go", &scip);
+    let out = kaban_index(
+        &home,
+        &[
+            "--policy",
+            policy.to_str().unwrap(),
+            "index",
+            "--repo",
+            linked.to_str().unwrap(),
+            "--indexer",
+            &indexer_arg(&fake),
+            "--isolation",
+            "off",
+        ],
+    );
+    let text = format!("{}{}", stderr(&out), String::from_utf8_lossy(&out.stdout));
+    assert_eq!(code(&out), 4, "{text}");
+    assert_eq!(json(&out)["class"], "repo_path_refused", "{text}");
+    assert!(!text.contains("secretword"), "content-free:\n{text}");
+    assert!(!db(&home).exists(), "nothing is written");
+}
+
 /// `index.policy_scan` is off by default (DF-3, owner decision): the snapshot stays on this
 /// machine, so the content policy does not scan the code-graph output at all. A tool name that
 /// would hit the canary rule is published untouched, nothing is counted, and the report says
