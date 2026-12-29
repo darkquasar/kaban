@@ -486,7 +486,9 @@ pub struct RecallQuery {
     pub tags: Vec<String>,
     /// Restrict to this workspace.
     pub workspace_id: Option<String>,
-    /// Max results (0 = default 10, capped at 100).
+    /// Max results (0 = default 10). Above 1500 the recall is refused naming `limit`
+    /// (QRY-09); at most the 300 best-ranked candidates are materialized, so a larger limit
+    /// returns at most 300 and reports the cut as `truncated`.
     pub limit: usize,
     /// Graph expansion hops (capped at 2).
     pub hops: u8,

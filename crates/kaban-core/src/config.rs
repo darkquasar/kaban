@@ -569,7 +569,7 @@ pub struct EngineConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Traverse {
-    /// The node limit of a request that names none.
+    /// The node limit of a request that names none, at most 50 (QRY-09) and `max_limit`.
     pub default_limit: u32,
     /// The largest node limit a request may name, at most 1500 (QRY-09).
     pub max_limit: u32,
@@ -589,7 +589,8 @@ impl Default for Traverse {
 }
 
 impl Traverse {
-    /// Refuse a maximum above its ceiling or a default outside `1..=max_limit`, naming its key.
+    /// Refuse a maximum above its ceiling or a default outside `1..=50` or above `max_limit`,
+    /// naming its key.
     ///
     /// # Errors
     /// [`ConfigError::Range`] with the key's dotted path (the first refused key).
@@ -606,7 +607,9 @@ impl Traverse {
             ),
             (
                 "traverse.default_limit",
-                self.default_limit == 0 || self.default_limit > self.max_limit,
+                self.default_limit == 0
+                    || self.default_limit > ceiling.default_limit
+                    || self.default_limit > self.max_limit,
             ),
         ];
         match refused.into_iter().find(|(_, refused)| *refused) {
@@ -954,6 +957,21 @@ mod catalog_tests {
         let raised = parse("query: {long_time_ms: 60000, long_memory_mib: 1024}\n").unwrap();
         assert_eq!(raised.query.long_memory_mib, 1024);
         assert_eq!(raised.query.time_ms, 2000);
+    }
+
+    #[test]
+    fn a_traverse_default_above_50_or_the_maximum_is_refused() {
+        for yaml in ["{default_limit: 51}", "{max_limit: 40, default_limit: 45}"] {
+            assert_eq!(
+                parse(&format!("traverse: {yaml}\n")),
+                Err(ConfigError::Range {
+                    path: "traverse.default_limit".into()
+                }),
+                "{yaml}"
+            );
+        }
+        let lower = parse("traverse: {max_limit: 40, default_limit: 40}\n").unwrap();
+        assert_eq!(lower.traverse.default_limit, 40);
     }
 
     #[test]
