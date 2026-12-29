@@ -524,16 +524,6 @@ pub enum WorkspaceFilter {
     All,
 }
 
-impl WorkspaceFilter {
-    /// The workspace name to filter on, `None` for every workspace.
-    pub fn as_option(&self) -> Option<&str> {
-        match self {
-            Self::Only(ws) => Some(ws),
-            Self::All => None,
-        }
-    }
-}
-
 impl From<Option<String>> for WorkspaceFilter {
     /// `None` (the `"*"` selector resolved by the API) is every workspace.
     fn from(ws: Option<String>) -> Self {
@@ -1703,8 +1693,6 @@ pub struct FixedError;
 impl Fixed {
     /// Zero confidence.
     pub const ZERO: Self = Self(0);
-    /// Unit confidence.
-    pub const ONE: Self = Self(10_000);
 
     /// Validate integer confidence without clamping.
     /// # Errors
