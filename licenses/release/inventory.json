@@ -2988,7 +2988,7 @@
     "crates/kaban-policy/Cargo.toml": "9785c2500a62b391594002610c5485385de7496e34ce1be3c42bcfec43ed1949",
     "crates/kaban-store-sqlite/Cargo.toml": "b6986f877d009c8e37a94d4c98d0ce67d5f6fd11f844e9895b6165bf34ef9826",
     "crates/kaban-vtab/Cargo.toml": "907ce4281121acdcf7ee4f53459d85740a0cceb75865ca8d4c048cc09eb8e229",
-    "crates/kaban/Cargo.toml": "06d5c2b7037a5a1d10ad39b0a6ede261f075dce007b36d45eb8ba1eeecae6134",
+    "crates/kaban/Cargo.toml": "fe372bfbfac9a9477755737f6faaf7f896348e81262b8f0cea1c1467c5348662",
     "licenses/release/upstream/alloc-stdlib-0.3.0-LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
     "licenses/release/upstream/brotli-9.0.0-LICENSE.MIT": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94",
     "licenses/release/upstream/datasketches-0.2.0-LICENSE": "2a93522cc3e0d15510a70e0e7aaf33dc6a1588c39ca4a5c60c4b0121ed25eaf4",
