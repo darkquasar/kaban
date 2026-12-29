@@ -326,3 +326,36 @@ fn a_start_archived_after_its_check_refuses_the_walk() {
         "{r:?}"
     );
 }
+
+/// The graph cap bounds every hop (review T18 end): a hop reaching more than 1500 new nodes
+/// cuts past the lowest 1500 row ids and says so, even when the nodes it reaches are ones
+/// `node_kinds` walks through.
+#[test]
+fn a_hop_past_1500_new_nodes_is_cut_even_through_other_kinds() {
+    let store = SqliteStore::open_memory().unwrap();
+    let hub = fact(&store, "plover hub");
+    let mut last = String::new();
+    for i in 0..1501 {
+        last = created(&store, "Entity", &format!("plover bridge {i}")).id;
+        store
+            .link(&nid(&hub), &nid(&last), "RELATES_TO", None, None, &ctx())
+            .unwrap();
+    }
+    let far = fact(&store, "plover far");
+    store
+        .link(&nid(&last), &nid(&far), "RELATES_TO", None, None, &ctx())
+        .unwrap();
+    let r = walk(
+        &store,
+        &TraverseQuery {
+            start_ids: vec![nid(&hub)],
+            direction: TraverseDirection::Out,
+            max_depth: 2,
+            node_kinds: vec!["Fact".into()],
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r.truncated, "1501 new nodes in one hop pass the graph cap");
+}

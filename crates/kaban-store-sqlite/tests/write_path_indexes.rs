@@ -101,3 +101,57 @@ fn duplicate_lookup_is_nonunique_ordered_workspace_scoped_and_active_only() {
     assert_eq!(ids("other"), vec![other.id]);
     assert!(store.find_dup_key("default", "missing").unwrap().is_empty());
 }
+
+/// The duplicate read is one request (review T18 end): a write committed while it reads moves
+/// the change head, and the read is refused (`generation`) instead of returning a page of a
+/// state that no longer exists.
+#[test]
+fn a_write_during_the_duplicate_read_refuses_it() {
+    use kaban_store_sqlite::catalog_testing::{self, Window};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let s = Scratch::new("s30-write-store", "duplicate-race");
+    let reader = SqliteStore::open(&s.db(), &s.keys()).unwrap();
+    let writer = SqliteStore::open(&s.db(), &s.keys()).unwrap();
+    let keyed = |store: &SqliteStore, text: &str| {
+        store
+            .remember(
+                NewNode {
+                    kind: "Fact".into(),
+                    text: text.into(),
+                    dup_key: Some("shared".into()),
+                    ..Default::default()
+                },
+                &[],
+                &ctx(),
+            )
+            .unwrap();
+    };
+    keyed(&reader, "first keyed note");
+    let wrote = Arc::new(AtomicBool::new(false));
+    let hook_wrote = Arc::clone(&wrote);
+    catalog_testing::set_failpoint(
+        &reader,
+        Window::ReaderCandidate,
+        Some(Arc::new(move || {
+            if !hook_wrote.swap(true, Ordering::SeqCst) {
+                // the writer is another handle on its own thread, outside the reader's request
+                std::thread::scope(|t| {
+                    t.spawn(|| keyed(&writer, "second keyed note"))
+                        .join()
+                        .unwrap();
+                });
+            }
+        })),
+    );
+    let r = reader.find_dup_key("default", "shared");
+    catalog_testing::set_failpoint(&reader, Window::ReaderCandidate, None);
+    assert!(
+        wrote.load(Ordering::SeqCst),
+        "the write ran inside the read"
+    );
+    assert!(
+        matches!(&r, Err(kaban_core::StoreError::QueryRefused { construct, .. }) if construct == "generation"),
+        "{r:?}"
+    );
+}

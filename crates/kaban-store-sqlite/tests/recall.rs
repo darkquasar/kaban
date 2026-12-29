@@ -189,3 +189,57 @@ fn expansion_counts_each_edge_between_the_same_nodes() {
         "{score_b} {score_c}"
     );
 }
+
+/// The graph cap counts the new nodes a hop reaches (review T18 end): an edge between two seeds
+/// counts for each seed's score, never against `expand_cap`, so it does not displace a new
+/// neighbour and does not cut the recall.
+#[test]
+fn an_edge_between_two_seeds_does_not_spend_the_graph_cap() {
+    let config = kaban_core::config::Recall {
+        expand_cap: 1,
+        ..Default::default()
+    };
+    let store = SqliteStore::open_memory()
+        .unwrap()
+        .with_recall_config(config)
+        .unwrap();
+    let a = created(&store, "Fact", "quokka one");
+    let b = created(&store, "Fact", "quokka two");
+    let c = created(&store, "Fact", "charlie far");
+    for dst in [&b, &c] {
+        store
+            .link(&nid(&a.id), &nid(&dst.id), "RELATES_TO", None, None, &ctx())
+            .unwrap();
+    }
+    let q = RecallQuery {
+        query: "quokka".into(),
+        hops: 1,
+        limit: 10,
+        ..Default::default()
+    };
+    let (hits, truncated) = store.recall_eligible(&q, &|_| true).unwrap();
+    assert!(
+        hits.iter().any(|h| h.node.id == c.id),
+        "the one new neighbour fits a cap of 1: {hits:?}"
+    );
+    assert!(!truncated, "nothing was cut");
+}
+
+/// A programmatic recall configuration takes the loader's graph cap bounds (1 to 1500).
+#[test]
+fn a_graph_cap_outside_one_to_1500_is_refused() {
+    for expand_cap in [0, 1501] {
+        let config = kaban_core::config::Recall {
+            expand_cap,
+            ..Default::default()
+        };
+        let e = SqliteStore::open_memory()
+            .unwrap()
+            .with_recall_config(config);
+        assert!(
+            matches!(&e, Err(StoreError::InvalidName(key, "invalid_configuration")) if key == "recall.expand_cap"),
+            "{expand_cap}: {:?}",
+            e.err()
+        );
+    }
+}
