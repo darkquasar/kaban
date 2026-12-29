@@ -383,7 +383,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (default 50, max 1500); a cut keeps the lowest row ids of its depth and sets truncated.",
+        description = "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (shipped default 50, ceiling 1500; a server may configure lower); a cut keeps the lowest row ids of its depth and sets truncated.",
         output_schema = output_schema::<TraverseResponse>(),
         annotations(
             title = "Traverse",

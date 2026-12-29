@@ -2609,7 +2609,7 @@ expression: today
       "readOnlyHint": true,
       "title": "Traverse"
     },
-    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (default 50, max 1500); a cut keeps the lowest row ids of its depth and sets truncated.",
+    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (shipped default 50, ceiling 1500; a server may configure lower); a cut keeps the lowest row ids of its depth and sets truncated.",
     "inputSchema": {
       "$defs": {
         "EdgeFilter": {
@@ -2688,7 +2688,7 @@ expression: today
           "description": "Follow only the edges that pass every clause: a producer in `producers`, a method in\n`methods`, a score of at least `min_score`. An edge without a value in a filtered column\n(a structural edge carries no method or score) does not pass that clause. Default:\nevery edge."
         },
         "limit": {
-          "description": "The most nodes returned, the starts among them (default 50, max 1500); above the\nmaximum, or 0, is refused. A cut sets `truncated`.",
+          "description": "The most nodes returned, the starts among them (shipped default 50, ceiling 1500; a\nserver may configure lower); above the server's maximum, or 0, is refused. A cut sets\n`truncated`.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2697,7 +2697,7 @@ expression: today
           ]
         },
         "max_depth": {
-          "description": "Hops from the starts, 1..4 (default 1); 0 or above 4 is refused.",
+          "description": "Hops from the starts (default 1); 0, or above the server's maximum (shipped ceiling 4),\nis refused.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
