@@ -243,11 +243,11 @@ impl KabanApi {
         match outcome {
             RememberOutcome::Created(node) => {
                 let seq = ctx.terminal_seq();
-                let read = match &node.dup_key {
+                let duplicates = match &node.dup_key {
                     Some(k) => self.store.find_dup_key(&node.workspace_id, k),
                     None => Ok(Vec::new()),
                 };
-                Ok(self.created(node, read, red, links.len(), seq))
+                Ok(self.created(node, duplicates, red, links.len(), seq))
             }
             RememberOutcome::Existing {
                 node,
