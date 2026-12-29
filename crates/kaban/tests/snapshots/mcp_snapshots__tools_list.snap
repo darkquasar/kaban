@@ -9134,7 +9134,7 @@ expression: tools
       "readOnlyHint": true,
       "title": "Traverse"
     },
-    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them.",
+    "description": "Bounded graph traversal from one or more node ids along selected relationship types (direction out|in|both, depth 1-4). Returns active nodes and the edges among them. limit counts nodes, the starts among them (default 50, max 1500); a cut keeps the lowest row ids of its depth and sets truncated.",
     "inputSchema": {
       "$defs": {
         "EdgeFilter": {
@@ -9213,7 +9213,7 @@ expression: tools
           "description": "Follow only the edges that pass every clause: a producer in `producers`, a method in\n`methods`, a score of at least `min_score`. An edge without a value in a filtered column\n(a structural edge carries no method or score) does not pass that clause. Default:\nevery edge."
         },
         "limit": {
-          "description": "Max nodes (default 100, max 500).",
+          "description": "The most nodes returned, the starts among them (default 50, max 1500); above the\nmaximum, or 0, is refused. A cut sets `truncated`.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -9222,7 +9222,7 @@ expression: tools
           ]
         },
         "max_depth": {
-          "description": "1..4 (default 1)",
+          "description": "Hops from the starts, 1..4 (default 1); 0 or above 4 is refused.",
           "format": "uint8",
           "maximum": 255,
           "minimum": 0,
@@ -9502,11 +9502,16 @@ expression: tools
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "description": "The node limit left reached nodes out: the lowest row ids of the cut depth are kept.",
+          "type": "boolean"
         }
       },
       "required": [
         "nodes",
-        "edges"
+        "edges",
+        "truncated"
       ],
       "type": "object"
     }

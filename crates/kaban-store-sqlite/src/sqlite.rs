@@ -34,7 +34,6 @@ use crate::schema::{MigrationReport, Migrator, configure_connection};
 use crate::session;
 use crate::sql_error::SqlResultExt;
 use crate::tantivy::{Attached, SharedConnection};
-use crate::traverse;
 use kaban_core::AnchorPredicates;
 use kaban_core::config::CatalogCfg;
 use kaban_core::query_budget::QueryBudget;
@@ -1063,21 +1062,10 @@ impl SqliteStore {
         .sql()?;
         Ok(())
     }
-    /// Row id and kind of a non-purged node (a purged id names nothing any more, D3).
-    pub(crate) fn rid_of(conn: &Connection, id: &str) -> Result<(i64, String)> {
-        conn.query_row(
-            "SELECT rid, kind FROM node WHERE id=? AND lifecycle <> 'purged'",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .sql()?
-        .ok_or_else(|| StoreError::NotFound(id.to_string()))
-    }
-    /// [`Self::rid_of`] restricted to workspace `ws`, with the node's kind (the endpoint check
-    /// of a link, R3-3): a batch resolves every id it names inside its own workspace, so
-    /// another tenant's node is `NotFound` (R2-1, WD-5, F17: no existence leak, no
-    /// cross-workspace edge or side effect).
+    /// Row id and kind of a non-purged node in workspace `ws` (a purged id names nothing any
+    /// more, D3; the endpoint check of a link, R3-3): a batch resolves every id it names inside
+    /// its own workspace, so another tenant's node is `NotFound` (R2-1, WD-5, F17: no existence
+    /// leak, no cross-workspace edge or side effect).
     pub(crate) fn rid_kind_in_workspace(
         conn: &Connection,
         id: &str,
@@ -1236,7 +1224,7 @@ impl MemoryStore for SqliteStore {
         })
     }
     fn traverse(&self, q: &TraverseQuery) -> Result<TraverseResult> {
-        traverse::traverse(&self.lock(), q)
+        crate::query::memory::traverse(self, q)
     }
     fn chunk_covering(&self, workspace: &str, path: &str, offset: u64) -> Result<Option<Node>> {
         crate::recall::chunk_covering(&self.lock(), workspace, path, offset)

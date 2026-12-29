@@ -39,7 +39,6 @@ mod sql_error;
 mod sqlite;
 mod stamp;
 mod tantivy;
-mod traverse;
 
 pub use catalog::checkpoint::CheckpointReport;
 pub use catalog::compact::{

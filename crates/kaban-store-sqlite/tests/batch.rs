@@ -379,7 +379,7 @@ fn out_neighbours(store: &SqliteStore, from: &NodeId) -> Vec<String> {
             direction: kaban_core::TraverseDirection::Out,
             max_depth: 1,
             node_kinds: vec![],
-            limit: 0,
+            limit: 1500,
             workspace_id: None,
             ..Default::default()
         })
@@ -1341,7 +1341,7 @@ fn out_edge_rows(store: &SqliteStore, from: &NodeId) -> Vec<serde_json::Value> {
             direction: kaban_core::TraverseDirection::Out,
             max_depth: 1,
             node_kinds: vec![],
-            limit: 0,
+            limit: 1500,
             workspace_id: None,
             ..Default::default()
         })
@@ -1555,7 +1555,7 @@ fn out_edges(store: &SqliteStore, from: &NodeId) -> Vec<(String, serde_json::Val
             direction: kaban_core::TraverseDirection::Out,
             max_depth: 1,
             node_kinds: vec![],
-            limit: 0,
+            limit: 1500,
             workspace_id: None,
             ..Default::default()
         })

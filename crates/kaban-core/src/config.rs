@@ -556,6 +556,62 @@ pub struct EngineConfig {
     pub catalog: CatalogCfg,
     /// `[query]`
     pub query: QueryCfg,
+    /// `[traverse]`
+    pub traverse: Traverse,
+}
+
+/// `[traverse]`: the row bounds of `traverse` (QRY-09, GRA-04). `limit` counts returned nodes,
+/// the starts among them; a request above a maximum, or of depth 0, is refused naming the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Traverse {
+    /// The node limit of a request that names none.
+    pub default_limit: u32,
+    /// The largest node limit a request may name, at most 1500 (QRY-09).
+    pub max_limit: u32,
+    /// The largest depth a request may name, at most 4.
+    pub max_depth: u8,
+}
+
+impl Default for Traverse {
+    fn default() -> Self {
+        // owner decision 4 of 5 (QRY-09): 50 by default, 1500 at most
+        Self {
+            default_limit: 50,
+            max_limit: 1500,
+            max_depth: 4,
+        }
+    }
+}
+
+impl Traverse {
+    /// Refuse a maximum above its ceiling or a default outside `1..=max_limit`, naming its key.
+    ///
+    /// # Errors
+    /// [`ConfigError::Range`] with the key's dotted path (the first refused key).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let ceiling = Self::default();
+        let refused = [
+            (
+                "traverse.max_limit",
+                self.max_limit == 0 || self.max_limit > ceiling.max_limit,
+            ),
+            (
+                "traverse.max_depth",
+                self.max_depth == 0 || self.max_depth > ceiling.max_depth,
+            ),
+            (
+                "traverse.default_limit",
+                self.default_limit == 0 || self.default_limit > self.max_limit,
+            ),
+        ];
+        match refused.into_iter().find(|(_, refused)| *refused) {
+            Some((path, _)) => Err(ConfigError::Range {
+                path: path.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
 }
 
 /// `[query]`: the time and memory of one query statement (QRY-10). An ordinary request gets
@@ -706,6 +762,7 @@ fn parse(text: &str) -> Result<EngineConfig, ConfigError> {
     cfg.recall.effective_rrf_k()?;
     cfg.catalog.validate()?;
     cfg.query.validate()?;
+    cfg.traverse.validate()?;
     let flat = flatten(&cfg);
     for budget in BUDGETS {
         if flat.get(budget).is_some_and(|v| v.as_u64() == Some(0)) {

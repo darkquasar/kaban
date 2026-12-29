@@ -130,8 +130,9 @@ impl KabanApi {
     /// Bounded graph traversal.
     ///
     /// # Errors
-    /// `Invalid` for an empty or oversized `start_ids`, `NotFound` for an unknown start id,
-    /// store errors otherwise.
+    /// `Invalid` for an empty or oversized `start_ids` and for a `max_depth` or `limit` outside
+    /// `[traverse]` (naming the limit), `NotFound` for an unknown start id, store errors
+    /// otherwise.
     #[allow(clippy::needless_pass_by_value)] // core-plan §6 interface: requests are taken by value
     pub fn traverse(&self, p: TraverseRequest) -> Result<TraverseResponse, ApiError> {
         if p.start_ids.is_empty() || p.start_ids.len() > MAX_IDS {
@@ -174,15 +175,35 @@ impl KabanApi {
             }
             None => None,
         };
+        // QRY-09, GRA-04: a bound outside `[traverse]` is refused naming it, before any read
+        let bounds = self.engine().traverse;
+        let max_depth = p.max_depth.unwrap_or(1);
+        let limit = p.limit.unwrap_or(bounds.default_limit as usize);
+        for (name, value, max) in [
+            (
+                "max_depth",
+                max_depth as usize,
+                usize::from(bounds.max_depth),
+            ),
+            ("limit", limit, bounds.max_limit as usize),
+        ] {
+            if value == 0 || value > max {
+                let e = kaban_core::StoreError::QueryLimit {
+                    limit: name,
+                    value: value as u64,
+                };
+                return Err(ApiError::Invalid(format!("{e}: {name} is 1 to {max}")));
+            }
+        }
         let q = TraverseQuery {
             start_ids,
             rels,
             // a closed enum (MT-5): validated by the typed parse, registered as control
             direction: p.direction.unwrap_or_default(),
-            max_depth: p.max_depth.unwrap_or(1),
+            max_depth,
             node_kinds,
             edge_filter,
-            limit: p.limit.unwrap_or(100),
+            limit,
             workspace_id: self.read_workspace(workspace_id.as_deref()),
         };
         let r = self.store.traverse(&q)?;
@@ -198,7 +219,11 @@ impl KabanApi {
             .filter(|e| ids.contains(e.src.as_str()) && ids.contains(e.dst.as_str()))
             .filter_map(|e| self.project_edge(t, e))
             .collect();
-        Ok(TraverseResponse { nodes, edges })
+        Ok(TraverseResponse {
+            nodes,
+            edges,
+            truncated: r.truncated,
+        })
     }
 
     /// The wire edge filter as the store takes it (EN-F46): the closed vocabularies by their

@@ -3,6 +3,7 @@ mod code_functions;
 mod declarations;
 mod functions;
 mod guard;
+pub(crate) mod memory;
 mod model;
 mod pattern;
 

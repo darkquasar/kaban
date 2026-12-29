@@ -689,15 +689,16 @@ pub struct TraverseQuery {
     /// Which edges to follow (default both).
     #[serde(default)]
     pub direction: TraverseDirection,
-    /// Depth 1..4.
+    /// Hops from the starts, `1..=[traverse] max_depth` (the caller refuses others).
     pub max_depth: u8,
     /// Keep only these node kinds (empty = any; EN-F46 `kinds`). The store refuses an entry
     /// the loaded ontology does not declare (`UnknownKind`) instead of matching nothing.
     pub node_kinds: Vec<String>,
-    /// EN-F46: the edge-level filter, appended to every neighbour query before the hub cut.
+    /// EN-F46: the edge-level filter, applied to every hop before the node limit cuts.
     #[serde(default)]
     pub edge_filter: Option<EdgeFilter>,
-    /// Max nodes (0 = default 100, capped at 500).
+    /// The most nodes returned, the starts among them (`1..=[traverse] max_limit`; the caller
+    /// refuses others, QRY-09).
     pub limit: usize,
     /// Restrict to this workspace (`None` = any); start ids outside it are not found and
     /// neighbours outside it are not returned (core-spec S6).
@@ -706,7 +707,7 @@ pub struct TraverseQuery {
 }
 
 impl Default for TraverseQuery {
-    /// No start, depth 1, both directions, the store's default limit (`0` = 100), no filter.
+    /// No start, depth 1, both directions, the default limit (50), no filter.
     fn default() -> Self {
         Self {
             start_ids: Vec::new(),
@@ -715,7 +716,7 @@ impl Default for TraverseQuery {
             max_depth: 1,
             node_kinds: Vec::new(),
             edge_filter: None,
-            limit: 0,
+            limit: 50,
             workspace_id: None,
         }
     }
@@ -724,10 +725,12 @@ impl Default for TraverseQuery {
 /// Result of a traversal: active nodes and the edges among them.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraverseResult {
-    /// Nodes reached (start nodes are kept regardless of status).
+    /// Nodes reached, in (depth, row id) order, the starts first.
     pub nodes: Vec<Node>,
-    /// Edges whose endpoints are both in `nodes`.
+    /// Edges whose endpoints are both in `nodes`, by edge id.
     pub edges: Vec<Edge>,
+    /// The node limit left reached nodes out (QRY-09).
+    pub truncated: bool,
 }
 
 /// What `forget` left behind.

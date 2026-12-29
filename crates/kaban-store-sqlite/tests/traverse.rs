@@ -1,6 +1,6 @@
-//! `traverse` hub protection in the store (core-plan C3.6; DEL-08 survivors of the claim-era
-//! file): each node contributes at most 200 edges per direction, and the relationship filter
-//! applies before that cut.
+//! `traverse` over hubs in the store (spec 11 T18, QRY-09; DEL-08 survivors of the claim-era
+//! file): a hub contributes every matching edge within the node limit, and the relationship
+//! filter applies before any cut.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
@@ -28,11 +28,10 @@ fn fact(store: &SqliteStore, text: &str) -> String {
     }
 }
 
-/// Hub protection (core-plan C3.6; m1 Me5 follow-up): a node with 1,000 outgoing edges
-/// contributes at most 200 of them (`LIMIT 200` inside the SQL, deterministic by edge id), and
-/// the traversal answers in under 50 ms.
+/// QRY-09 (the per-node cut of 200 is gone, PC-2): a node with 1,000 outgoing edges contributes
+/// all of them within a limit of 1500, the edges by id.
 #[test]
-fn a_hub_with_a_thousand_edges_yields_two_hundred_in_under_fifty_ms() {
+fn a_hub_with_a_thousand_edges_yields_all_of_them_within_the_limit() {
     let store = SqliteStore::open_memory().unwrap();
     let hub = fact(&store, "quokka hub");
     let mut edge_ids = Vec::with_capacity(1000);
@@ -43,7 +42,6 @@ fn a_hub_with_a_thousand_edges_yields_two_hundred_in_under_fifty_ms() {
             .unwrap();
         edge_ids.push(e.id);
     }
-    let started = std::time::Instant::now();
     let r = store
         .traverse(&TraverseQuery {
             start_ids: vec![nid(&hub)],
@@ -52,30 +50,24 @@ fn a_hub_with_a_thousand_edges_yields_two_hundred_in_under_fifty_ms() {
             max_depth: 1,
             node_kinds: vec![],
 
-            limit: 500,
+            limit: 1500,
             workspace_id: None,
             ..Default::default()
         })
         .unwrap();
-    let elapsed = started.elapsed();
-    assert_eq!(r.edges.len(), 200, "per-node edge cap");
-    assert_eq!(r.nodes.len(), 201, "hub plus 200 leaves");
+    assert_eq!(r.nodes.len(), 1001, "hub plus 1000 leaves");
+    assert!(!r.truncated);
     edge_ids.sort();
     let returned: Vec<&str> = r.edges.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(
         returned,
-        edge_ids[..200]
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        "the first 200 edges by id, deterministic (N5)"
+        edge_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every edge, by id (N5)"
     );
-    assert!(elapsed.as_millis() < 50, "traverse took {elapsed:?}");
 }
 
-/// M3 review R3-7: the relationship filter applies before the per-node hub cut, so a hub whose
-/// 200 oldest edges use another relationship still yields its matching neighbours (and only
-/// those); the cut itself stays deterministic by edge id.
+/// M3 review R3-7: the relationship filter applies before any cut, so a hub whose 200 oldest
+/// edges use another relationship still yields its matching neighbours (and only those).
 #[test]
 fn a_relationship_filter_sees_past_two_hundred_older_edges_of_another_relationship() {
     let store = SqliteStore::open_memory().unwrap();
