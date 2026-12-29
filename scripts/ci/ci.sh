@@ -325,7 +325,7 @@ macos() {
   selection="$selection | (binary_id(=kaban-index::cli) & (test(=cli_index_required_without_isolating_tier_is_exit_8) | test(=rust_required_unavailable_never_runs_native_producer_probes) | test(=trust_revalidated_before_each_spawn) | test(=indexer_replaced_after_admission_is_refused) | test(=checkout_replaced_between_revalidation_and_spawn_is_refused)))"
   selection="$selection | (package(kaban-ingest) & (binary(golden_markdown) | binary(chunk) | binary(golden_pdf)))"
   selection="$selection | (package(kaban) & (binary(walkthrough) | binary(recall_determinism) | binary(code_smoke) | binary(mcp_control) | binary(mcp_scrub) | binary(mcp_docs) | binary(hook_hosts) | binary(hooks_roundtrip)))"
-  selection="$selection | binary_id(=kaban-store-sqlite::rollup) | binary_id(=kaban-store-sqlite::declared_label) | binary_id(=kaban-api::ontology_load)"
+  selection="$selection | binary_id(=kaban-store-sqlite::rollup) | binary_id(=kaban-store-sqlite::declared_label) | binary_id(=kaban-api::ontology_load) | binary_id(=kaban-api::traverse_bounds)"
   selection="$selection | binary_id(=kaban-store-sqlite::query_surface) | binary_id(=kaban-store-sqlite::query_guard) | binary_id(=kaban-store-sqlite::query_plan) | binary_id(=kaban-store-sqlite::query_s1) | binary_id(=kaban::query_tool)"
   selection="$selection | binary_id(=kaban-index::code_layers) | binary_id(=kaban::no_cg_db) | binary_id(=kaban-store-sqlite::code_purge)"
   step rust_runner "${CARGO:-cargo}" nextest run --locked \
@@ -335,7 +335,7 @@ macos() {
     --test golden_markdown --test chunk --test golden_pdf --test walkthrough \
     --test recall_determinism --test code_smoke --test mcp_control --test mcp_scrub --test mcp_docs \
     --test hook_hosts --test hooks_roundtrip \
-    --test rollup --test declared_label --test ontology_load \
+    --test rollup --test declared_label --test ontology_load --test traverse_bounds \
     --test query_surface --test query_guard --test query_plan --test query_s1 --test query_tool \
     --test code_layers --test no_cg_db --test code_purge \
     --features kaban-ingest/pdf,kaban-ingest/md-splitter \
