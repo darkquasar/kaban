@@ -548,16 +548,16 @@ mod tests {
         // a single-digit descriptor: `/bin/sh` (dash) parses redirections of 0-9 only
         let leaked = std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(&held, 3).unwrap());
         rustix::io::fcntl_setfd(&leaked, rustix::io::FdFlags::empty()).unwrap();
+        let fd = leaked.as_raw_fd();
+        // probe that one descriptor: a listing such as Darwin `ls /dev/fd` opens its own
+        // descriptors, which reuse the closed number
+        let probe = format!("if (: >&{fd}) 2>/dev/null; then echo open; else echo closed; fi\n");
         let git = GitRunner {
-            program: script(&dir.0, "fds-git.sh", "ls /dev/fd\n"),
+            program: script(&dir.0, "fds-git.sh", &probe),
             timeout: Duration::from_secs(5),
         };
         let out = git.bench(&dir.0, &["status"]).unwrap();
-        let fd = leaked.as_raw_fd().to_string();
-        assert!(
-            !out.lines().any(|l| l == fd),
-            "git inherited fd {fd}: {out:?}"
-        );
+        assert_eq!(out, "closed\n", "git inherited fd {fd}");
     }
 
     /// A repository that sets `log.showSignature` and its own `gpg.program` never gets that
