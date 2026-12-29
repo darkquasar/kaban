@@ -120,24 +120,6 @@ impl std::fmt::Debug for Catalog {
 }
 
 impl Catalog {
-    /// Create or open `kaban.kbx`, `kaban.kbx.alloc` and `kaban.kbx.pins/` beside `db_path`
-    /// and check that the database on `conn` holds the catalog tables, then take `conn` as the
-    /// writer connection (its capture triggers; [`Self::attach_writer`]). Called only once the
-    /// open admitted the database and published its version (spec 11 CMP-01) and, where it
-    /// admits a key, after the key ([`Self::create_artefacts`]): a refused project never gains
-    /// a catalog artefact. The artefacts are made durable and hole punching is probed once
-    /// (KER-11, [`Self::create_artefacts`]).
-    ///
-    /// # Errors
-    /// `StoreError::FileMode` for an artefact that cannot be created or is not of its type;
-    /// `StoreError::StorageFatal` for a failed sync of one; SQLite errors (a database without
-    /// the catalog tables among them).
-    pub(crate) fn open(db_path: &Path, conn: &mut Connection) -> Result<Self> {
-        let mut catalog = Self::open_as_is(db_path, conn)?;
-        catalog.open_writable(conn)?;
-        Ok(catalog)
-    }
-
     /// Create the container, the allocation lock and the pins directory where they are
     /// missing and sync them and their directory entries ([`kbx::create_artefacts`]), then
     /// probe hole punching unless [`Self::open_as_is`] already did. An open that admits a key
@@ -161,7 +143,7 @@ impl Catalog {
         Ok(())
     }
 
-    /// [`Self::open`] for an open that serves the database as it is (verification, doctor, a
+    /// Open the catalog for callers that serve the database as it is (verification, doctor, a
     /// host hook: they create nothing): the artefacts are used where they exist and never
     /// created. Commit, sediment and pins need the rows only. Where the container and its
     /// allocation lock exist, hole punching is probed (once, [`io::probe_hole_punch`]: it

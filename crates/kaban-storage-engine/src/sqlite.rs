@@ -789,17 +789,6 @@ impl SqliteStore {
             Some(path),
         ))
     }
-    /// Open the database at `path` with an explicit signer (the key is managed by the caller).
-    ///
-    /// # Errors
-    /// SQLite open/DDL errors.
-    pub fn open_with_signer(path: &Path, signer: Arc<dyn AuditSigner>) -> Result<Self> {
-        let (mut conn, db_id, report, live) =
-            Self::open_file(path, &ActorId::default(), Self::CAPABILITIES)?;
-        let catalog = Catalog::open(path, &mut conn)?;
-        Self::assemble(conn, catalog, db_id, signer, report, Some(live), Some(path))
-            .finish_text_projection()
-    }
     /// An in-memory store with an ephemeral random HMAC key (tests); the writer is `local`.
     ///
     /// # Errors
