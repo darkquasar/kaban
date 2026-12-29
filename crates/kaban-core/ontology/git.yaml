@@ -2,6 +2,8 @@
 # `git_history` producer writes. Ids derive from the workspace, the bound repository and the
 # commit (a Hunk adds its gated path and ranges), so a rerun rewrites nothing. The relations are
 # ordinary edges at `main` (none `per_commit`); `MENTIONS` is the core relation, not redeclared.
+# No extractor fills a Commit or Hunk (`extract.enabled: false`), so no extractor is offered a
+# relation leaving one (PC-20): the producer owns them.
 # Embedded with `include_str!`.
 ontology: git
 version: 1
@@ -10,6 +12,7 @@ kinds:
   Commit:
     description: "A commit of an indexed repository: sha, parent shas, committer time and gated subject only."
     props_schema: {type: object}
+    extract: {enabled: false}
     columns:
       - {name: sha, ty: text, indexed: true}
       - {name: parents, ty: text}
@@ -17,6 +20,7 @@ kinds:
   Hunk:
     description: "One changed line range of a commit's diff against its first parent (roots against the empty tree)."
     props_schema: {type: object}
+    extract: {enabled: false}
     columns:
       - {name: path, ty: text, indexed: true}
       - {name: old_start, ty: integer}

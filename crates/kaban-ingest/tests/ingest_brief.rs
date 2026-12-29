@@ -813,6 +813,14 @@ async fn golden_gliner_brief_advice_and_closed_schema() {
     )
     .await
     .unwrap();
+    // producer-owned rels (the git history's) are never offered to an extractor (PC-20)
+    let git_edges: Vec<_> = result
+        .target_schema
+        .allowed_edges
+        .iter()
+        .filter(|edge| edge[1].starts_with("git:"))
+        .collect();
+    assert_eq!(git_edges, [] as [&[String; 3]; 0]);
     // Gated static contract only: scratch-root-dependent keyed document/chunk identities
     // are exercised above rather than becoming unstable golden fields.
     insta::assert_json_snapshot!(
