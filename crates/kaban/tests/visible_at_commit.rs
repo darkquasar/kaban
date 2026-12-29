@@ -5,8 +5,9 @@
 //! memory producer's write is seen by search (`recall`), expansion (`traverse`) and a row read
 //! (`query`), and a delete stops all three from seeing the node, also from a surviving
 //! neighbour. The code producers run on the go-drivers fixture: a SCIP import is seen by an
-//! exact-key `code_definition`, `code_neighbours` and a `query` at `code@<head>`; a history
-//! index by `recall` of a subject, `traverse` of the commit, `intro` and the hunk's edge rows.
+//! exact-key and a by-name `code_definition`, `code_neighbours` and a `query` at
+//! `code@<head>`; a history index by `recall` of a subject, `traverse` of the commit, `intro`
+//! and the hunk's edge rows.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
@@ -138,6 +139,12 @@ fn api_put_link_and_delete_are_seen_by_a_long_lived_reader_at_return() {
     assert_eq!(
         read(&mut reader, OUT_EDGES, &kestrel),
         json!([[kestrel, "RELATES_TO", heron]])
+    );
+    let recalled = reader.call("recall", &json!({"query": "Kestrel ledger", "hops": 1}));
+    assert_eq!(
+        ids(recalled["results"].as_array().unwrap()),
+        [kestrel.as_str(), heron.as_str()],
+        "one hop from the kestrel reaches the heron: {recalled}"
     );
 
     // delete: gone from search, from the surviving neighbour's expansion and from rows
@@ -305,6 +312,17 @@ fn a_scip_import_is_seen_by_a_long_lived_reader_at_return() {
     assert_eq!(definition["ref"], scip("PostgresDriver#Open()."), "{found}");
     assert_eq!(definition["path"], "drivers/postgres.go", "{found}");
     assert_eq!(definition["label"], "Method", "{found}");
+
+    // search by name: the struct `pgConn` is the fixture's, defined in the same file
+    let named = reader.call(
+        "code_definition",
+        &json!({"target": {"label": "Struct", "name": "pgConn"}}),
+    );
+    assert_eq!(
+        (&named["definition"]["ref"], &named["definition"]["path"]),
+        (&json!(scip("pgConn#")), &json!("drivers/postgres.go")),
+        "{named}"
+    );
 
     // expand: every edge at `Open` one hop out, as the fixture's goldens list them
     let around = reader.call("code_neighbours", &open);

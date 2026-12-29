@@ -197,8 +197,29 @@ fn a_lost_container_rebuilds_on_reopen_and_a_reimport_restores_the_code_view() {
         json!([[kestrel, "RELATES_TO", heron]]),
         "{memory}"
     );
+    assert_eq!(
+        memory["expand"][0],
+        json!({
+            "nodes": [kestrel, heron],
+            "edges": [format!("{} \"RELATES_TO\" {}", json!(kestrel), json!(heron))],
+        }),
+        "{memory}"
+    );
     let code = code_answer(&mut reader);
     assert_ne!(code["isError"], json!(true), "{code}");
+    let found: Value = serde_json::from_str(code["content"][0]["text"].as_str().unwrap()).unwrap();
+    let open = format!(
+        "scip:scip-go gomod example.com/drivers {head} `example.com/drivers/drivers`/PostgresDriver#Open()."
+    );
+    assert_eq!(
+        (
+            &found["snapshot"]["commit"],
+            &found["definition"]["ref"],
+            &found["definition"]["path"]
+        ),
+        (&json!(head), &json!(open), &json!("drivers/postgres.go")),
+        "{found}"
+    );
     assert!(reader.finish().status.success());
 
     // Act: the container is lost while no process holds it, then an ordinary reopen
