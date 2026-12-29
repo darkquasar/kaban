@@ -1,7 +1,8 @@
-//! The git history producer (spec 11 T19 step 2a): Commit and Hunk rows with `IN_COMMIT`,
-//! `PARENT` and `TOUCHES`, on the three-commit fixture `fixtures/git/make.sh`, with the code
-//! views built by hand (no SCIP): `alpha` and `beta` at lines 0-2 and 4-6, one line lower at
-//! the third commit.
+//! The git history producer (spec 11 T19 steps 2a and 2b): Commit and Hunk rows with
+//! `IN_COMMIT`, `PARENT` and `TOUCHES`, and the Markdown hunks' history documents with
+//! `CHANGES`, chunk `TOUCHES` and `MENTIONS`, on the three-commit fixture `fixtures/git/make.sh`,
+//! with the code views built by hand (no SCIP): `alpha` and `beta` at lines 0-2 and 4-6, one
+//! line lower at the third commit.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
 mod common;
@@ -16,9 +17,13 @@ use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
     Actor, ChangeLogStore, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore,
-    IngestStore, NodeId, TraverseDirection, TraverseQuery, WorkspaceId, WriteBatch, WriteCtx,
+    IngestStore, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, TraverseDirection,
+    TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
 };
-use kaban_ingest::{HistoryRepo, HistoryReport, IngestError, index_history};
+use kaban_ingest::{
+    HistoryRepo, HistoryReport, IngestError, SourceId, WalkConfig, document_id, gate_path,
+    index_history,
+};
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
 
@@ -150,8 +155,9 @@ fn try_index(
         // as the CLI reads it: the catalog's one-repository binding
         code_bound: store.code_repository_is(repo_id).unwrap() == Some(true),
     };
+    let signer = store.signer();
     let store: Arc<dyn GraphStore> = store.clone();
-    index_history(&store, &policy(), &repo, range, &ctx())
+    index_history(&store, &policy(), signer.as_ref(), &repo, range, &ctx())
 }
 
 /// `git <args>` in `repo` with the fixture's identity and no user or system configuration.
@@ -293,7 +299,7 @@ fn history_writes_gated_commits_hunks_and_innermost_touches_and_reruns_add_only(
     let touches: Vec<_> = first
         .edges
         .iter()
-        .filter(|e| e.1 == "git:TOUCHES")
+        .filter(|e| e.1 == "git:TOUCHES" && e.2 != "Chunk")
         .map(|e| e.2.as_str())
         .collect();
     assert_eq!(touches, ["alpha", "alpha", "beta"]);
@@ -312,11 +318,183 @@ fn history_writes_gated_commits_hunks_and_innermost_touches_and_reruns_add_only(
     let touches: Vec<_> = second
         .edges
         .iter()
-        .filter(|e| e.1 == "git:TOUCHES")
+        .filter(|e| e.1 == "git:TOUCHES" && e.2 != "Chunk")
         .map(|e| e.2.as_str())
         .collect();
     assert_eq!(touches, ["alpha", "alpha", "beta", "beta"]);
     assert!(first.edges.iter().all(|e| second.edges.contains(e)));
+}
+
+/// The texts of the chunks the `docs/notes.md` hunk starting at new-side line `new_start`
+/// touches.
+fn touched_chunks(store: &dyn GraphStore, new_start: u64) -> Vec<String> {
+    let ws = WorkspaceId::default();
+    let hunks = store.list_nodes("git:Hunk", ws.as_str(), 0, 500).unwrap();
+    let hunk = hunks
+        .iter()
+        .find(|h| h.props["path"] == "docs/notes.md" && h.props["new_start"] == new_start)
+        .expect("the Markdown hunk");
+    let graph = store
+        .traverse(&TraverseQuery {
+            start_ids: vec![NodeId::parse(&hunk.id).unwrap()],
+            rels: vec!["git:TOUCHES".into()],
+            direction: TraverseDirection::Out,
+            ..TraverseQuery::default()
+        })
+        .unwrap();
+    let mut texts: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "Chunk")
+        .map(|n| n.text.clone())
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// Every `MENTIONS` edge as `(chunk text, symbol name, producer, method, score)`, sorted.
+fn mentions(store: &SqliteStore) -> Vec<(String, String, String, String, String)> {
+    let statement = Statement {
+        sql: "SELECT src, dst, producer, method, score FROM edges WHERE rel = 'MENTIONS'".into(),
+        params: Vec::new(),
+        view: ViewName::Main,
+    };
+    let set = store.query(&statement, &QueryLimits::default()).unwrap();
+    let cell = |c: &SqlValue| match c {
+        SqlValue::Text(t) => t.clone(),
+        other => format!("{other:?}"),
+    };
+    let text = |id: &SqlValue| {
+        let id = NodeId::parse(&cell(id)).unwrap();
+        store.get(&id, false).unwrap().unwrap().text
+    };
+    let mut out: Vec<_> = set
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                text(&r[0]),
+                text(&r[1]),
+                cell(&r[2]),
+                cell(&r[3]),
+                cell(&r[4]),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Each Markdown version is prepared and chunked under the path's one history document: the
+/// commit `CHANGES` it, each hunk `TOUCHES` the chunks its new-side lines fall in, and each
+/// chunk `MENTIONS` the view's symbols it names by an identifier-like word (step 2b).
+#[test]
+fn markdown_hunks_write_history_chunks_changes_touches_and_mentions() {
+    let s = Scratch::new("kaban-git-history", "docs");
+    let (repo, shas) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    import_view(&store, &shas[0], 0, 6);
+    import_view(&store, &shas[1], 0, 6);
+    import_view(&store, &shas[2], 1, 5);
+
+    let report = index(&store, &repo, "HEAD");
+    assert_eq!(report.documents_skipped, 0);
+    let ws = WorkspaceId::default();
+    let docs = store.list_nodes("Document", ws.as_str(), 0, 50).unwrap();
+    let paths: Vec<_> = docs.iter().map(|d| d.text.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["docs/notes.md"],
+        "one history document, the refused path none"
+    );
+    let f = facts(store.as_ref());
+    let changes: Vec<_> = f.edges.iter().filter(|e| e.1 == "git:CHANGES").collect();
+    assert_eq!(
+        changes.len(),
+        2,
+        "both Markdown commits change it: {changes:?}"
+    );
+    assert!(
+        changes
+            .iter()
+            .all(|e| e.0 == "git:Commit" && e.2 == "Document")
+    );
+
+    // one chunk per version: the first version's, then the second's with the added line
+    let mut chunks: Vec<_> = store
+        .list_nodes("Chunk", ws.as_str(), 0, 50)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    chunks.sort();
+    let (k2, k3) = (
+        "alpha returns ten.".to_owned(),
+        "alpha returns ten.\nbeta returns nothing.".to_owned(),
+    );
+    assert_eq!(chunks, [k2.clone(), k3.clone()]);
+    assert_eq!(touched_chunks(store.as_ref(), 1), std::slice::from_ref(&k2));
+    assert_eq!(touched_chunks(store.as_ref(), 4), std::slice::from_ref(&k3));
+
+    // lowercase single words: method symbol, score 6000 * 1/2 over one target
+    let m = |chunk: &str, symbol: &str| {
+        let (producer, method) = ("git_history".to_owned(), "symbol".to_owned());
+        (
+            chunk.to_owned(),
+            symbol.to_owned(),
+            producer,
+            method,
+            "Real(0.3)".to_owned(),
+        )
+    };
+    assert_eq!(
+        mentions(&store),
+        [m(&k2, "alpha"), m(&k3, "alpha"), m(&k3, "beta")]
+    );
+
+    // a rerun writes nothing
+    let head = store.changes_head().unwrap();
+    assert_eq!(index(&store, &repo, "HEAD"), report);
+    assert_eq!(store.changes_head().unwrap(), head, "a rerun is a no-op");
+}
+
+/// A history run writes its documents under their own source: the live Document of the same
+/// path, ingested from the working tree, keeps its row and its chunks (Q5).
+#[test]
+fn history_documents_leave_the_live_document_untouched() {
+    let rig = common::real::rig("kaban-git-history", "live");
+    let (repo, _) = fixture(&rig.root);
+    let mut cfg = WalkConfig::new(repo.clone());
+    cfg.roots = vec![repo.join("docs")];
+    rig.run_with(&cfg);
+    let path = gate_path(&Policy::empty(), "docs/notes.md").unwrap();
+    let live = document_id(&SourceId::new(&WorkspaceId::default(), &path));
+    let row = |id: &NodeId| {
+        let node = rig.store.get(id, false).unwrap();
+        node.map(|n| serde_json::to_value(n).unwrap())
+    };
+    let before = row(&live).expect("the live document");
+
+    index(&rig.store, &repo, "HEAD");
+
+    assert_eq!(
+        row(&live).as_ref(),
+        Some(&before),
+        "the live Document is untouched"
+    );
+    for chunk in before["props"]["chunk_ids"].as_array().unwrap() {
+        let chunk = NodeId::parse(chunk.as_str().unwrap()).unwrap();
+        assert!(row(&chunk).is_some(), "a live chunk stays live");
+    }
+    let ws = WorkspaceId::default();
+    let notes = rig
+        .store
+        .list_nodes("Document", ws.as_str(), 0, 50)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.text == "docs/notes.md")
+        .count();
+    assert_eq!(notes, 2, "the history document beside the live one");
 }
 
 #[test]
@@ -358,7 +536,12 @@ fn a_view_bound_to_another_repository_is_no_view() {
 
     let report = try_index(&store, &repo, "another-clone", "HEAD").unwrap();
     assert_eq!(report.without_view, shas, "counted, every commit");
-    assert_eq!(count(&facts(store.as_ref()), "TOUCHES"), 0);
+    let f = facts(store.as_ref());
+    let symbols = f
+        .edges
+        .iter()
+        .filter(|e| e.1 == "git:TOUCHES" && e.2 != "Chunk");
+    assert_eq!(symbols.count(), 0, "chunks only: {:?}", f.edges);
 }
 
 /// Paths git writes unquoted with a separator tab, quoted, or not as UTF-8; a hunk header with

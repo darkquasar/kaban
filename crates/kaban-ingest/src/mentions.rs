@@ -179,33 +179,12 @@ pub fn build_dictionary_at(
     cfg: &Gazetteer,
     head: Option<&kaban_api::KabanApi>,
 ) -> Result<Dictionary, crate::IngestError> {
-    let mut patterns: BTreeMap<String, BTreeMap<String, (NodeId, Method, String)>> =
-        BTreeMap::new();
-    let mut sources = BTreeSet::new();
+    let mut terms = Terms::default();
     let mut symbols: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
     let mut document_count = 0_u32;
     let mut document_frequency = BTreeMap::<String, u32>::new();
     let mut insert = |raw: &str, target: &NodeId, method: Method, source: DictSource| {
-        let Some(safe) = admitted(policy, raw) else {
-            return;
-        };
-        let normalized = norm_term(&safe, true);
-        if normalized.len() < cfg.min_pattern_len as usize {
-            return;
-        }
-        // Short stopwords are not entities, even when a record has that title.
-        if normalized.chars().count() <= cfg.common_word_max_len as usize
-            && ["the", "and", "for", "with", "from", "this", "that", "into"]
-                .contains(&normalized.as_str())
-        {
-            return;
-        }
-        sources.insert(source);
-        patterns
-            .entry(normalized)
-            .or_default()
-            .entry(target.to_string())
-            .or_insert_with(|| (target.clone(), method, safe));
+        terms.insert(policy, cfg, raw, target, method, source);
     };
     for kind in store
         .schema()?
@@ -373,62 +352,118 @@ pub fn build_dictionary_at(
             }
         }
     }
-    let patterns: Vec<Pattern> = patterns
-        .into_iter()
-        .filter(|(normalized, targets)| {
-            let lowercase_word = targets
-                .values()
-                .all(|(_, _, surface)| surface.chars().all(char::is_lowercase));
-            !(lowercase_word && frequent(normalized))
-        })
-        .map(|(normalized, targets)| {
-            let ambiguous = targets.len() > cfg.max_targets as usize;
-            let (targets, surfaces) = targets
-                .into_values()
-                .map(|(id, method, surface)| ((id, method), surface))
-                .unzip();
-            Pattern {
-                normalized,
-                targets,
-                ambiguous,
-                surfaces,
-            }
-        })
-        .collect();
-    #[cfg(target_os = "linux")]
-    let sampler = BuildSampler::start();
-    let automaton = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
-        .prefilter(true)
-        .build(patterns.iter().map(|p| &p.normalized));
-    #[cfg(target_os = "linux")]
-    let (build_peak_delta, build_hwm_delta) = sampler.finish();
-    // Existing integer telemetry uses zero for unavailable observations. Retained
-    // automaton bytes remain measured and enforce the configured budget everywhere.
-    #[cfg(not(target_os = "linux"))]
-    let (build_peak_delta, build_hwm_delta) = (0, 0);
-    let automaton =
-        automaton.map_err(|_| crate::IngestError::Config("gazetteer build failed".into()))?;
-    let memory_usage = automaton.memory_usage();
-    let mut digest = blake3::Hasher::new();
-    for pattern in &patterns {
-        digest.update(pattern.normalized.as_bytes());
-        digest.update(&[0]);
-        for (id, method) in &pattern.targets {
-            digest.update(id.as_str().as_bytes());
-            digest.update(method.as_str().as_bytes());
+    terms.finish(cfg, frequent)
+}
+
+/// The gated terms of a dictionary being built: each normalized pattern with its targets.
+#[derive(Default)]
+struct Terms {
+    patterns: BTreeMap<String, BTreeMap<String, (NodeId, Method, String)>>,
+    sources: BTreeSet<DictSource>,
+}
+
+impl Terms {
+    /// Add `raw` for `target` unless the policy rejects it, it normalizes too short, or it is a
+    /// short stopword; a redacted term is kept in its masked form.
+    fn insert(
+        &mut self,
+        policy: &Policy,
+        cfg: &Gazetteer,
+        raw: &str,
+        target: &NodeId,
+        method: Method,
+        source: DictSource,
+    ) {
+        let Some(safe) = admitted(policy, raw) else {
+            return;
+        };
+        let normalized = norm_term(&safe, true);
+        if normalized.len() < cfg.min_pattern_len as usize {
+            return;
         }
+        // Short stopwords are not entities, even when a record has that title.
+        if normalized.chars().count() <= cfg.common_word_max_len as usize
+            && ["the", "and", "for", "with", "from", "this", "that", "into"]
+                .contains(&normalized.as_str())
+        {
+            return;
+        }
+        self.sources.insert(source);
+        self.patterns
+            .entry(normalized)
+            .or_default()
+            .entry(target.to_string())
+            .or_insert_with(|| (target.clone(), method, safe));
     }
-    Ok(Dictionary {
-        patterns,
-        automaton,
-        memory_usage,
-        build_peak_delta,
-        build_hwm_delta,
-        sources: sources.into_iter().collect(),
-        fingerprint: digest.finalize().to_hex().to_string(),
-    })
+
+    /// The dictionary of the terms: a lowercase word `frequent` in the corpus is dropped, a
+    /// pattern with more than `max_targets` targets is ambiguous.
+    ///
+    /// # Errors
+    /// An automaton construction failure (fixed content-free text).
+    fn finish(
+        self,
+        cfg: &Gazetteer,
+        frequent: impl Fn(&str) -> bool,
+    ) -> Result<Dictionary, crate::IngestError> {
+        let Self { patterns, sources } = self;
+        let patterns: Vec<Pattern> = patterns
+            .into_iter()
+            .filter(|(normalized, targets)| {
+                let lowercase_word = targets
+                    .values()
+                    .all(|(_, _, surface)| surface.chars().all(char::is_lowercase));
+                !(lowercase_word && frequent(normalized))
+            })
+            .map(|(normalized, targets)| {
+                let ambiguous = targets.len() > cfg.max_targets as usize;
+                let (targets, surfaces) = targets
+                    .into_values()
+                    .map(|(id, method, surface)| ((id, method), surface))
+                    .unzip();
+                Pattern {
+                    normalized,
+                    targets,
+                    ambiguous,
+                    surfaces,
+                }
+            })
+            .collect();
+        #[cfg(target_os = "linux")]
+        let sampler = BuildSampler::start();
+        let automaton = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .prefilter(true)
+            .build(patterns.iter().map(|p| &p.normalized));
+        #[cfg(target_os = "linux")]
+        let (build_peak_delta, build_hwm_delta) = sampler.finish();
+        // Existing integer telemetry uses zero for unavailable observations. Retained
+        // automaton bytes remain measured and enforce the configured budget everywhere.
+        #[cfg(not(target_os = "linux"))]
+        let (build_peak_delta, build_hwm_delta) = (0, 0);
+        let automaton =
+            automaton.map_err(|_| crate::IngestError::Config("gazetteer build failed".into()))?;
+        let memory_usage = automaton.memory_usage();
+        let mut digest = blake3::Hasher::new();
+        for pattern in &patterns {
+            digest.update(pattern.normalized.as_bytes());
+            digest.update(&[0]);
+            for (id, method) in &pattern.targets {
+                digest.update(id.as_str().as_bytes());
+                digest.update(method.as_str().as_bytes());
+            }
+        }
+        Ok(Dictionary {
+            patterns,
+            automaton,
+            memory_usage,
+            build_peak_delta,
+            build_hwm_delta,
+            sources: sources.into_iter().collect(),
+            fingerprint: digest.finalize().to_hex().to_string(),
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -583,7 +618,39 @@ pub fn find_mentions(dict: &Dictionary, chunk: &NodeId, text: &str) -> Vec<Menti
     mentions.into_iter().map(|(mention, _)| mention).collect()
 }
 
+/// A dictionary of symbol names only (the git history producer's): each `(name, symbol)` term
+/// gated and filtered as [`build_dictionary`]'s, method `symbol`, no corpus frequency cut.
+///
+/// # Errors
+/// An automaton construction failure (fixed content-free text).
+pub(crate) fn symbol_dictionary(
+    policy: &Policy,
+    names: &[(String, NodeId)],
+) -> Result<Dictionary, crate::IngestError> {
+    let cfg = Gazetteer::default();
+    let mut terms = Terms::default();
+    for (name, symbol) in names {
+        terms.insert(
+            policy,
+            &cfg,
+            name,
+            symbol,
+            Method::Symbol,
+            DictSource::V4Symbols,
+        );
+    }
+    terms.finish(&cfg, |_| false)
+}
+
 pub(crate) fn append_mentions(batch: &mut WriteBatch, mentions: &[Mention], source_id: &str) {
+    batch
+        .ops
+        .extend(mention_edges(mentions, Producer::Gazetteer, source_id));
+}
+
+/// The `MENTIONS` edges of `mentions`, stamped `producer` and `source_id`: one per (chunk,
+/// target), ambiguous candidates none.
+pub(crate) fn mention_edges(mentions: &[Mention], producer: Producer, source_id: &str) -> Vec<Op> {
     // A triple is one edge, not one edge per occurrence. Prefer the
     // strongest occurrence, breaking ties by the first original byte position.
     let mut selected = BTreeMap::new();
@@ -599,9 +666,10 @@ pub(crate) fn append_mentions(batch: &mut WriteBatch, mentions: &[Mention], sour
             })
             .or_insert(mention);
     }
-    for mention in selected.into_values() {
-        // the producer edge names its producer and source; the store moves them into the
-        // scoring columns with the method, score and span (`apply_batch`)
-        batch.ops.push(Op::UpsertEdge { src: mention.chunk.clone(), dst: mention.target.clone(), rel: "MENTIONS".into(), props: Some(json!({"producer": Producer::Gazetteer.as_str(), "source_id": source_id, "method": mention.method.as_str(), "offset": mention.offset, "len": mention.len, "score": mention.score.0})) });
-    }
+    // the producer edge names its producer and source; the store moves them into the
+    // scoring columns with the method, score and span (`apply_batch`)
+    selected
+        .into_values()
+        .map(|mention| Op::UpsertEdge { src: mention.chunk.clone(), dst: mention.target.clone(), rel: "MENTIONS".into(), props: Some(json!({"producer": producer.as_str(), "source_id": source_id, "method": mention.method.as_str(), "offset": mention.offset, "len": mention.len, "score": mention.score.0})) })
+        .collect()
 }

@@ -93,7 +93,14 @@ pub(crate) fn run(mut cli: Cli, flags: &Flags, format: Format) -> ExitCode {
         code_bound,
     };
     let ctx = WriteCtx::new(api.workspace().clone(), Actor::Agent).with_durability(durability);
-    let code = match index_history(api.store(), &policy, &history, &flags.range, &ctx) {
+    let code = match index_history(
+        api.store(),
+        &policy,
+        api.signer().as_ref(),
+        &history,
+        &flags.range,
+        &ctx,
+    ) {
         Ok(report) => {
             let failed: Vec<_> = report
                 .failed
@@ -106,6 +113,7 @@ pub(crate) fn run(mut cli: Cli, flags: &Flags, format: Format) -> ExitCode {
                 "paths_refused": report.paths_refused,
                 "without_view": report.without_view,
                 "failed": failed,
+                "documents_skipped": report.documents_skipped,
             });
             if output::print_json(&doc, format).is_err() {
                 output::print_error(output::SERIALIZATION_FAILED);

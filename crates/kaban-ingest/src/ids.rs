@@ -139,6 +139,26 @@ pub(crate) fn hunk_id(commit: &NodeId, path: &crate::GatedPath, ranges: [u32; 4]
     )
 }
 
+/// The source of a path's history documents (spec 11 T19 Q5, amendment 3): its own hash domain
+/// over the workspace, the bound repository and the gated path. A history run never writes
+/// under the live document's [`SourceId::new`], and one source spans every commit, so a chunk
+/// unchanged between two versions keeps its id.
+pub(crate) fn history_source_id(
+    workspace: &WorkspaceId,
+    repo: &str,
+    path: &crate::GatedPath,
+) -> SourceId {
+    let digest = blake3::hash(&preimage(
+        "history-source",
+        &[
+            workspace.as_str().as_bytes(),
+            repo.as_bytes(),
+            path.relative_path().as_bytes(),
+        ],
+    ));
+    SourceId::from_hex(digest.to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

@@ -10,14 +10,19 @@
 //!     |   git diff-tree -p -U0 <first parent | empty tree> <commit>
 //!     |   policy: path gated before hashing/storing, subject masked or dropped
 //!     |   code@<commit> view? => innermost symbols of each hunk's new-side lines (TOUCHES)
+//!     |   per changed Markdown path: git cat-file blob => prepare_document under the path's
+//!     |     history source => Document/Section/Chunk rows, Commit -CHANGES-> Document,
+//!     |     Hunk -TOUCHES-> chunks in its byte span, Chunk -MENTIONS-> view symbols it names
 //!     v
 //!   apply_batch (EdgeDiff::None, edges stamped git_history)  =>  main, visible at commit
 //! ```
 //!
 //! Every write is additive: a batch upserts rows under derived ids and names no edge diff, so a
 //! rerun writes nothing new, a partial run never deletes an older fact, and a code view imported
-//! later lets a rerun add the `TOUCHES` edges a first run could not. `PARENT` joins two stored
-//! commits whichever arrives second.
+//! later lets a rerun add the `TOUCHES` and `MENTIONS` edges a first run could not. `PARENT`
+//! joins two stored commits whichever arrives second. A history document lives under its own
+//! source (never the live document's), and a row already stored is not rewritten (the first
+//! writer keeps it): later versions add only the chunks they changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -27,15 +32,21 @@ use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
 use kaban_core::git;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
-    CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
+    CodeKind, CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
 };
-use kaban_policy::Policy;
+use kaban_policy::{AuditSigner, Policy};
 use serde_json::{Value, json};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::gate::gate_text;
 use crate::hash::gate_path;
-use crate::ids::{commit_id, hunk_id};
-use crate::{GatedPath, IngestError};
+use crate::ids::{commit_id, history_source_id, hunk_id};
+use crate::mentions::{find_mentions, mention_edges, symbol_dictionary};
+use crate::{
+    ChunkConfig, ExtractCtx, Format, GatedPath, IngestConfig, IngestError, PrepareRequest,
+    PreparedDocument, build_batch, prepare_document,
+};
 
 /// The tree of a commit with no parent (SHA-1 repositories, the only kind kaban names).
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -73,6 +84,9 @@ pub struct HistoryReport {
     /// Commits whose metadata or diff git could not produce (over the output cap among them),
     /// with the failure class; their rows are not written.
     pub failed: Vec<(String, String)>,
+    /// Markdown versions with no chunks: git could not produce the blob, or the document
+    /// pipeline blocked or failed it. Their commit and hunks are indexed.
+    pub documents_skipped: usize,
 }
 
 /// Index every commit of `range` (git revision-range syntax) of `repo` into `store`.
@@ -85,6 +99,7 @@ pub struct HistoryReport {
 pub fn index_history(
     store: &Arc<dyn GraphStore>,
     policy: &Policy,
+    signer: &dyn AuditSigner,
     repo: &HistoryRepo<'_>,
     range: &str,
     ctx: &WriteCtx,
@@ -112,8 +127,8 @@ pub fn index_history(
     let mut run = Run {
         store,
         policy,
-        repo_id: repo.repo_id,
-        code_bound: repo.code_bound,
+        signer,
+        repo,
         ctx,
         children: stored_children(store.as_ref(), repo.repo_id, ctx)?,
         report: HistoryReport::default(),
@@ -187,6 +202,22 @@ impl HistoryRepo<'_> {
         }
     }
 
+    /// The blob at `path` in `commit`, git admitted again for it; failures as [`Self::query`].
+    fn blob(
+        &self,
+        commit: &str,
+        path: &GatedPath,
+    ) -> Result<Result<Vec<u8>, git::GitError>, IngestError> {
+        let exec = (self.admit)().ok_or_else(|| IngestError::History("git not admitted".into()))?;
+        let path = path.relative_path();
+        match git::blob(exec, self.inherited_fds, self.root, commit, path) {
+            Err(git::GitError::Spawn(cause)) => Err(IngestError::History(format!(
+                "git could not be started: {cause}"
+            ))),
+            other => Ok(other),
+        }
+    }
+
     /// [`Self::query`] whose every failure is the run's.
     fn query_all(&self, args: &[&str]) -> Result<Vec<u8>, IngestError> {
         self.query(args)?
@@ -198,9 +229,9 @@ impl HistoryRepo<'_> {
 struct Run<'a> {
     store: &'a Arc<dyn GraphStore>,
     policy: &'a Policy,
-    repo_id: &'a str,
-    /// [`HistoryRepo::code_bound`].
-    code_bound: bool,
+    /// Keys the document pipeline's hashes.
+    signer: &'a dyn AuditSigner,
+    repo: &'a HistoryRepo<'a>,
     ctx: &'a WriteCtx,
     /// Stored commits by parent sha, read once at the start.
     children: BTreeMap<String, Vec<NodeId>>,
@@ -209,10 +240,12 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Write `commit` and the hunks of its `diff` in one batch: its row, its hunks with
-    /// `IN_COMMIT` and `TOUCHES`, `PARENT` to every stored parent and from every stored child.
+    /// `IN_COMMIT` and `TOUCHES`, `PARENT` to every stored parent and from every stored child,
+    /// and each changed Markdown path's version ([`Self::document`]).
     fn commit(&mut self, commit: &Commit, diff: &[u8]) -> Result<(), IngestError> {
         let sha = commit.sha.as_str();
-        let view = if self.code_bound {
+        let repo_id = self.repo.repo_id;
+        let view = if self.repo.code_bound {
             SqliteCodeReader::at(self.store.clone(), ViewName::Code(commit.sha.clone()))
         } else {
             // the store's code is another repository's (or none): no view is this commit's
@@ -227,7 +260,7 @@ impl Run<'_> {
             Err(e) => return Err(IngestError::History(format!("{sha}: {e}"))),
         };
         let ws = &self.ctx.workspace_id;
-        let id = commit_id(ws, self.repo_id, sha);
+        let id = commit_id(ws, repo_id, sha);
         // a refused subject is dropped, a redacted one masked; the commit is indexed either way
         let subject = gate_text(self.policy, &commit.subject)
             .map_or_else(|_| String::new(), |(s, _)| s.into_owned());
@@ -246,14 +279,16 @@ impl Run<'_> {
         }];
         let mut edges = Vec::new();
         for parent in &commit.parents {
-            let parent = commit_id(ws, self.repo_id, parent);
+            let parent = commit_id(ws, repo_id, parent);
             if self.store.get(&parent, false)?.is_some() {
-                edges.push((id.clone(), parent, "git:PARENT"));
+                edges.push(edge(&id, &parent, "git:PARENT"));
             }
         }
         for child in self.children.get(sha).into_iter().flatten() {
-            edges.push((child.clone(), id.clone(), "git:PARENT"));
+            edges.push(edge(child, &id, "git:PARENT"));
         }
+        // the Markdown hunks of each path still on the new side, for its document version
+        let mut documents: BTreeMap<String, Vec<(NodeId, Hunk)>> = BTreeMap::new();
         for hunk in parse_hunks(diff, self.policy, &mut self.report) {
             let hunk_id = hunk_id(&id, &hunk.path, hunk.ranges);
             let [old_start, old_len, new_start, new_len] = hunk.ranges;
@@ -272,22 +307,138 @@ impl Run<'_> {
                     ..NewNode::default()
                 },
             });
-            edges.push((hunk_id.clone(), id.clone(), "git:IN_COMMIT"));
+            edges.push(edge(&hunk_id, &id, "git:IN_COMMIT"));
             for symbol in touched(reader.as_ref(), &hunk)? {
-                edges.push((hunk_id.clone(), symbol, "git:TOUCHES"));
+                edges.push(edge(&hunk_id, &symbol, "git:TOUCHES"));
             }
             self.report.hunks += 1;
+            if hunk.in_new && is_markdown(hunk.path.relative_path()) {
+                let path = hunk.path.relative_path().to_owned();
+                documents.entry(path).or_default().push((hunk_id, hunk));
+            }
         }
-        ops.extend(edges.into_iter().map(|(src, dst, rel)| Op::UpsertEdge {
-            src,
-            dst,
-            rel: rel.into(),
-            props: Some(stamp()),
-        }));
+        for hunks in documents.values() {
+            self.document(commit, &id, hunks, reader.as_ref(), &mut ops, &mut edges)?;
+        }
+        ops.append(&mut edges);
         // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
         self.store
             .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
         self.report.commits.push(sha.to_owned());
+        Ok(())
+    }
+
+    /// The version at `commit` of the Markdown path of `hunks` (each with its id): its blob
+    /// prepared under the path's history source, the rows not yet stored added to `nodes`,
+    /// and to `edges` `CHANGES` from the commit (`commit_id`), each hunk's `TOUCHES`
+    /// to the chunks its new-side lines fall in, and with a view `MENTIONS` from each chunk to
+    /// the view's symbols it names. A blob git cannot produce, or a version the pipeline
+    /// blocks or fails, is counted in [`HistoryReport::documents_skipped`].
+    fn document(
+        &mut self,
+        commit: &Commit,
+        commit_id: &NodeId,
+        hunks: &[(NodeId, Hunk)],
+        reader: Option<&SqliteCodeReader>,
+        nodes: &mut Vec<Op>,
+        edges: &mut Vec<Op>,
+    ) -> Result<(), IngestError> {
+        let Some((_, first)) = hunks.first() else {
+            return Ok(());
+        };
+        let path = &first.path;
+        let Ok(bytes) = self.repo.blob(commit.sha.as_str(), path)? else {
+            self.report.documents_skipped += 1;
+            return Ok(());
+        };
+        let ws = &self.ctx.workspace_id;
+        let source = history_source_id(ws, self.repo.repo_id, path);
+        let request = PrepareRequest {
+            source: &source,
+            path,
+            format: Format::Markdown,
+            size: bytes.len() as u64,
+            mtime: commit.committed_at,
+            bytes: &bytes,
+            config_hash: "",
+        };
+        let cfg = IngestConfig::default();
+        let deadline = Instant::now() + cfg.doc_timeout;
+        let extract = ExtractCtx::new(CancellationToken::new(), deadline, source.clone());
+        let chunking = ChunkConfig::default();
+        let prepared = prepare_document(self.policy, self.signer, &extract, &request, &chunking);
+        let Ok(PreparedDocument::Ready { graph }) = prepared else {
+            self.report.documents_skipped += 1;
+            return Ok(());
+        };
+        for op in build_batch(&graph, &[], None, &[], &cfg, ws).ops {
+            match op {
+                // the first writer keeps the row: a live, older or forgotten row stays as is
+                Op::UpsertNode { ref id, .. } if self.store.get(id, true)?.is_some() => {}
+                Op::UpsertEdge {
+                    src,
+                    dst,
+                    rel,
+                    props,
+                } => edges.push(Op::UpsertEdge {
+                    src,
+                    dst,
+                    rel,
+                    props: props.or_else(|| Some(stamp())),
+                }),
+                op => nodes.push(op),
+            }
+        }
+        edges.push(edge(commit_id, &graph.document.id, "git:CHANGES"));
+        let chunks: Vec<_> = graph.sections.iter().flat_map(|s| &s.chunks).collect();
+        let lines = line_starts(&bytes);
+        for (hunk_id, hunk) in hunks {
+            let (from, to) = hunk.new_lines();
+            let start = lines.get(from as usize).copied().unwrap_or(bytes.len());
+            let end = lines.get(to as usize + 1).copied().unwrap_or(bytes.len());
+            let (start, end) = (start as u64, end as u64);
+            for chunk in chunks
+                .iter()
+                .filter(|c| c.props.byte_start < end && c.props.byte_end > start)
+            {
+                edges.push(edge(hunk_id, &chunk.id, "git:TOUCHES"));
+            }
+        }
+        let Some(reader) = reader else {
+            return Ok(());
+        };
+        // the view's symbols each identifier-like word of the version names exactly
+        let read = |e: ReadError| IngestError::History(format!("code view: {e}"));
+        let mut words = BTreeSet::new();
+        let mut names = Vec::new();
+        for chunk in &chunks {
+            for word in chunk
+                .props
+                .text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+            {
+                if !identifier_like(word) || !words.insert(word) {
+                    continue;
+                }
+                for row in reader.by_name(word).map_err(read)? {
+                    if row.kind == CodeKind::Symbol && !row.external {
+                        names.push((word.to_owned(), row.id));
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let dictionary = symbol_dictionary(self.policy, &names)?;
+        for chunk in &chunks {
+            let mentions = find_mentions(&dictionary, &chunk.id, &chunk.props.text);
+            edges.extend(mention_edges(
+                &mentions,
+                Producer::GitHistory,
+                source.as_str(),
+            ));
+        }
         Ok(())
     }
 }
@@ -507,4 +658,53 @@ fn touched(
 /// The producer stamp every history edge carries (the store moves it to the edge's column).
 fn stamp() -> Value {
     json!({"producer": Producer::GitHistory.as_str()})
+}
+
+/// A history edge `src -rel-> dst`, stamped.
+fn edge(src: &NodeId, dst: &NodeId, rel: &str) -> Op {
+    Op::UpsertEdge {
+        src: src.clone(),
+        dst: dst.clone(),
+        rel: rel.into(),
+        props: Some(stamp()),
+    }
+}
+
+/// A path the Markdown extractor reads (as the walker chooses it).
+fn is_markdown(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// A word shaped like a code identifier (S5's filter): 4 or more ASCII letters, digits and
+/// underscores starting with a letter, snake case (no capital) or camel case (a capital
+/// first, a lowercase letter somewhere): `alpha`, `build_dictionary`, `SqliteStore`; not a
+/// prose capital-only word like `NONE`.
+fn identifier_like(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let Some(first) = bytes.first().filter(|_| bytes.len() >= 4) else {
+        return false;
+    };
+    let shaped = first.is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let snake = !bytes.iter().any(u8::is_ascii_uppercase);
+    let camel = first.is_ascii_uppercase() && bytes.iter().any(u8::is_ascii_lowercase);
+    shaped && (snake || camel)
+}
+
+/// The byte offset of every line start of `bytes` (line 0 at 0).
+fn line_starts(bytes: &[u8]) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .map(|(i, _)| i + 1),
+        )
+        .collect()
 }

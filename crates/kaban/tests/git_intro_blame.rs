@@ -1,9 +1,9 @@
 //! `intro` and `blame` (spec 11 T19, GIT-02, GIT-05, QRY-09) on the three-commit fixture of
 //! `kaban-ingest/tests/fixtures/git/make.sh`, checked against real `git log -S`, `git log -L`
 //! and `git blame`. The code views are built by hand (no SCIP): `alpha` and `beta` in
-//! `src/lib.rs`, one line lower at the third commit. The two `docs/notes.md` chunks and their
-//! `MENTIONS` are written by hand as the history producer's document step will write them:
-//! the second commit's chunk names `alpha`, the third commit's names `alpha` and `beta`.
+//! `src/lib.rs`, one line lower at the third commit. The history producer writes the two
+//! `docs/notes.md` chunks and their `MENTIONS`: the second commit's chunk names `alpha`, the
+//! third commit's names `alpha` and `beta` (`beta` only when the views hold it).
 //!
 //! ```text
 //!   c1 Add alpha and beta        alpha, beta           (no doc)
@@ -27,13 +27,11 @@ use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
     Actor, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore, IngestStore,
-    MemoryStore, NewNode, NodeId, Op, QueryLimits, SqlValue, Statement, ViewName, WorkspaceId,
-    WriteBatch, WriteCtx,
+    WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_ingest::{HistoryRepo, index_history};
 use kaban_policy::Policy;
 use kaban_store_sqlite::SqliteStore;
-use serde_json::json;
 
 const REPO: &str = "fixture-repo";
 
@@ -166,83 +164,8 @@ fn import_view(store: &SqliteStore, sha: &str, shift: u32, beta_end: Option<u32>
     store.apply_batch(batch, &ctx()).unwrap();
 }
 
-/// One statement at `main`, its rows as text cells.
-fn rows(store: &SqliteStore, sql: &str) -> Vec<Vec<String>> {
-    let statement = Statement {
-        sql: sql.to_owned(),
-        params: Vec::new(),
-        view: ViewName::Main,
-    };
-    let set = store.query(&statement, &QueryLimits::default()).unwrap();
-    set.rows
-        .iter()
-        .map(|r| {
-            r.iter()
-                .map(|c| match c {
-                    SqlValue::Text(t) => t.clone(),
-                    other => format!("{other:?}"),
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// The document step's rows for `docs/notes.md`: chunk K2 (touched at c2) names `alpha`,
-/// chunk K3 (touched at c3) names `alpha` and `beta`.
-fn write_chunks(store: &SqliteStore, c: &[String]) {
-    let hunk = |sha: &str| {
-        rows(
-            store,
-            &format!(
-                "SELECT h.id FROM \"git:Hunk\" AS h JOIN \"git:IN_COMMIT\" AS ic ON ic.src = h.id \
-                 JOIN \"git:Commit\" AS k ON k.id = ic.dst \
-                 WHERE h.path = 'docs/notes.md' AND k.sha = '{sha}'"
-            ),
-        )[0][0]
-            .clone()
-    };
-    let symbol = |name: &str| {
-        rows(
-            store,
-            &format!("SELECT id FROM \"code:Symbol\" WHERE name = '{name}'"),
-        )[0][0]
-            .clone()
-    };
-    let id = |s: &str| NodeId::parse(s).unwrap();
-    let (k2, k3) = (NodeId::new(), NodeId::new());
-    let chunk = |id: &NodeId, text: &str| Op::UpsertNode {
-        id: id.clone(),
-        node: NewNode {
-            kind: "Chunk".into(),
-            text: text.into(),
-            ..NewNode::default()
-        },
-    };
-    let edge = |src: NodeId, dst: NodeId, rel: &str, rank: Option<u32>| Op::UpsertEdge {
-        src,
-        dst,
-        rel: rel.into(),
-        props: Some(match rank {
-            Some(rank) => json!({"producer": "git_history", "method": "symbol", "score": rank}),
-            None => json!({"producer": "git_history"}),
-        }),
-    };
-    let ops = vec![
-        chunk(&k2, "# Notes\n\nalpha returns ten."),
-        chunk(&k3, "# Notes\n\nalpha returns ten.\nbeta returns nothing."),
-        edge(id(&hunk(&c[1])), k2.clone(), "git:TOUCHES", None),
-        edge(id(&hunk(&c[2])), k3.clone(), "git:TOUCHES", None),
-        edge(k2.clone(), id(&symbol("alpha")), "MENTIONS", Some(6000)),
-        edge(k3.clone(), id(&symbol("alpha")), "MENTIONS", Some(3000)),
-        edge(k3, id(&symbol("beta")), "MENTIONS", Some(3000)),
-    ];
-    store
-        .apply_batch(WriteBatch::new(WorkspaceId::default(), ops), &ctx())
-        .unwrap();
-}
-
 /// The fixture indexed into a store under `s`: views of every commit (with `beta` only when
-/// `host_sees_beta`), the history, the document rows; the service pinned to the head.
+/// `host_sees_beta`), the history with its document rows; the service pinned to the head.
 struct Indexed {
     repo: PathBuf,
     commits: Vec<String>,
@@ -276,11 +199,16 @@ fn indexed(s: &Scratch, host_sees_beta: bool) -> Indexed {
         code_bound: true,
     };
     let dyn_store: Arc<dyn GraphStore> = store.clone();
-    let report = index_history(&dyn_store, &policy(), &history, "HEAD", &ctx()).unwrap();
+    let report = index_history(
+        &dyn_store,
+        &policy(),
+        store.signer().as_ref(),
+        &history,
+        "HEAD",
+        &ctx(),
+    )
+    .unwrap();
     assert_eq!(report.commits, commits);
-    if host_sees_beta {
-        write_chunks(&store, &commits);
-    }
     let api = KabanApi::with_config(
         store.clone(),
         policy(),
@@ -367,7 +295,8 @@ fn intro_and_blame_answer_like_git_log_and_git_blame() {
     );
     assert_ne!(k2.chunk.as_ref().unwrap().id, k3.chunk.as_ref().unwrap().id);
     let score = k2.chunk.as_ref().unwrap().score;
-    assert!(score.is_some_and(|s| (s - 0.6).abs() < 1e-9), "{score:?}");
+    // a lowercase single word: 6000 halved, over one target
+    assert!(score.is_some_and(|s| (s - 0.3).abs() < 1e-9), "{score:?}");
 
     // 4. blame src/lib.rs:2 (0-based, alpha's `10` at the head) by enclosing range: alpha's
     // answer, and `git blame` names c2 for that line
