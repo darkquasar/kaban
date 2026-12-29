@@ -1,0 +1,411 @@
+//! The git history producer (spec 11 T19, GIT-01..03, PC-16): every commit of a revision range
+//! becomes a `Commit` row, each changed line range of its diff a `Hunk` row, written through
+//! `apply_batch` one commit at a time, oldest first.
+//!
+//! ```text
+//!   index_history(range)
+//!     | git log --topo-order --reverse <range>        every commit of the range (no first-parent)
+//!     | per commit:
+//!     |   git diff-tree -p -U0 <first parent | empty tree> <commit>
+//!     |   policy: path gated before hashing/storing, subject masked or dropped
+//!     |   code@<commit> view? => innermost symbols of each hunk's new-side lines (TOUCHES)
+//!     v
+//!   apply_batch (EdgeDiff::None, edges stamped git_history)  =>  main, visible at commit
+//! ```
+//!
+//! Every write is additive: a batch upserts rows under derived ids and names no edge diff, so a
+//! rerun writes nothing new, a partial run never deletes an older fact, and a code view imported
+//! later lets a rerun add the `TOUCHES` edges a first run could not. `PARENT` joins two stored
+//! commits whichever arrives second.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
+use kaban_core::git;
+use kaban_core::process::{Exec, InheritedFds};
+use kaban_core::{
+    CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
+};
+use kaban_policy::Policy;
+use serde_json::{Value, json};
+
+use crate::gate::gate_text;
+use crate::hash::gate_path;
+use crate::ids::{commit_id, hunk_id};
+use crate::{GatedPath, IngestError};
+
+/// The tree of a commit with no parent (SHA-1 repositories, the only kind kaban names).
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The repository a history run reads.
+pub struct HistoryRepo<'a> {
+    /// The repository root git runs in.
+    pub root: &'a Path,
+    /// The bound repository id (as the code views carry it, `CodeLayerInput::repo`): every
+    /// derived id is scoped to it.
+    pub repo_id: &'a str,
+    /// Admits the git executable again for each invocation (kaban-index `trusted_git`); `None`
+    /// refuses the run.
+    pub admit: &'a dyn Fn() -> Option<Exec>,
+    /// The inherited-descriptor policy of each invocation (`Refuse` in production).
+    pub inherited_fds: InheritedFds,
+}
+
+/// What a history run did. Shas only: no path or subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryReport {
+    /// Commits written (or found unchanged), in range order.
+    pub commits: Vec<String>,
+    /// Hunks written (or found unchanged).
+    pub hunks: usize,
+    /// Hunk paths the policy refused: never hashed, stored or logged.
+    pub paths_refused: usize,
+    /// Commits with no live `code@<commit>` view: their hunks carry no symbol `TOUCHES`.
+    pub without_view: Vec<String>,
+    /// Commits whose diff git could not produce (over the output cap among them), with the
+    /// failure class; their rows are not written.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Index every commit of `range` (git revision-range syntax) of `repo` into `store`.
+///
+/// # Errors
+/// [`IngestError::History`] when git cannot be admitted or cannot enumerate the range, or a
+/// code view cannot be read for another reason than being absent; [`IngestError::Store`] for
+/// a failed batch. Commits written before the failure stay.
+pub fn index_history(
+    store: &Arc<dyn GraphStore>,
+    policy: &Policy,
+    repo: &HistoryRepo<'_>,
+    range: &str,
+    ctx: &WriteCtx,
+) -> Result<HistoryReport, IngestError> {
+    if range.starts_with('-') {
+        return Err(IngestError::History("range is not a revision".into()));
+    }
+    let listing = repo.query(&[
+        "log",
+        "--no-notes",
+        "--topo-order",
+        "--reverse",
+        "--format=%H%x00%P%x00%ct%x00%s",
+        "--end-of-options",
+        range,
+        "--",
+    ])?;
+    let mut run = Run {
+        store,
+        policy,
+        repo_id: repo.repo_id,
+        ctx,
+        children: stored_children(store.as_ref(), repo.repo_id, ctx)?,
+        report: HistoryReport::default(),
+    };
+    for line in listing.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let commit = parse_commit(line)?;
+        let base = commit.parents.first().map_or(EMPTY_TREE, String::as_str);
+        let diff = match repo.query(&[
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "-r",
+            "-p",
+            "-U0",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+            commit.sha.as_str(),
+            "--",
+        ]) {
+            Ok(diff) => diff,
+            Err(e) => {
+                let failed = (commit.sha.as_str().to_owned(), e.to_string());
+                run.report.failed.push(failed);
+                continue;
+            }
+        };
+        run.commit(&commit, &diff)?;
+    }
+    Ok(run.report)
+}
+
+impl HistoryRepo<'_> {
+    /// One strict git query in the repository root, git admitted again for it.
+    fn query(&self, args: &[&str]) -> Result<Vec<u8>, IngestError> {
+        let exec = (self.admit)().ok_or_else(|| IngestError::History("git not admitted".into()))?;
+        git::query(exec, self.inherited_fds, self.root, args)
+            .map_err(|e| IngestError::History(e.to_string()))
+    }
+}
+
+/// One history run's context and its growing report.
+struct Run<'a> {
+    store: &'a Arc<dyn GraphStore>,
+    policy: &'a Policy,
+    repo_id: &'a str,
+    ctx: &'a WriteCtx,
+    /// Stored commits by parent sha, read once at the start.
+    children: BTreeMap<String, Vec<NodeId>>,
+    report: HistoryReport,
+}
+
+impl Run<'_> {
+    /// Write `commit` and the hunks of its `diff` in one batch: its row, its hunks with
+    /// `IN_COMMIT` and `TOUCHES`, `PARENT` to every stored parent and from every stored child.
+    fn commit(&mut self, commit: &Commit, diff: &[u8]) -> Result<(), IngestError> {
+        let sha = commit.sha.as_str();
+        let reader =
+            match SqliteCodeReader::at(self.store.clone(), ViewName::Code(commit.sha.clone())) {
+                Ok(reader) => Some(reader),
+                Err(ReadError::Unavailable) => {
+                    self.report.without_view.push(sha.to_owned());
+                    None
+                }
+                Err(e) => return Err(IngestError::History(format!("{sha}: {e}"))),
+            };
+        let ws = &self.ctx.workspace_id;
+        let id = commit_id(ws, self.repo_id, sha);
+        // a refused subject is dropped, a redacted one masked; the commit is indexed either way
+        let subject = gate_text(self.policy, &commit.subject)
+            .map_or_else(|_| String::new(), |(s, _)| s.into_owned());
+        let mut ops = vec![Op::UpsertNode {
+            id: id.clone(),
+            node: NewNode {
+                kind: "git:Commit".into(),
+                text: subject,
+                props: Some(json!({
+                    "sha": sha,
+                    "parents": commit.parents.join(" "),
+                    "committed_at": commit.committed_at,
+                })),
+                ..NewNode::default()
+            },
+        }];
+        let mut edges = Vec::new();
+        for parent in &commit.parents {
+            let parent = commit_id(ws, self.repo_id, parent);
+            if self.store.get(&parent, false)?.is_some() {
+                edges.push((id.clone(), parent, "git:PARENT"));
+            }
+        }
+        for child in self.children.get(sha).into_iter().flatten() {
+            edges.push((child.clone(), id.clone(), "git:PARENT"));
+        }
+        for hunk in parse_hunks(diff, self.policy, &mut self.report) {
+            let hunk_id = hunk_id(&id, &hunk.path, hunk.ranges);
+            let [old_start, old_len, new_start, new_len] = hunk.ranges;
+            ops.push(Op::UpsertNode {
+                id: hunk_id.clone(),
+                node: NewNode {
+                    kind: "git:Hunk".into(),
+                    text: hunk.path.relative_path().to_owned(),
+                    props: Some(json!({
+                        "path": hunk.path.relative_path(),
+                        "old_start": old_start,
+                        "old_len": old_len,
+                        "new_start": new_start,
+                        "new_len": new_len,
+                    })),
+                    ..NewNode::default()
+                },
+            });
+            edges.push((hunk_id.clone(), id.clone(), "git:IN_COMMIT"));
+            for symbol in touched(reader.as_ref(), &hunk)? {
+                edges.push((hunk_id.clone(), symbol, "git:TOUCHES"));
+            }
+            self.report.hunks += 1;
+        }
+        ops.extend(edges.into_iter().map(|(src, dst, rel)| Op::UpsertEdge {
+            src,
+            dst,
+            rel: rel.into(),
+            props: Some(stamp()),
+        }));
+        // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
+        self.store
+            .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
+        self.report.commits.push(sha.to_owned());
+        Ok(())
+    }
+}
+
+/// One commit as `git log` listed it.
+struct Commit {
+    sha: CommitSha,
+    parents: Vec<String>,
+    committed_at: i64,
+    subject: String,
+}
+
+/// `<sha>\0<parents>\0<committer time>\0<subject>`.
+fn parse_commit(line: &[u8]) -> Result<Commit, IngestError> {
+    let malformed = || IngestError::History("unreadable commit listing".into());
+    let mut fields = line.splitn(4, |&b| b == 0);
+    let mut text = || std::str::from_utf8(fields.next().unwrap_or_default()).ok();
+    let sha = text().and_then(CommitSha::parse).ok_or_else(malformed)?;
+    let parents = text().ok_or_else(malformed)?;
+    let parents = parents
+        .split_whitespace()
+        .map(|p| CommitSha::parse(p).map(|p| p.as_str().to_owned()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(malformed)?;
+    let committed_at = text().and_then(|t| t.parse().ok()).ok_or_else(malformed)?;
+    // the subject is free text: decoded leniently here, gated before it is stored
+    let subject = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+    Ok(Commit {
+        sha,
+        parents,
+        committed_at,
+        subject,
+    })
+}
+
+/// The stored commits of `repo_id` by parent sha: the children a newly arriving commit joins
+/// with `PARENT`.
+fn stored_children(
+    store: &dyn GraphStore,
+    repo_id: &str,
+    ctx: &WriteCtx,
+) -> Result<BTreeMap<String, Vec<NodeId>>, IngestError> {
+    const PAGE: usize = 500;
+    let mut children: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let workspace = ctx.workspace_id.as_str();
+    for offset in (0..).step_by(PAGE) {
+        let page = store.list_nodes("git:Commit", workspace, offset, PAGE)?;
+        for node in &page {
+            let sha = node.props["sha"].as_str().unwrap_or_default();
+            let id = commit_id(&ctx.workspace_id, repo_id, sha);
+            // another repository's commit derives another id
+            if node.id != id.as_str() {
+                continue;
+            }
+            let parents = node.props["parents"].as_str().unwrap_or_default();
+            for parent in parents.split_whitespace() {
+                children
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
+        if page.len() < PAGE {
+            break;
+        }
+    }
+    Ok(children)
+}
+
+/// One hunk of a diff: its gated path and header ranges.
+struct Hunk {
+    path: GatedPath,
+    /// `[old_start, old_len, new_start, new_len]`.
+    ranges: [u32; 4],
+    /// The new side holds the path (not a deletion of the whole file).
+    in_new: bool,
+}
+
+impl Hunk {
+    /// The 0-based new-side lines the hunk covers: its added lines, or for a pure deletion
+    /// the surviving neighbours around it.
+    fn new_lines(&self) -> (u32, u32) {
+        let [_, _, start, len] = self.ranges;
+        if len == 0 {
+            (start.saturating_sub(1), start)
+        } else {
+            (start - 1, start + len - 2)
+        }
+    }
+}
+
+/// The hunks of `git diff-tree -p -U0` output, every path gated before anything else sees it.
+fn parse_hunks(diff: &[u8], policy: &Policy, report: &mut HistoryReport) -> Vec<Hunk> {
+    let mut hunks = Vec::new();
+    let mut header = false;
+    let mut old: Option<String> = None;
+    // the current file: its gated path and whether the new side holds it; `None` skips it
+    let mut file: Option<(GatedPath, bool)> = None;
+    for line in diff.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            header = true;
+            old = None;
+            file = None;
+        } else if header && line.starts_with(b"--- ") {
+            old = decode_path(&line[4..], b"a/");
+        } else if header && line.starts_with(b"+++ ") {
+            let new = decode_path(&line[4..], b"b/");
+            let in_new = new.is_some();
+            file = new.or(old.take()).and_then(|raw| {
+                let path = gate_path(policy, &raw).ok();
+                if path.is_none() {
+                    report.paths_refused += 1;
+                }
+                path.map(|path| (path, in_new))
+            });
+        } else if line.starts_with(b"@@ ") {
+            header = false;
+            if let (Some((path, in_new)), Some(ranges)) = (&file, parse_ranges(line)) {
+                hunks.push(Hunk {
+                    path: path.clone(),
+                    ranges,
+                    in_new: *in_new,
+                });
+            }
+        }
+    }
+    hunks
+}
+
+/// A `--- a/<path>` or `+++ b/<path>` operand: `None` for `/dev/null` and for a path git had
+/// to quote or that is not UTF-8 (never guessed at).
+fn decode_path(operand: &[u8], prefix: &[u8]) -> Option<String> {
+    let rest = operand.strip_prefix(prefix)?;
+    std::str::from_utf8(rest).ok().map(str::to_owned)
+}
+
+/// `@@ -<old>[,<len>] +<new>[,<len>] @@`.
+fn parse_ranges(line: &[u8]) -> Option<[u32; 4]> {
+    let line = std::str::from_utf8(line).ok()?;
+    let mut parts = line.split(' ').skip(1);
+    let side = |part: Option<&str>, sign: char| -> Option<(u32, u32)> {
+        let part = part?.strip_prefix(sign)?;
+        match part.split_once(',') {
+            Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+            None => Some((part.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_len) = side(parts.next(), '-')?;
+    let (new_start, new_len) = side(parts.next(), '+')?;
+    Some([old_start, old_len, new_start, new_len])
+}
+
+/// The innermost symbols of the hunk's new-side lines at the commit's view, each once.
+fn touched(
+    reader: Option<&SqliteCodeReader>,
+    hunk: &Hunk,
+) -> Result<BTreeSet<NodeId>, IngestError> {
+    let read = |e: ReadError| IngestError::History(format!("code view: {e}"));
+    let Some(reader) = reader.filter(|_| hunk.in_new) else {
+        return Ok(BTreeSet::new());
+    };
+    let Some(file) = reader
+        .node(&format!("file:{}", hunk.path.relative_path()))
+        .map_err(read)?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let rows = reader
+        .nodes_in_enclosing_ranges(&file.id, &[hunk.new_lines()])
+        .map_err(read)?;
+    Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// The producer stamp every history edge carries (the store moves it to the edge's column).
+fn stamp() -> Value {
+    json!({"producer": Producer::GitHistory.as_str()})
+}

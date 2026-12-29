@@ -109,6 +109,36 @@ pub fn chunk_id(
     derive("chunk", &fields)
 }
 
+/// The `Commit` node of `sha` (spec 11 T19 amendment 3): scoped to the workspace and the bound
+/// repository, so two repositories (or workspaces) holding the same commit never share a row.
+pub(crate) fn commit_id(workspace: &WorkspaceId, repo: &str, sha: &str) -> NodeId {
+    derive(
+        "git-commit",
+        &[
+            workspace.as_str().as_bytes(),
+            repo.as_bytes(),
+            sha.as_bytes(),
+        ],
+    )
+}
+
+/// The `Hunk` node of one diff range of `commit` (a [`commit_id`]) in the gated `path`:
+/// `ranges` is `[old_start, old_len, new_start, new_len]` as the hunk header states them.
+pub(crate) fn hunk_id(commit: &NodeId, path: &crate::GatedPath, ranges: [u32; 4]) -> NodeId {
+    let ranges = ranges.map(u32::to_be_bytes);
+    derive(
+        "git-hunk",
+        &[
+            commit.as_str().as_bytes(),
+            path.relative_path().as_bytes(),
+            &ranges[0],
+            &ranges[1],
+            &ranges[2],
+            &ranges[3],
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

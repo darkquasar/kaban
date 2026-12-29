@@ -77,6 +77,26 @@ expression: "json!({\"instructions\":result.handling_plan.instructions,\"target_
         "Fact",
         "TAGGED",
         "Tag"
+      ],
+      [
+        "git:Hunk",
+        "git:CHANGES",
+        "Fact"
+      ],
+      [
+        "git:Hunk",
+        "git:IN_COMMIT",
+        "git:Commit"
+      ],
+      [
+        "git:Commit",
+        "git:PARENT",
+        "git:Commit"
+      ],
+      [
+        "git:Hunk",
+        "git:TOUCHES",
+        "Fact"
       ]
     ],
     "json_schema": {

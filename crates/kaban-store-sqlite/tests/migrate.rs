@@ -341,6 +341,8 @@ fn workspace_id_is_not_null_on_exactly_the_tenant_scoped_tables() {
             "col_code:CodeFile",
             "col_code:CodeLocal",
             "col_code:Symbol",
+            "col_git:Commit",
+            "col_git:Hunk",
             "index_meta",
             "leases",
             "projections",

@@ -1,0 +1,30 @@
+# The shipped `git` ontology (spec 11 T19, PC-13, PC-16): the rows and relations the
+# `git_history` producer writes. Ids derive from the workspace, the bound repository and the
+# commit (a Hunk adds its gated path and ranges), so a rerun rewrites nothing. The relations are
+# ordinary edges at `main` (none `per_commit`); `MENTIONS` is the core relation, not redeclared.
+# Embedded with `include_str!`.
+ontology: git
+version: 1
+extends: [core]
+kinds:
+  Commit:
+    description: "A commit of an indexed repository: sha, parent shas, committer time and gated subject only."
+    props_schema: {type: object}
+    columns:
+      - {name: sha, ty: text, indexed: true}
+      - {name: parents, ty: text}
+      - {name: committed_at, ty: integer}
+  Hunk:
+    description: "One changed line range of a commit's diff against its first parent (roots against the empty tree)."
+    props_schema: {type: object}
+    columns:
+      - {name: path, ty: text, indexed: true}
+      - {name: old_start, ty: integer}
+      - {name: old_len, ty: integer}
+      - {name: new_start, ty: integer}
+      - {name: new_len, ty: integer}
+rels:
+  IN_COMMIT: {from: [Hunk], to: [Commit], directed: true, description: "Hunk to the commit that made it."}
+  PARENT: {from: [Commit], to: [Commit], directed: true, description: "Commit to a stored parent commit."}
+  CHANGES: {from: [Hunk], to: [], directed: true, description: "Hunk to the document version it changed."}
+  TOUCHES: {from: [Hunk], to: [], directed: true, description: "Hunk to the innermost symbol (or chunk) its lines fall in."}

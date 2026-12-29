@@ -454,4 +454,8 @@ pub enum IngestError {
     /// A gate stage was cancelled or ran past the document deadline (DI1.4).
     #[error(transparent)]
     Extract(#[from] crate::cancel::ExtractError),
+    /// The git history producer could not admit or run git, or read a commit's code view
+    /// (spec 11 T19). The message names the failure class and at most a commit sha.
+    #[error("git history: {0}")]
+    History(String),
 }

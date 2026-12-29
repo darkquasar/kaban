@@ -24,6 +24,7 @@ pub mod chunk;
 mod commit;
 pub mod extract;
 pub mod gate;
+mod git_history;
 pub mod graph;
 mod hash;
 mod ids;
@@ -56,6 +57,7 @@ pub use gate::{
     SanitizedMeta, StreamCoverage, admit_frontmatter, gate_document, gate_heading_path,
     gate_links_and_tags, gate_metadata, stream_text,
 };
+pub use git_history::{HistoryRepo, HistoryReport, index_history};
 pub use graph::{
     AssembleInput, Assembled, EDGE_OWNER, ExistingDocument, FORGOTTEN, ForgottenDocument,
     LinkTarget, ResolvedLink, assemble, build_batch, document_only_batch, forget_document,

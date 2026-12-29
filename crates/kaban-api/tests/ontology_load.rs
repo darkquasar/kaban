@@ -167,10 +167,11 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
         .iter()
         .map(|(n, d)| expected("rel", n, d))
         .collect();
-    // the `code` namespace (spec 11 T16) ships after these seed rows: its rows are its own
+    // the `code` (spec 11 T16) and `git` (T19) namespaces ship after these seed rows: their
+    // rows are their own
     let seeded = |defs: &[TypeDef]| -> Vec<TypeDef> {
         defs.iter()
-            .filter(|d| d.ns.as_deref() != Some("code"))
+            .filter(|d| !matches!(d.ns.as_deref(), Some("code" | "git")))
             .cloned()
             .collect()
     };
@@ -200,8 +201,8 @@ fn the_shipped_files_reproduce_todays_seed_rows_and_schema_describe_adds_only_ns
     // the raw store rows carry their namespace, persisted since 0004 (E1.7): the stored
     // name is bare in the table and `ns` is read from the column
     let raw = store.schema().unwrap();
-    // core and adr (29), code (3 kinds, 7 rels)
-    assert_eq!(raw.len(), 39);
+    // core and adr (29), code (3 kinds, 7 rels), git (2 kinds, 4 rels)
+    assert_eq!(raw.len(), 45);
     assert!(raw.iter().all(|d| d.ns.is_some() && d.builtin));
 }
 
@@ -1189,7 +1190,7 @@ fn a_user_namespace_loads_under_stored_names_records_its_hash_and_reloads_idempo
     let list = repo.registry.list();
     assert_eq!(
         list.iter().map(|o| o.ns.as_str()).collect::<Vec<_>>(),
-        ["core", "adr", "code", "incidents"]
+        ["core", "adr", "code", "git", "incidents"]
     );
 }
 

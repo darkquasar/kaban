@@ -91,13 +91,16 @@ pub mod shipped {
     pub const ADR_YAML: &str = include_str!("../ontology/adr.yaml");
     /// `code.yaml`: the `code` namespace (extends `core`): the code graph's rows and relations.
     pub const CODE_YAML: &str = include_str!("../ontology/code.yaml");
+    /// `git.yaml`: the `git` namespace (extends `core`): the git history producer's rows.
+    pub const GIT_YAML: &str = include_str!("../ontology/git.yaml");
     /// The meta-schema every ontology file is validated against (EN-F1).
     pub const META_SCHEMA_YAML: &str = crate::ontology::meta::META_SCHEMA_YAML;
     /// The shipped files in load order, with the name each is known by.
-    pub const FILES: [(&str, &str); 3] = [
+    pub const FILES: [(&str, &str); 4] = [
         ("kaban-core.yaml", KABAN_CORE_YAML),
         ("adr.yaml", ADR_YAML),
         ("code.yaml", CODE_YAML),
+        ("git.yaml", GIT_YAML),
     ];
 
     /// The shipped files parsed, in load order.

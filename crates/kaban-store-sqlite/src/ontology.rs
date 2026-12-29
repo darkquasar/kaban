@@ -606,8 +606,8 @@ mod tests {
     #[test]
     fn the_builtin_rows_are_the_shipped_names_sorted_by_kind_and_stored_name() {
         let rows = builtin_rows().unwrap();
-        // core and adr (29), code (3 kinds, 7 rels)
-        assert_eq!(rows.len(), 39);
+        // core and adr (29), code (3 kinds, 7 rels), git (2 kinds, 4 rels)
+        assert_eq!(rows.len(), 45);
         assert!(
             rows.windows(2)
                 .all(|w| (w[0].kind, w[0].stored()) < (w[1].kind, w[1].stored()))
@@ -615,7 +615,7 @@ mod tests {
         assert!(rows.iter().all(|r| !r.description.is_empty()));
         assert!(
             rows.iter()
-                .all(|r| ["core", "adr", "code"].contains(&r.ns.as_str()))
+                .all(|r| ["core", "adr", "code", "git"].contains(&r.ns.as_str()))
         );
         let supersedes = rows
             .iter()
