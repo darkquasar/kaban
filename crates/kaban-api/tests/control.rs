@@ -589,6 +589,11 @@ const CODE_CONTROL_ALLOWANCE: &[(&str, Direction, &str)] = &[
     ("code_context", Direction::Response, "callees[].kind"),
     ("code_context", Direction::Response, "tests[].test.kind"),
     ("code_context", Direction::Response, "last_change.commit"),
+    // spec 11 T19: the snapshot and each row's commit of `intro` and `blame` (40 hex)
+    ("intro", Direction::Response, "snapshot.commit"),
+    ("intro", Direction::Response, "results[].commit"),
+    ("blame", Direction::Response, "snapshot.commit"),
+    ("blame", Direction::Response, "results[].commit"),
     // EN-E6 names `embed_submit.model.commit` `Hex{40,40}`: the producer's revision in its
     // resolved form (SO-2), exactly 40 hex, never a caller's unresolved `CodeRef` commit
     ("embed_submit", Direction::Request, "model.commit"),

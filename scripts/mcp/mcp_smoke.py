@@ -115,11 +115,11 @@ check("Failure" in [l["name"] for l in schema["labels"]], "schema resource reada
 # `no_snapshot` sentence) and the operational `serve_children_are_git_only` check. Every message
 # is prefixed `cg:`. The one edit outside this section is the `children_ok()` line in `call()`.
 NO_SNAPSHOT = "no_snapshot: no code-graph snapshot for this repository and commit; run `kaban-index index`"
-CODE_TOOLS = ["code_context", "code_definition", "code_implementers", "code_members", "code_neighbours", "code_references", "code_tests_for"]
-# (a) a subset check beside the exact list above: the seven `code_*` tools are listed,
+CODE_TOOLS = ["blame", "code_context", "code_definition", "code_implementers", "code_members", "code_neighbours", "code_references", "code_tests_for", "intro"]
+# (a) a subset check beside the exact list above: the seven `code_*` tools and `intro`/`blame` are listed,
 # `code_impact` is not in 3.0.0 (OWN-68 SC-09)
 cg_missing = [n for n in CODE_TOOLS if n not in names]
-check(cg_missing == [] and "code_impact" not in names, f"cg: tools/list has the seven code_* tools, no code_impact (missing: {cg_missing})")
+check(cg_missing == [] and "code_impact" not in names, f"cg: tools/list has the seven code_* tools, intro and blame, no code_impact (missing: {cg_missing})")
 # (d) serve_children_are_git_only (G1-S3): while the smoke drives the server, a daemon thread
 # reads /proc/<pid>/task/*/children every 100 ms and `call()` reads them after every tool call;
 # each child's /proc/<child>/comm must be `git`; the first other comm fails the smoke by name.

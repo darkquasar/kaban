@@ -396,9 +396,8 @@ pub(super) const ROWS: &[ControlEntry] = &[
         "last_change.commit",
         SNAPSHOT_COMMIT,
     ),
-    // spec 11 T19 `intro` and `blame`: the selector's `label` on the way in, the snapshot
-    // enums on the way out (the commits stay content: a new `commit` row needs the RU3-8
-    // allowance)
+    // spec 11 T19 `intro` and `blame`: the selector's `label` on the way in, the snapshot and
+    // each row's commit (40 hex, RU3-8 allowance) on the way out; the subject stays content
     entry(
         "intro",
         Direction::Request,
@@ -411,10 +410,24 @@ pub(super) const ROWS: &[ControlEntry] = &[
         "target.label",
         Shape::Enum(LABEL_VALUES),
     ),
+    HISTORY_SNAPSHOT_INTRO[0],
     HISTORY_SNAPSHOT_INTRO[1],
     HISTORY_SNAPSHOT_INTRO[2],
+    HISTORY_SNAPSHOT_BLAME[0],
     HISTORY_SNAPSHOT_BLAME[1],
     HISTORY_SNAPSHOT_BLAME[2],
+    entry(
+        "intro",
+        Direction::Response,
+        "results[].commit",
+        SNAPSHOT_COMMIT,
+    ),
+    entry(
+        "blame",
+        Direction::Response,
+        "results[].commit",
+        SNAPSHOT_COMMIT,
+    ),
 ];
 
 const HISTORY_SNAPSHOT_INTRO: [ControlEntry; 3] = snapshot_rows("intro");
