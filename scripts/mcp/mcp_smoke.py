@@ -123,20 +123,34 @@ check(cg_missing == [] and "code_impact" not in names, f"cg: tools/list has the 
 # (d) serve_children_are_git_only (G1-S3): while the smoke drives the server, a daemon thread
 # reads /proc/<pid>/task/*/children every 100 ms and `call()` reads them after every tool call;
 # each child's /proc/<child>/comm must be `git`; the first other comm fails the smoke by name.
-# Darwin samples the native process table; Docker observes the client, not the server.
+# A child still named like the server (`kaban`) may be caught between fork and exec, so its pid
+# is re-read 3 times over ~300 ms: it passes if it becomes `git` or exits, and fails as before if
+# it keeps the server's name. Darwin samples the native process table; Docker observes the
+# client, not the server.
 import threading
-cg_children = {"samples": 0, "comms": set(), "bad": [], "enabled": False}
+cg_children = {"samples": 0, "comms": set(), "bad": [], "enabled": False, "self": None}
+def comm_of(pid):
+    """The pid's short command name, or None once it has exited."""
+    if sys.platform == "darwin":
+        result = subprocess.run(["/bin/ps", "-o", "ucomm=", "-p", str(pid)],
+                                capture_output=True, text=True, timeout=2)
+        return result.stdout.strip() or None
+    try:
+        return open(f"/proc/{pid}/comm").read().strip()
+    except OSError:
+        return None
 def children_comms(pid):
+    """(child pid, comm) for every child of pid."""
     comms = []
     if sys.platform == "darwin":
         # ucomm is the kernel's short command name, matching Linux /proc/comm.
         # Darwin's executable-path field comm may print an exiting git as (git).
-        result = subprocess.run(["/bin/ps", "-ww", "-axo", "ppid=,ucomm="],
+        result = subprocess.run(["/bin/ps", "-ww", "-axo", "ppid=,pid=,ucomm="],
                                 capture_output=True, text=True, timeout=2, check=True)
         for line in result.stdout.splitlines():
-            parent, comm = line.strip().split(None, 1)
+            parent, kid, comm = line.strip().split(None, 2)
             if int(parent) == pid:
-                comms.append(comm.strip())
+                comms.append((int(kid), comm.strip()))
         return comms
     for f in glob.glob(f"/proc/{pid}/task/*/children"):
         try:
@@ -144,11 +158,18 @@ def children_comms(pid):
         except OSError:
             continue
         for kid in kids:
-            try:
-                comms.append(open(f"/proc/{kid}/comm").read().strip())
-            except OSError:
-                pass  # the child exited between the two reads
+            comm = comm_of(kid)
+            if comm is not None:  # None: the child exited between the two reads
+                comms.append((int(kid), comm))
     return comms
+def settled_comm(kid, comm):
+    """A child named like the server may not have exec'd yet: re-read it 3 times over ~300 ms."""
+    for _ in range(3):
+        if comm != cg_children["self"]:
+            break
+        time.sleep(0.1)
+        comm = comm_of(kid)
+    return comm
 def children_ok():
     """Sample the server's children once; the first non-git comm fails the smoke by name (once)."""
     if not cg_children["enabled"]:
@@ -156,12 +177,15 @@ def children_ok():
     cg_children["samples"] += 1
     try:
         comms = children_comms(p.pid)
+        comms = [(kid, settled_comm(kid, comm)) for kid, comm in comms]
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if "observation failed" not in cg_children["bad"]:
             cg_children["bad"].append("observation failed")
             check(False, f"cg: child observation failed: {type(error).__name__}")
         return
-    for comm in comms:
+    for _, comm in comms:
+        if comm is None:
+            continue  # exited before exec was observed
         cg_children["comms"].add(comm)
         if comm != "git" and comm not in cg_children["bad"]:
             cg_children["bad"].append(comm)
@@ -175,6 +199,7 @@ if docker_image:
 elif not (sys.platform.startswith("linux") or sys.platform == "darwin"):
     print("not-run: serve_children (unsupported host)")
 else:
+    cg_children["self"] = comm_of(p.pid)
     cg_children["enabled"] = True
     cg_sampler = threading.Thread(target=children_sampler, daemon=True)
     cg_sampler.start()
