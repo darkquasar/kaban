@@ -146,5 +146,7 @@ pub(super) fn drop_view(txn: &mut Txn<'_>, view: &str) -> Result<()> {
     .sql()?;
     conn.execute("DELETE FROM cat_view_extent WHERE view = ?1", [view])
         .sql()?;
+    conn.execute("DELETE FROM cat_code_symbol WHERE view = ?1", [view])
+        .sql()?;
     super::code_class::drop_meta(conn, view)
 }

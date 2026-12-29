@@ -70,10 +70,11 @@ impl Guard {
     pub(super) fn install_model(
         &self,
         tx: &rusqlite::Transaction<'_>,
+        view: &kaban_core::ViewName,
         budget: &QueryBudget,
     ) -> Result<&super::model::Model> {
         let model = self.during(MODEL_SETUP, || {
-            super::model::Model::install(tx, &self.private, budget)
+            super::model::Model::install(tx, &self.private, view, budget)
         })?;
         self.model
             .set(model)

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 /// The version the fixtures carry and the one this kaban serves.
 const FOUND: u32 = 13;
-const SUPPORTED: u32 = 14;
+const SUPPORTED: u32 = kaban_storage_engine::LATEST_SCHEMA_VERSION;
 /// The way out the refusal names (OD-1: no upgrade path).
 const NO_UPGRADE: &str = "no upgrade path exists; create a fresh project and re-ingest";
 
@@ -300,7 +300,7 @@ fn library_open(fixture: &str, files: &[(&str, &str)]) {
     project.assert_unchanged();
 }
 
-/// The library's refusal: `SchemaUnsupported { found: 13, supported: 14 }`, named in its
+/// The library's refusal: `SchemaUnsupported { found: 13, supported: LATEST_SCHEMA_VERSION }`, named in its
 /// display with the missing upgrade path.
 fn assert_schema_unsupported(case: &str, err: &StoreError) {
     let text = err.to_string();

@@ -279,6 +279,18 @@ CREATE TABLE cat_view_extent(
 
 CREATE INDEX cat_view_extent_extent ON cat_view_extent(extent_id);
 
+-- The name each code view recorded for each symbol. A view drop and a node purge
+-- discard their entries in the same transaction as the facts they describe.
+CREATE TABLE cat_code_symbol(
+  view TEXT NOT NULL REFERENCES cat_view(name) DEFERRABLE INITIALLY DEFERRED,
+  rid INTEGER NOT NULL REFERENCES node(rid) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  PRIMARY KEY(view, rid)
+);
+
+CREATE INDEX "view_idx_code:Symbol_name" ON cat_code_symbol(name, view);
+CREATE INDEX cat_code_symbol_rid ON cat_code_symbol(rid);
+
 CREATE TABLE cat_meta(
   key TEXT PRIMARY KEY,
   value INTEGER NOT NULL

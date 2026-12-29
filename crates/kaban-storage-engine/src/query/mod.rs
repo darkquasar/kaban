@@ -143,7 +143,7 @@ fn execute(
         if !same {
             return Err(refused("database", "database identity changed"));
         }
-        let model = guard.install_model(tx, budget)?;
+        let model = guard.install_model(tx, &s.view, budget)?;
         // GRAPH_TABLE clauses lower to plain SQL over this statement's own model and view.
         let (sql, _rewritten) = pattern::rewrite(&s.sql, model, &s.view, budget)?;
         if let std::borrow::Cow::Owned(sql) = &sql {

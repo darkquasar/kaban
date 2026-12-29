@@ -1204,6 +1204,10 @@ fn upsert_rows<'a>(
     let mut first_of = conn
         .prepare("SELECT json_extract(props, '$.first_seen') FROM node WHERE rid = ?1")
         .sql()?;
+    let view = ViewName::Code(input.commit.clone()).to_string();
+    let mut index_name = conn
+        .prepare("INSERT INTO cat_code_symbol(view, rid, name) VALUES (?1, ?2, ?3)")
+        .sql()?;
     let mut rids = HashMap::with_capacity(input.nodes.len());
     for node in &input.nodes {
         budget.check()?;
@@ -1256,6 +1260,11 @@ fn upsert_rows<'a>(
         let rid = upsert(conn, &id, &row(node, &first_seen), budget)?;
         if rids.insert(node.key.as_str(), local(rid)?).is_some() {
             return Err(CodeRefused::DuplicateKey.into());
+        }
+        if node.kind == CodeKind::Symbol {
+            index_name
+                .execute(rusqlite::params![view, rid, node.name])
+                .sql()?;
         }
     }
     Ok(rids)

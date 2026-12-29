@@ -1,5 +1,5 @@
-//! The one schema, v14 (spec 05 OWN-P; spec 11 CMP-01, KER-05, PC-1): an empty directory
-//! opens as a v14 project whose version is in the main file as soon as it is created, in
+//! The one schema, v15 (spec 05 OWN-P; spec 11 CMP-01, KER-05, PC-1): an empty directory
+//! opens as a v15 project whose version is in the main file as soon as it is created, in
 //! incremental auto-vacuum mode, with a `node.rid` that is never handed out twice; a database
 //! at any other version, older, newer or an unversioned spike file, is refused at the open
 //! with a typed error and the way out, and nothing in it is touched (there is no migration);
@@ -94,27 +94,27 @@ fn content(db: &Path) -> Content {
     (objects, rows)
 }
 
-/// CMP-01: an empty directory opens as a v14 project, and the version is in the main file
+/// CMP-01: an empty directory opens as a v15 project, and the version is in the main file
 /// while the creating store is still open (the open ends with a TRUNCATE checkpoint), so a
 /// second opener's probe, which reads the main file alone, always sees it.
 #[test]
-fn an_empty_directory_opens_as_a_v14_project_recorded_in_the_main_file() {
+fn an_empty_directory_opens_as_a_v15_project_recorded_in_the_main_file() {
     let s = Scratch::new("kaban-migrate", "fresh");
     let store = SqliteStore::open(&s.db(), &s.keys()).unwrap();
-    assert_eq!(LATEST_SCHEMA_VERSION, 14);
+    assert_eq!(LATEST_SCHEMA_VERSION, 15);
     assert_eq!(
         (store.migration().from, store.migration().to),
-        (0, 14),
-        "created at v14 from nothing"
+        (0, 15),
+        "created at v15 from nothing"
     );
     assert_eq!(
         main_file_version(&s.db()).as_deref(),
-        Some("14"),
+        Some("15"),
         "the main file holds the version right after creation"
     );
     drop(store);
     let reopened = SqliteStore::open(&s.db(), &s.keys()).unwrap();
-    assert_eq!(*reopened.migration(), MigrationReport::unchanged(14));
+    assert_eq!(*reopened.migration(), MigrationReport::unchanged(15));
 }
 
 /// KER-05: a fresh project is created in incremental auto-vacuum mode, so an ordinary compact
@@ -306,7 +306,7 @@ fn workspace_columns(conn: &rusqlite::Connection) -> (Vec<String>, Vec<String>) 
     (not_null, absent)
 }
 
-/// F17 over the v14 table set (`schema.sql`): every table but SQLite's own, listed exactly.
+/// F17 over the v15 table set (`schema.sql`): every table but SQLite's own, listed exactly.
 #[test]
 fn workspace_id_is_not_null_on_exactly_the_tenant_scoped_tables() {
     let s = Scratch::new("kaban-migrate", "f17");
@@ -332,6 +332,7 @@ fn workspace_id_is_not_null_on_exactly_the_tenant_scoped_tables() {
         absent,
         [
             "cat_claim",
+            "cat_code_symbol",
             "cat_extent",
             "cat_generation",
             "cat_meta",

@@ -139,8 +139,8 @@ pub(crate) fn is_busy(e: &rusqlite::Error) -> bool {
 /// existing one (spec 05 OWN-P). The number continues the former ladder (13: the Tantivy
 /// index beside the database is the only text index and every body is encoded, OWN-M; 14:
 /// the unified format of spec 11, without governance tables, with producer columns and
-/// never-reused rids) so a database of an older release is told apart by its version.
-pub const LATEST_SCHEMA_VERSION: u32 = 14;
+/// never-reused rids). Version 15 adds the symbol name index for each code view.
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 
 /// The `index_meta.schema_version` as recorded, 0 when the key is absent (a fresh or spike
 /// database): the cheap read of code that behaves by version on a live connection.

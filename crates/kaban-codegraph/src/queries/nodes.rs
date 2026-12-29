@@ -6,8 +6,7 @@
 //!
 //! A row's per-commit answer never reads the row's latest `path`: the file comes from the
 //! view's `code_node` fact, and a symbol's name and label are the ones the view recorded.
-//! Key lookups use the indexed `key` column; name lookups of locals and files the indexed
-//! `name`.
+//! Exact lookups use the key or name index for their kind.
 
 /// The symbol whose normalised key is `?2` and whose raw SCIP symbol at the view is `?3`
 /// (`node` for a `scip:` ref: the indexed key, then the view's exact raw).
@@ -38,11 +37,9 @@ pub const SYMBOL_BY_KEY: &str = node_rows!(
 );
 
 /// Every row whose display name is `?2`, whatever its kind, label or `external` flag. A
-/// symbol's name is the one its view recorded (`code_node`'s `name`): its row holds only the
-/// latest import's, and no index holds a view's names, so every symbol row is a candidate;
-/// locals and files match their indexed row name.
+/// symbol matches its indexed name at the view; locals and files match their indexed row name.
 pub const BY_NAME: &str = node_rows!(
-    "SELECT id FROM \"code:Symbol\" \
+    "SELECT id FROM code_symbol_names WHERE name = ?2 \
      UNION ALL SELECT id FROM \"code:CodeLocal\" WHERE name = ?2 \
      UNION ALL SELECT id FROM \"code:CodeFile\" WHERE name = ?2",
     "(src.s_id IS NULL OR c.name = ?2)"
@@ -51,7 +48,7 @@ pub const BY_NAME: &str = node_rows!(
 /// The symbols and locals labelled `?2` and named `?3`, a symbol's name and label the ones its
 /// view recorded (as [`BY_NAME`]).
 pub const BY_LABEL_NAME: &str = node_rows!(
-    "SELECT id FROM \"code:Symbol\" \
+    "SELECT id FROM code_symbol_names WHERE name = ?3 \
      UNION ALL SELECT id FROM \"code:CodeLocal\" WHERE name = ?3 AND label = ?2",
     "(src.s_id IS NULL OR (c.name = ?3 AND c.label = ?2))"
 );

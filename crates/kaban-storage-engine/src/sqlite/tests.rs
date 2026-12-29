@@ -587,7 +587,7 @@ fn a_foreign_file_beside_a_non_empty_wal_is_refused_untouched() {
                 "{case}: {err:?}"
             );
             assert!(
-                err.to_string().contains("not a kaban v14 project"),
+                err.to_string().contains("not a kaban v15 project"),
                 "{case}: {err}"
             );
         }

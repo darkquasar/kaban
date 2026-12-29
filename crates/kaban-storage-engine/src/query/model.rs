@@ -3,8 +3,8 @@ use super::declarations::{self, Declaration};
 use super::functions::{ARGUMENTS, DESCRIPTIONS, FUNCTIONS};
 use crate::rollup::{identifier, key_column, literal};
 use crate::sql_error::SqlResultExt;
-use kaban_core::Result;
 use kaban_core::query_budget::{BudgetLease, QueryBudget};
+use kaban_core::{Result, ViewName};
 use kaban_vtab::Value;
 use rusqlite::Transaction;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +53,7 @@ fn text(s: &str) -> Value {
 }
 
 fn reserved(name: &str) -> bool {
-    matches!(name, "nodes" | "edges" | "body")
+    matches!(name, "nodes" | "edges" | "body" | "code_symbol_names")
         || FUNCTIONS.iter().any(|(fixed, _)| *fixed == name)
         || name.starts_with("sqlite_")
 }
@@ -112,6 +112,7 @@ impl Model {
     pub(super) fn install(
         tx: &Transaction<'_>,
         prefix: &str,
+        view: &ViewName,
         budget: &QueryBudget,
     ) -> Result<Self> {
         // Fixed functions and the two canonical views have a schema-independent footprint.
@@ -171,6 +172,31 @@ impl Model {
                 super::charge(&mut model.storage, published.len() as u64)?;
                 model.metadata(&object, Some((declared, c.name)), role, false, note);
             }
+        }
+        if matches!(view, ViewName::Code(_)) {
+            model.view(
+                tx,
+                prefix,
+                &Object {
+                    kind: "view",
+                    ontology: "code",
+                    declared: "code_symbol_names",
+                    sql: Some("code_symbol_names".into()),
+                    description: "The present symbols and their names at this code view.",
+                    endpoints: None,
+                },
+                fixed(&[("id", "n.id"), ("name", "s.name")]),
+                &format!(
+                    "FROM main.cat_code_symbol s CROSS JOIN main.node n ON n.rid=s.rid
+                     JOIN main.code_node(n.id) c ON c.present=1 AND c.name=s.name
+                     WHERE s.view={} AND n.kind='code:Symbol' AND n.lifecycle IN ('active','archived')",
+                    literal(&view.to_string())
+                ),
+                reads(&[
+                    ("cat_code_symbol", &["view", "rid", "name"]),
+                    ("node", &["rid", "id", "kind", "lifecycle"]),
+                ]),
+            )?;
         }
         let nodes = Object {
             kind: "view",
