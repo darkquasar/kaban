@@ -46,6 +46,24 @@ pub const BLAME: &str = "WITH touched AS (SELECT DISTINCT ic.dst AS commit_id \
      LEFT JOIN paired AS pr ON pr.commit_id = tc.commit_id \
      ORDER BY c.committed_at, c.sha, pr.distance, pr.score DESC, pr.chunk LIMIT -1 OFFSET ?1";
 
+/// The reads `kaban bench git` records after a range (S5's store table and GIT-04), at `main`,
+/// their one SQL copy beside the history statements: rows by label, edges by relation, every
+/// hunk with its commit and path, every `TOUCHES` edge and the distinct `MENTIONS` targets.
+pub mod bench {
+    /// `(label, count)` for every node label.
+    pub const NODE_COUNTS: &str = "SELECT label, count(*) FROM nodes GROUP BY label";
+    /// `(rel, count)` for every edge relation.
+    pub const EDGE_COUNTS: &str = "SELECT rel, count(*) FROM edges GROUP BY rel";
+    /// `(commit sha, hunk id, path)` for every hunk.
+    pub const HUNKS: &str = "SELECT c.sha, h.id, h.path FROM \"git:Hunk\" AS h \
+        JOIN \"git:IN_COMMIT\" AS ic ON ic.src = h.id \
+        JOIN \"git:Commit\" AS c ON c.id = ic.dst";
+    /// `(hunk id, touched id)` for every `TOUCHES` edge.
+    pub const TOUCHES: &str = "SELECT src, dst FROM \"git:TOUCHES\"";
+    /// Every node a chunk `MENTIONS`, once.
+    pub const MENTIONED: &str = "SELECT DISTINCT dst FROM edges WHERE rel = 'MENTIONS'";
+}
+
 /// One commit touching a symbol, with the chunk a `blame` pairs it with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {

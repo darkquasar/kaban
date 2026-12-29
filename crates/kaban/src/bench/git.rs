@@ -58,6 +58,7 @@ mod imp {
     use crate::cli::output::print_error;
     use anyhow::{Context, Result, ensure};
     use kaban_api::{ApiConfig, HistoryRequest, HistoryResponse, KabanApi, SymbolSelector};
+    use kaban_codegraph::queries::history::bench;
     use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
     use kaban_core::{
         CommitSha, GraphStore, MemoryStore, NodeId, QueryLimits, RowSet, SqlValue, Statement,
@@ -282,8 +283,8 @@ mod imp {
                 .collect())
         };
         Ok(json!({
-            "nodes": grouped("SELECT label, count(*) FROM nodes GROUP BY label")?,
-            "edges": grouped("SELECT rel, count(*) FROM edges GROUP BY rel")?,
+            "nodes": grouped(bench::NODE_COUNTS)?,
+            "edges": grouped(bench::EDGE_COUNTS)?,
         }))
     }
 
@@ -291,14 +292,9 @@ mod imp {
     /// those of them touching a non-module symbol (GIT-04, S5's 54 of 54); and the distinct
     /// symbols touched by a hunk or mentioned by a chunk.
     fn resolution(store: &Arc<SqliteStore>, commits: &[CommitSha]) -> Result<(Value, Value)> {
-        let rows = main_rows(
-            store,
-            "SELECT c.sha, h.id, h.path FROM \"git:Hunk\" AS h \
-             JOIN \"git:IN_COMMIT\" AS ic ON ic.src = h.id \
-             JOIN \"git:Commit\" AS c ON c.id = ic.dst",
-        )?;
+        let rows = main_rows(store, bench::HUNKS)?;
         let mut edges_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for r in main_rows(store, "SELECT src, dst FROM \"git:TOUCHES\"")? {
+        for r in main_rows(store, bench::TOUCHES)? {
             edges_of.entry(text(&r[0])).or_default().push(text(&r[1]));
         }
         let dyn_store: Arc<dyn GraphStore> = store.clone();
@@ -342,13 +338,10 @@ mod imp {
                 "rust_in_view":in_view,"rust_in_view_non_module":resolved,
                 "view":reader.is_some()}));
         }
-        let mentioned: BTreeSet<String> = main_rows(
-            store,
-            "SELECT DISTINCT dst FROM edges WHERE rel = 'MENTIONS'",
-        )?
-        .iter()
-        .map(|r| text(&r[0]))
-        .collect();
+        let mentioned: BTreeSet<String> = main_rows(store, bench::MENTIONED)?
+            .iter()
+            .map(|r| text(&r[0]))
+            .collect();
         let sum = |field: &str| {
             per_commit
                 .iter()
