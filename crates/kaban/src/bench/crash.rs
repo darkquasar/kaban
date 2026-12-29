@@ -2,7 +2,7 @@
 //! catalog `--kills` times, recover and verify after each kill, one JSONL line per kill.
 //!
 //! ```text
-//!   parent: fresh store => arrange the catalog for the point
+//!   parent: fresh store => live text, graph and code extents, then the catalog for the point
 //!     | spawn `kaban bench crash --child <dir>` with KABAN_FAILPOINT=<point>
 //!     v
 //!   child: open the store => run the operation => SIGKILL at the point
@@ -79,7 +79,10 @@ mod campaign {
     use anyhow::{Context, Result, bail};
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::query_budget::QueryBudget;
-    use kaban_core::{Actor, MemoryStore, NewNode, NodeId, RememberOutcome, WorkspaceId, WriteCtx};
+    use kaban_core::{
+        Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, IngestStore, MemoryStore, NewNode,
+        NodeId, RememberOutcome, WorkspaceId, WriteBatch, WriteCtx,
+    };
     use kaban_store_sqlite::{CompactBudget, SqliteStore, catalog_testing};
     use serde_json::json;
 
@@ -113,11 +116,13 @@ mod campaign {
             .collect()
     }
 
-    /// The store of `dir`, sealing at 2 pending rows and folding past 2 layers, with the test
-    /// class installed.
+    /// The store of `dir`, sealing text past 1 pending segment and graph at 2 pending operations
+    /// (so one compaction of a few notes and links seals both; the code class stages nothing),
+    /// folding past 2 layers, with the test class installed.
     fn open(dir: &Path) -> Result<SqliteStore> {
         let policy = CatalogCfg {
             seal_ops: SealOps {
+                text: 1,
                 graph: 2,
                 ..SealOps::default()
             },
@@ -148,9 +153,51 @@ mod campaign {
         }
     }
 
-    /// Arrange the catalog for a crash at `point`: pending sediment for a seal, a retired
-    /// extent for a reclamation, a chain past the fold depth otherwise.
+    /// Live text, graph and code extents (notes and links sealed by one compaction, one imported
+    /// code layer), then the catalog for a crash at `point`: pending sediment for a seal, a
+    /// retired extent for a reclamation, a chain past the fold depth otherwise.
     fn arrange(store: &SqliteStore, point: &str) -> Result<()> {
+        let lamp = node(store, "the harbour lamp burns whale oil")?;
+        let keeper = node(store, "the keeper logs every passing ship")?;
+        let winter = node(store, "the winter storm broke the north window")?;
+        store.link(&lamp, &keeper, "RELATES_TO", None, None, &ctx())?;
+        store.link(&winter, &lamp, "RELATES_TO", None, None, &ctx())?;
+        let file = CodeNode {
+            key: "lamp.go".into(),
+            kind: CodeKind::File,
+            name: "lamp.go".into(),
+            label: "File".into(),
+            path: Some("lamp.go".into()),
+            signature: None,
+            doc: None,
+            external: false,
+            file: None,
+            def: None,
+            enclosing: None,
+            roles: 0,
+            occurrences: Vec::new(),
+            snippet: None,
+            raw: None,
+            language: None,
+            is_test: false,
+        };
+        let mut batch = WriteBatch::new(WorkspaceId::default(), Vec::new());
+        batch.code_layer = Some(CodeLayerInput {
+            repo: "lighthouse".into(),
+            commit: CommitSha::parse("1111111111111111111111111111111111111111")
+                .context("the fixture commit")?,
+            parent: None,
+            committed_at_ms: 1_700_000_000_000,
+            nodes: vec![file],
+            edges: Vec::new(),
+            meta: Vec::new(),
+        });
+        store.apply_batch(batch, &ctx())?;
+        let budget = CompactBudget {
+            memory_bytes: u64::MAX,
+            deadline: CHILD_WAIT,
+        };
+        catalog_testing::compact(store, budget)?;
         match point {
             "seal.mid" => {
                 let a = node(store, "the lamp is lit at dusk")?;
@@ -208,6 +255,20 @@ mod campaign {
         let started = Instant::now();
         let store = open(dir)?;
         arrange(&store, point)?;
+        let extents: serde_json::Map<String, serde_json::Value> = store
+            .catalog_status()?
+            .classes
+            .into_iter()
+            .map(|c| (c.class, c.live.into()))
+            .collect();
+        for kind in ["text", "graph", "code"] {
+            let present = extents
+                .iter()
+                .any(|(class, n)| class.starts_with(kind) && n.as_u64() > Some(0));
+            if !present {
+                bail!("kill {n} at {point}: no live {kind} extent before the kill: {extents:?}");
+            }
+        }
         let args = [
             "bench".as_ref(),
             "crash".as_ref(),
@@ -237,6 +298,7 @@ mod campaign {
                     "killed": killed,
                     "exit": status.and_then(|s| s.code()),
                     "signal": signal,
+                    "live_extents": extents,
                     "error": e.to_string(),
                     "store": dir.display().to_string(),
                     "elapsed_ms": started.elapsed().as_secs_f64() * 1e3,
@@ -251,6 +313,7 @@ mod campaign {
             "killed": killed,
             "exit": status.and_then(|s| s.code()),
             "signal": signal,
+            "live_extents": extents,
             "recover": {
                 "maintenance_live": recovered.maintenance_live,
                 "claims_cleared": recovered.claims_cleared,
