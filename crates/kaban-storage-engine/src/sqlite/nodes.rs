@@ -36,6 +36,15 @@ impl SqliteStore {
         refs: &[NewNode],
         ctx: &WriteCtx,
     ) -> Result<RememberOutcome> {
+        for node in std::iter::once(&n).chain(refs) {
+            if node
+                .props
+                .as_ref()
+                .is_some_and(|p| p.get("history").is_some())
+            {
+                return Err(StoreError::InvalidName("history".into(), "reserved"));
+            }
+        }
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
             let tx = txn.conn();
@@ -232,7 +241,7 @@ impl SqliteStore {
         // prepared once per connection: a batch probes and inserts row after row
         let stored: Option<StoredNode> = conn
             .prepare_cached(
-                "SELECT rid, content_hash, kind, lifecycle, workspace_id, dup_key, repo, store_scope FROM node WHERE id=?",
+                "SELECT rid, content_hash, kind, lifecycle, workspace_id, dup_key, repo, store_scope, json_type(props, '$.history') IS 'true' FROM node WHERE id=?",
             )
             .sql()?
             .query_row(
@@ -247,6 +256,7 @@ impl SqliteStore {
                         dup_key: r.get(5)?,
                         repo: r.get(6)?,
                         store_scope: r.get(7)?,
+                        history: r.get(8)?,
                     })
                 },
             )
@@ -264,6 +274,13 @@ impl SqliteStore {
                     stored: row.kind.clone(),
                     requested: stored_kind.to_owned(),
                 });
+            }
+            if super::batch::is_history(n) {
+                report.record(id, stored_kind, OutcomeKind::Unchanged);
+                return Ok(row.rid);
+            }
+            if row.history {
+                return Err(StoreError::InvalidName("history".into(), "reserved"));
             }
         }
         // the EN-E3 metadata (`dup_key`, `repo`, `store_scope`) is persisted by the UPDATE
@@ -330,6 +347,7 @@ struct StoredNode {
     dup_key: Option<String>,
     repo: Option<String>,
     store_scope: String,
+    history: bool,
 }
 
 /// Content identity of a node written by `apply_batch` (WD-7, D-16): sha256 over a

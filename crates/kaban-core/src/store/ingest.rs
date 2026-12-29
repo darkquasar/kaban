@@ -307,27 +307,27 @@ pub trait IngestStore: Send + Sync {
     /// batch's workspace, whichever repository wrote it and whatever its lifecycle (a stored,
     /// not purged Document the git history producer marked `history`), with the active and
     /// archived Sections and Chunks of the path it marked, whatever became of their edges. The
-    /// versions are listed inside the transaction and tombstoned by id, a page at a time. A
-    /// Document upsert of `batch` whose props are no longer the stored row's plus the
-    /// `forgotten` mark (the row changed since it was read) writes nothing: the report's
-    /// `stale_source` is 1, for the caller to read the row again. Returns the report
-    /// (`tombstoned` summed) and the smallest id of a history Document (`None` when no version
-    /// is stored).
+    /// transaction checks the non-purged revision of `live_id` against `expected_rev`,
+    /// including expected absence. Returns the report and the smallest surviving history
+    /// Document ID, or the owning Document ID recorded by surviving parts if only they remain.
     ///
     /// # Errors
-    /// `NotFound` when `batch` has no ops and no version is stored (nothing is written),
+    /// `InvalidName("document", "stale")` if the revision changed. `NotFound` when no live
+    /// Document, history Document or history part remains. Both leave the path untouched.
     /// `WorkspaceMismatch`, the batch's own errors, backend errors.
     fn forget_path(
         &self,
         batch: WriteBatch,
         path: &str,
+        live_id: &NodeId,
+        expected_rev: Option<i64>,
         ctx: &WriteCtx,
     ) -> Result<(BatchReport, Option<String>)>;
     /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): the forget key that
     /// [`Self::forget_path`] records is stored, whatever became of the forgotten rows (a live
     /// Document ingested again does not unforget the path). The history producer writes no
     /// version of a forgotten path, and a batch whose `git_history` `CHANGES` targets one
-    /// (the target's path from the batch's last upsert of it) writes nothing and reports it in
+    /// (using the target's path after the node operations) writes nothing and reports it in
     /// `stale_source`.
     ///
     /// # Errors

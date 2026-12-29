@@ -666,16 +666,22 @@ pub fn forget_document(
         // every history version of the path goes in the same transaction, whichever
         // repository wrote it (spec 11 T19, owner decision 2026-12-29); no history run writes
         // one again
-        let forgotten = store.forget_path(ingest_batch(ws, ops), gated.relative_path(), ctx);
+        let forgotten = store.forget_path(
+            ingest_batch(ws, ops),
+            gated.relative_path(),
+            &id,
+            live.as_ref().map(|n| n.rev),
+            ctx,
+        );
         let (report, version) = match forgotten {
             Err(kaban_core::StoreError::NotFound(_)) if live.is_none() => {
                 return Err(kaban_api::ApiError::NotFound(id.to_string()));
             }
+            Err(kaban_core::StoreError::InvalidName(field, "stale")) if field == "document" => {
+                continue;
+            }
             result => result?,
         };
-        if report.stale_source != 0 {
-            continue;
-        }
         return Ok(ForgottenDocument {
             // the live id when stored, else the id of a history Document forgotten
             document_id: match (&live, version) {

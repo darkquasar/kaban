@@ -154,6 +154,12 @@ impl SqliteStore {
             _ => {}
         }
         let props: serde_json::Value = serde_json::from_str(&props)?;
+        if props["history"].as_bool() == Some(true)
+            && let Some(path) = props["path"].as_str()
+            && super::batch::path_forgotten(conn, tenant.ws, path)?
+        {
+            return Err(StoreError::InvalidName("document".into(), "forgotten"));
+        }
         let owner = props.get("owner").and_then(serde_json::Value::as_str);
         kaban_core::reconciliation_transition(lifecycle, &kind, owner)?;
         conn.execute(

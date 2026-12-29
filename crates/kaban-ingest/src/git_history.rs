@@ -351,11 +351,10 @@ impl Run<'_> {
             .store
             .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
         if written.stale_source != 0 {
-            // a path was forgotten after its check above: the store wrote nothing of the commit,
-            // a rerun indexes it without that path
+            // A path was forgotten or its Document became inactive during preparation.
             self.report.failed.push((
                 sha.to_owned(),
-                "a changed path was forgotten meanwhile".to_owned(),
+                "a history target changed meanwhile".to_owned(),
             ));
             return Ok(());
         }
@@ -441,7 +440,7 @@ impl Run<'_> {
                     props: props.or_else(|| Some(stamp())),
                 }),
                 Op::UpsertNode { id, mut node } => {
-                    mark(&mut node, path.relative_path());
+                    mark(&mut node, path.relative_path(), &graph.document.id);
                     nodes.push(Op::UpsertNode { id, node });
                 }
                 op => nodes.push(op),
@@ -708,16 +707,23 @@ fn touched(
 /// Mark a version's Document, Section or Chunk `history` with its `path`: the store tells
 /// history rows from live ones by the mark (listing, jobs, `forget_path`, first writer), not
 /// by their edges.
-fn mark(node: &mut NewNode, path: &str) {
+fn mark(node: &mut NewNode, path: &str, document: &NodeId) {
     if !matches!(node.kind.as_str(), "Document" | "Section" | "Chunk") {
         return;
     }
-    if let Some(Value::Object(props)) = &mut node.props {
-        props.insert("history".to_owned(), Value::Bool(true));
-        props.insert("path".to_owned(), Value::String(path.to_owned()));
-    } else {
-        node.props = Some(json!({"history": true, "path": path}));
+    let mut props = match node.props.take() {
+        Some(Value::Object(props)) => props,
+        _ => serde_json::Map::new(),
+    };
+    props.insert("history".into(), Value::Bool(true));
+    props.insert("path".into(), Value::String(path.to_owned()));
+    if node.kind != "Document" {
+        props.insert(
+            "history_document".into(),
+            Value::String(document.to_string()),
+        );
     }
+    node.props = Some(Value::Object(props));
 }
 
 /// The producer stamp every history edge carries (the store moves it to the edge's column).

@@ -258,6 +258,8 @@ impl SqliteStore {
         &self,
         mut batch: WriteBatch,
         path: &str,
+        live_id: &NodeId,
+        expected_rev: Option<i64>,
         ctx: &WriteCtx,
     ) -> Result<(BatchReport, Option<String>)> {
         const PAGE: i64 = 500;
@@ -280,25 +282,33 @@ impl SqliteStore {
         let mut conn = self.lock();
         self.catalog.commit(&mut conn, ctx.durability, |txn| {
             let tx = txn.conn();
-            if changed_since_read(tx, ws, &batch)? {
-                let stale = BatchReport {
-                    stale_source: 1,
-                    ..BatchReport::default()
-                };
-                return Ok((stale, None));
+            let rev: Option<i64> = tx.query_row(
+                "SELECT rev FROM node WHERE id=?1 AND workspace_id=?2 AND lifecycle != 'purged'",
+                params![live_id.as_str(), ws],
+                |r| r.get(0),
+            ).optional().sql()?;
+            if rev != expected_rev {
+                return Err(StoreError::InvalidName("document".into(), "stale"));
             }
             let roots: Vec<String> = {
                 let mut st = tx
                     .prepare_cached(&format!(
-                        "SELECT n.id FROM node n WHERE {HISTORY_ROOT} ORDER BY n.id"
+                        "SELECT n.id FROM node n WHERE n.kind='Document' AND {HISTORY_PATH} ORDER BY n.id"
                     ))
                     .sql()?;
                 let rows = st.query_map(params![ws, path], |r| r.get(0)).sql()?;
                 rows.collect::<rusqlite::Result<_>>().sql()?
             };
-            if batch.ops.is_empty() && roots.is_empty() {
-                return Err(StoreError::NotFound(path.to_owned()));
-            }
+            let version = if roots.is_empty() && batch.ops.is_empty() {
+                tx.query_row(
+                    &format!("SELECT min(json_extract(n.props, '$.history_document')) FROM node n
+                        WHERE n.kind IN ('Section','Chunk') AND {HISTORY_PATH} HAVING count(*) > 0"),
+                    params![ws, path],
+                    |r| r.get::<_, Option<String>>(0),
+                ).optional().sql()?.ok_or_else(|| StoreError::NotFound(path.to_owned()))?
+            } else {
+                roots.first().cloned()
+            };
             tx.execute(
                 "INSERT INTO index_meta(key, value) VALUES (?1, '1') ON CONFLICT(key) DO NOTHING",
                 [forget_key(ws, path)],
@@ -309,13 +319,11 @@ impl SqliteStore {
             let mut report = self.apply_batch_body(tx, ws, batch)?;
             // the versions' sections and chunks by their own mark, a page at a time (whatever
             // became of their edges): a tombstoned page leaves the listing
-            let parts = "SELECT n.id FROM node n WHERE n.kind IN ('Section', 'Chunk') \
-                 AND n.workspace_id = ?1 AND json_extract(n.props, '$.path') = ?2 \
-                 AND json_extract(n.props, '$.history') = 1 \
-                 AND n.lifecycle IN ('active', 'archived') LIMIT ?3";
+            let parts = format!("SELECT n.id FROM node n WHERE n.kind IN ('Section', 'Chunk')
+                AND {HISTORY_PATH} AND n.lifecycle IN ('active', 'archived') LIMIT ?3");
             loop {
                 let page: Vec<String> = {
-                    let mut st = tx.prepare_cached(parts).sql()?;
+                    let mut st = tx.prepare_cached(&parts).sql()?;
                     let rows = st.query_map(params![ws, path, PAGE], |r| r.get(0)).sql()?;
                     rows.collect::<rusqlite::Result<_>>().sql()?
                 };
@@ -335,7 +343,7 @@ impl SqliteStore {
                 report.outbox_last_seq = part.outbox_last_seq.or(report.outbox_last_seq);
             }
             crate::changelog::record_terminal(tx, ctx)?;
-            Ok((report, roots.into_iter().next()))
+            Ok((report, version))
         })
     }
 
@@ -348,8 +356,7 @@ impl SqliteStore {
         mut batch: WriteBatch,
     ) -> Result<BatchReport> {
         let batch_producer = batch.edge_diff.producer();
-        let stale_source =
-            super::artifacts::stale_sources(tx, &batch)? + forgotten_versions(tx, ws, &batch)?;
+        let stale_source = super::artifacts::stale_sources(tx, &batch)?;
         if stale_source != 0 {
             return Ok(BatchReport {
                 stale_source,
@@ -366,14 +373,68 @@ impl SqliteStore {
         let scoring = edge_write::scoring_columns(tx)?;
         // node ops first, in order; the rids of upserted nodes drive the edge diff (MD-23)
         let mut upserted: Vec<i64> = Vec::new();
+        let mut targets = Vec::new();
+        let mut parts = BTreeSet::new();
+        for (src, dst, rel) in batch
+            .ops
+            .iter()
+            .filter_map(|op| history_edge(op, batch_producer))
+        {
+            match rel {
+                "git:CHANGES" => targets.push(dst),
+                "PART_OF" => {
+                    parts.insert(src);
+                }
+                _ => {}
+            }
+        }
+        if !targets.is_empty() {
+            // A purged target can fail an upsert before edge resolution. Check lifecycle
+            // while holding the writer lock and before any operation can touch the batch.
+            for dst in &targets {
+                let inactive: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM node WHERE id=?1 AND workspace_id=?2
+                        AND lifecycle != 'active')",
+                        params![dst.as_str(), ws],
+                        |r| r.get(0),
+                    )
+                    .sql()?;
+                if inactive {
+                    return Ok(BatchReport {
+                        stale_source: 1,
+                        ..BatchReport::default()
+                    });
+                }
+            }
+            tx.execute_batch("SAVEPOINT history_nodes").sql()?;
+        }
         for op in &batch.ops {
             match op {
-                // a history row's first writer keeps it, decided here in the transaction
-                Op::UpsertNode { id, node } if is_history(node) && stored(tx, id)? => {
-                    report.record(id, &node.kind, OutcomeKind::Unchanged);
-                }
                 Op::UpsertNode { id, node } => {
-                    upserted.push(Self::upsert_node(tx, &tenant, id, node, None, &mut report)?);
+                    if node
+                        .props
+                        .as_ref()
+                        .is_some_and(|p| p.get("history").is_some())
+                    {
+                        // Only the named producer or its own stamped graph operations can
+                        // mark membership at the trusted batch boundary.
+                        let named = batch_producer == kaban_core::Producer::GitHistory;
+                        let produced = match node.kind.as_str() {
+                            "Document" => named || targets.contains(&id),
+                            "Section" | "Chunk" => named || parts.contains(id),
+                            _ => false,
+                        };
+                        if !produced || !is_history(node) {
+                            return Err(StoreError::InvalidName("history".into(), "reserved"));
+                        }
+                    }
+                    let inserted = report.inserted;
+                    let rid = Self::upsert_node(tx, &tenant, id, node, None, &mut report)?;
+                    // A retained history row keeps its outgoing edges as well.
+                    if !is_history(node) || report.inserted != inserted {
+                        upserted.push(rid);
+                    }
                 }
                 // the `ForgetMode::Tombstone` path: lifecycle only, no event, edges kept;
                 // already tombstoned or purged is a no-op (WD-3), unknown is `NotFound`; a
@@ -417,6 +478,18 @@ impl SqliteStore {
                 }
                 Op::UpsertEdge { .. } => {}
             }
+        }
+        if !targets.is_empty() {
+            let stale_source = forgotten_versions(tx, ws, &targets)?;
+            if stale_source != 0 {
+                tx.execute_batch("ROLLBACK TO history_nodes; RELEASE history_nodes")
+                    .sql()?;
+                return Ok(BatchReport {
+                    stale_source,
+                    ..BatchReport::default()
+                });
+            }
+            tx.execute_batch("RELEASE history_nodes").sql()?;
         }
         let prepared = super::artifacts::prepare_sets(tx, &mut batch)?;
         super::artifacts::publish(tx, &batch.artifacts)?;
@@ -571,12 +644,9 @@ impl Scored {
     }
 }
 
-/// A history version of the path `?2` in the workspace `?1` (spec 11 T19), whatever its
-/// lifecycle short of purged: a Document of the path the git history producer marked
-/// `history`, whichever repository wrote it. The path is read from the props (the body is
-/// encoded).
-const HISTORY_ROOT: &str = "n.kind = 'Document' AND n.workspace_id = ?1 \
-     AND json_extract(n.props, '$.path') = ?2 AND json_extract(n.props, '$.history') = 1 \
+/// A surviving history row for path `?2` in workspace `?1`, independent of its edges.
+const HISTORY_PATH: &str = "n.workspace_id = ?1 \
+     AND json_extract(n.props, '$.path') = ?2 AND json_type(n.props, '$.history') = 'true' \
      AND n.lifecycle != 'purged'";
 
 /// The `index_meta` key that records `path` forgotten in the workspace `ws` (spec 11 T19,
@@ -596,7 +666,7 @@ pub(super) fn path_forgotten(conn: &Connection, ws: &str, path: &str) -> Result<
 }
 
 /// A node the git history producer marked `history` (a version's Document, Section or Chunk).
-fn is_history(node: &kaban_core::NewNode) -> bool {
+pub(super) fn is_history(node: &kaban_core::NewNode) -> bool {
     node.props
         .as_ref()
         .and_then(|p| p.get("history"))
@@ -604,91 +674,39 @@ fn is_history(node: &kaban_core::NewNode) -> bool {
         == Some(true)
 }
 
-/// A row of `id` is stored, whatever its lifecycle.
-fn stored(tx: &Connection, id: &NodeId) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM node WHERE id = ?1)",
-        [id.as_str()],
-        |r| r.get(0),
-    )
-    .sql()
+/// The history producer's edges carry its stamp, or inherit the batch's producer.
+fn history_edge(op: &Op, batch_producer: kaban_core::Producer) -> Option<(&NodeId, &NodeId, &str)> {
+    let Op::UpsertEdge {
+        src,
+        dst,
+        rel,
+        props,
+    } = op
+    else {
+        return None;
+    };
+    let producer = props
+        .as_ref()
+        .and_then(|p| p.get("producer"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(kaban_core::Producer::parse)
+        .unwrap_or(batch_producer);
+    (producer == kaban_core::Producer::GitHistory).then_some((src, dst, rel))
 }
 
-/// A Document upsert of a forget batch whose stored row changed since the batch read it: its
-/// props are no longer the stored ones plus the `forgotten` mark (or the row is gone).
-fn changed_since_read(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<bool> {
-    for op in &batch.ops {
-        let Op::UpsertNode { id, node } = op else {
-            continue;
-        };
-        if node.kind != "Document" {
-            continue;
-        }
-        let props: Option<String> = tx
+/// Read the path actually retained by the node operations, inside their transaction.
+fn forgotten_versions(tx: &Connection, ws: &str, targets: &[&NodeId]) -> Result<u32> {
+    let mut forgotten = 0;
+    for dst in targets {
+        let path = tx
             .query_row(
-                "SELECT props FROM node WHERE id = ?1 AND workspace_id = ?2",
-                params![id.as_str(), ws],
-                |r| r.get(0),
+                "SELECT json_extract(props, '$.path') FROM node WHERE id=?1 AND workspace_id=?2",
+                params![dst.as_str(), ws],
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()
-            .sql()?;
-        let Some(props) = props else {
-            return Ok(true);
-        };
-        let mut expected: serde_json::Value = serde_json::from_str(&props)?;
-        if let Some(map) = expected.as_object_mut() {
-            map.insert("forgotten".to_owned(), serde_json::Value::Bool(true));
-        }
-        if node.props.as_ref() != Some(&expected) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// How many `git:CHANGES` edges the git history producer writes in `batch` (the edge's own
-/// producer, else the batch's) target a version of a forgotten path, checked inside the
-/// batch's transaction (spec 11 T19): the target's path comes from the batch's last upsert of
-/// it, else from its stored row.
-fn forgotten_versions(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<u32> {
-    let batch_producer = batch.edge_diff.producer();
-    let mut forgotten = 0;
-    for op in &batch.ops {
-        let Op::UpsertEdge {
-            dst, rel, props, ..
-        } = op
-        else {
-            continue;
-        };
-        let producer = props
-            .as_ref()
-            .and_then(|p| p.get("producer"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(kaban_core::Producer::parse)
-            .unwrap_or(batch_producer);
-        if rel != "git:CHANGES" || producer != kaban_core::Producer::GitHistory {
-            continue;
-        }
-        let upserted = batch.ops.iter().rev().find_map(|op| match op {
-            Op::UpsertNode { id, node } if id == dst => node
-                .props
-                .as_ref()
-                .and_then(|p| p["path"].as_str())
-                .map(str::to_owned),
-            _ => None,
-        });
-        let path = match upserted {
-            Some(path) => Some(path),
-            None => tx
-                .query_row(
-                    "SELECT json_extract(props, '$.path') FROM node WHERE id = ?1 AND workspace_id = ?2",
-                    params![dst.as_str(), ws],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .sql()?
-                .flatten(),
-        };
+            .sql()?
+            .flatten();
         if let Some(path) = path
             && path_forgotten(tx, ws, &path)?
         {

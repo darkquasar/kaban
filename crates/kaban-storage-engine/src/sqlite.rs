@@ -1091,7 +1091,7 @@ pub(crate) const WS_COL: &str = "n.workspace_id";
 /// Not a history version (spec 11 T19): no Document the git history producer marked
 /// `history` (the row's own mark, whatever became of its edges). The live listing and the
 /// document index status skip history documents; `stats` and `recall` still see them.
-const NOT_HISTORY: &str = "(n.kind != 'Document' OR json_extract(n.props, '$.history') IS NOT 1)";
+const NOT_HISTORY: &str = "(n.kind != 'Document' OR json_type(n.props, '$.history') IS NOT 'true')";
 
 /// Rust twin of [`WS_COL`]: does `node` belong to `ws` (`None` = no filter)?
 pub(crate) fn in_workspace(node: &Node, ws: Option<&str>) -> bool {
@@ -1662,9 +1662,11 @@ impl IngestStore for SqliteStore {
         &self,
         batch: WriteBatch,
         path: &str,
+        live_id: &NodeId,
+        expected_rev: Option<i64>,
         ctx: &WriteCtx,
     ) -> Result<(BatchReport, Option<String>)> {
-        self.forget_path_impl(batch, path, ctx)
+        self.forget_path_impl(batch, path, live_id, expected_rev, ctx)
     }
     fn path_forgotten(&self, workspace_id: &str, path: &str) -> Result<bool> {
         batch::path_forgotten(&self.lock(), workspace_id, path)
