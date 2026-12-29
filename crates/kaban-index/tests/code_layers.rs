@@ -1012,7 +1012,7 @@ fn chain_bytes(rel: &str) -> Vec<u8> {
 /// The six chain commits as layer inputs, each over its parent: rows from both runs under the
 /// goldens' policy, C2's runs being the go-drivers index the goldens are published from. Commit
 /// times are an hour apart (not under test). The snippet is a stand-in, the symbol's signature:
-/// no git history is committed for `git show` to slice.
+/// no git history is committed for a blob read to slice.
 fn chain() -> Vec<CodeLayerInput> {
     let commits: Vec<CommitSha> = String::from_utf8(chain_bytes("COMMITS"))
         .unwrap()

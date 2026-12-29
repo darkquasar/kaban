@@ -1,6 +1,6 @@
 //! CG8.2 snippets (stage1-spec G1-F17, G1-F7, G1-S1, RS-3): the committed lines through the
-//! pinned `git show <sha>:<path>`, never the working tree; the 8-line and 1,024-byte bounds; a
-//! NUL blob, a blob over the 1 MiB cap and a removed file yield no row and count
+//! pinned `git cat-file blob <sha>:<path>`, never the working tree; the 8-line and 1,024-byte
+//! bounds; a NUL blob, a blob over the 1 MiB cap and a removed file yield no row and count
 //! `snippet_skipped`; the canary is masked under a redact rule and dropped (counted
 //! `policy_dropped`) under the fixture's credential rule, and never reaches a stored row.
 //!
@@ -429,7 +429,7 @@ fn snippet_show_timeout_skips_and_continues() {
     let c = collect(&repo, &sha, &rows, &policy);
     assert_eq!(
         c.skipped, 1,
-        "the bounded `git show` skips its file's symbol and the run continues"
+        "the bounded blob read skips its file's symbol and the run continues"
     );
     expect_text(
         &c,

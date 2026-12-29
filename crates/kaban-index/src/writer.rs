@@ -260,7 +260,7 @@ impl Rows {
         let mut rows =
             Self::derive_committed(&admitted_a, admitted_b.as_ref(), policy, repo, commit)
                 .map_err(DeriveError::Gate)?;
-        // CG8.2: the snippets come from `git show <commit>:<path>` through the pinned git,
+        // CG8.2: the snippets come from `git cat-file blob <commit>:<path>` through the pinned git,
         // gated as free fields before they are rows (never the working tree)
         let snippets = crate::snippets::collect(repo, commit.as_str(), &rows, policy);
         rows.set_snippets(snippets);

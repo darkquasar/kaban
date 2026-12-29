@@ -68,7 +68,7 @@ pub struct Counts {
     /// Implementation relationships dropped because an endpoint fails the grammar (the union,
     /// RU1-5); the endpoint's missing placeholder row is counted under `grammar_skipped_rows`.
     pub grammar_skipped_relationships: u64,
-    /// Symbols that got no snippet because their file's `git show` timed out, exited non-zero,
+    /// Symbols that got no snippet because their file's blob read timed out, exited non-zero,
     /// exceeded the 1 MiB cap, held a NUL byte, or because the sliced lines were not UTF-8 or
     /// lay past the end of the blob (CG8.2; the `snippet_skipped` warning and report count).
     /// Not in [`Counts::entries`]: that is the persisted `meta.counts:*` set, pinned by the
