@@ -64,7 +64,7 @@ impl KabanApi {
         // reject rule hides is no deliverable result and the store refills in its place. The
         // predicate runs under the store's lock, so it reads nothing from the store; the
         // shown cards are projected below with their `why`
-        let hits = self
+        let (hits, truncated) = self
             .store
             .recall_eligible(&q, &|node| !self.hidden_read(node))?;
         let mut results = Vec::with_capacity(hits.len());
@@ -83,6 +83,7 @@ impl KabanApi {
         Ok(RecallResponse {
             count: results.len(),
             results,
+            truncated,
             follow_ups,
             enrichments,
         })

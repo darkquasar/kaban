@@ -1148,14 +1148,7 @@ impl MemoryStore for SqliteStore {
         self.remember_with_impl(n, links, refs, ctx)
     }
     fn find_dup_key(&self, workspace_id: &str, dup_key: &str) -> Result<Vec<Node>> {
-        let conn = self.lock();
-        let mut st = conn.prepare_cached(&format!(
-            "SELECT {NODE_COLS} FROM node WHERE lifecycle='active' AND workspace_id=? AND dup_key=? ORDER BY created_at, id"
-        )).sql()?;
-        let rows = st
-            .query_map(params![workspace_id, dup_key], row_node)
-            .sql()?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().sql()
+        crate::query::memory::duplicates(self, workspace_id, dup_key)
     }
     fn get(&self, id: &NodeId, include_hidden: bool) -> Result<Option<Node>> {
         let id = id.as_str();
@@ -1200,7 +1193,7 @@ impl MemoryStore for SqliteStore {
         })
     }
     fn recall(&self, q: &RecallQuery) -> Result<Vec<Hit>> {
-        self.recall_eligible(q, &|_| true)
+        Ok(self.recall_eligible(q, &|_| true)?.0)
     }
     /// The refill counts deliverable results (spec 05 SS-11): `eligible` is applied inside
     /// the recall, before the page is cut, through the one pinned generation.
@@ -1208,11 +1201,11 @@ impl MemoryStore for SqliteStore {
         &self,
         q: &RecallQuery,
         eligible: &dyn Fn(&Node) -> bool,
-    ) -> Result<Vec<Hit>> {
+    ) -> Result<(Vec<Hit>, bool)> {
         // recall takes the lock per statement and never across an adapter call
         self.with_text_snapshot(|index, at, budget| {
             recall::recall_with(
-                &recall::Access(&self.conn),
+                self,
                 &self.ontology,
                 &self.recall,
                 q,
@@ -1286,40 +1279,11 @@ impl MemoryStore for SqliteStore {
     }
     fn stats(&self, workspace_id: Option<&str>) -> Result<Value> {
         let conn = self.lock();
-        // node counts inside the workspace; an edge counts when both endpoints are inside
-        // (review R1-5); the file size is global and labelled as such
-        let ws = format!("(?1 IS NULL OR {WS_COL} = ?1)");
-        let edge_ws = "(?1 IS NULL OR (s.workspace_id = ?1 AND d.workspace_id = ?1))";
-        let nodes: i64 = conn
-            .query_row(
-                &format!("SELECT count(*) FROM node n WHERE {ws}"),
-                [workspace_id],
-                |r| r.get(0),
-            )
-            .sql()?;
-        let edges: i64 = conn.query_row(
-            &format!("SELECT count(*) FROM edge e JOIN node s ON s.rid=e.src JOIN node d ON d.rid=e.dst WHERE {edge_ws}"),
-            [workspace_id],
-            |r| r.get(0),
-        ).sql()?;
-        let mut st = conn
-            .prepare(&format!(
-                "SELECT n.kind, count(*) FROM node n WHERE {ws} GROUP BY n.kind"
-            ))
-            .sql()?;
-        let by_kind: HashMap<String, i64> = st
-            .query_map([workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .sql()?
-            .collect::<rusqlite::Result<_>>()
-            .sql()?;
-        let mut st = conn.prepare(&format!(
-            "SELECT e.rel, count(*) FROM edge e JOIN node s ON s.rid=e.src JOIN node d ON d.rid=e.dst WHERE {edge_ws} GROUP BY e.rel"
-        )).sql()?;
-        let by_rel: HashMap<String, i64> = st
-            .query_map([workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .sql()?
-            .collect::<rusqlite::Result<_>>()
-            .sql()?;
+        // nodes inside the workspace, edges with both endpoints inside (review R1-5); the file
+        // size is global and labelled as such
+        let (by_kind, by_rel) = crate::query::memory::stats_counts(&conn, workspace_id)?;
+        let nodes: i64 = by_kind.values().sum();
+        let edges: i64 = by_rel.values().sum();
         let page: i64 = conn
             .query_row(
                 "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",

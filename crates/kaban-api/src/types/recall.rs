@@ -33,7 +33,8 @@ pub struct RecallRequest {
     /// `relative_path`, and on `name_path` / `repo` when given) seed the recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<CodeRefFilter>,
-    /// Max results (default 10, max 100).
+    /// Max results (default 10; above 1500 is refused, and at most 300 ranked candidates are
+    /// ever materialized).
     pub limit: Option<usize>,
     /// Graph expansion hops 0..2 (default 1).
     pub hops: Option<u8>,
@@ -57,6 +58,10 @@ pub struct RecallResponse {
     pub count: usize,
     /// Cards, best first.
     pub results: Vec<Card>,
+    /// A cut dropped a candidate: `limit`, the 300 ranked candidates or the expansion cap
+    /// (`recall.expand_cap` distinct nodes per expansion statement) (QRY-09).
+    #[serde(default)]
+    pub truncated: bool,
     /// Suggestions the agent may run with other tools, derived from the `CodeRef` pointers
     /// linked to the cards of this result (core-spec F19); kaban never executes them.
     #[serde(default)]

@@ -115,6 +115,9 @@ pub struct Recall {
     pub judged_min_queries: u32,
     /// BM25F column weights by column name.
     pub column_weights: BTreeMap<String, f64>,
+    /// The most distinct nodes one expansion statement of a recall hop reaches (QRY-09; shipped
+    /// and ceiling 1500): past it the lowest row ids are kept and the recall is `truncated`.
+    pub expand_cap: u32,
 }
 
 impl Default for Recall {
@@ -129,6 +132,7 @@ impl Default for Recall {
                 ("tags".to_owned(), 1.0),
                 ("ident_terms".to_owned(), 2.0),
             ]),
+            expand_cap: 1500,
         }
     }
 }
@@ -760,6 +764,11 @@ fn parse(text: &str) -> Result<EngineConfig, ConfigError> {
         });
     }
     cfg.recall.effective_rrf_k()?;
+    if cfg.recall.expand_cap == 0 || cfg.recall.expand_cap > Recall::default().expand_cap {
+        return Err(ConfigError::Range {
+            path: "recall.expand_cap".into(),
+        });
+    }
     cfg.catalog.validate()?;
     cfg.query.validate()?;
     cfg.traverse.validate()?;

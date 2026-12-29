@@ -7,7 +7,7 @@
 mod common;
 
 use common::{created, ctx, nid};
-use kaban_core::{ForgetMode, MemoryStore, NewNode, RecallQuery, RememberOutcome};
+use kaban_core::{ForgetMode, MemoryStore, NewNode, RecallQuery, RememberOutcome, StoreError};
 use kaban_store_sqlite::SqliteStore;
 
 fn tagged(store: &SqliteStore, text: &str, tag: &str) -> String {
@@ -100,4 +100,82 @@ fn include_archived_reaches_an_archived_fact_through_expansion_but_never_a_tombs
     assert_eq!(found, vec![a], "archived B stays hidden by default");
     let (a, _, found) = ids(ForgetMode::Tombstone, true);
     assert_eq!(found, vec![a], "a tombstoned B is reachable nowhere");
+}
+
+/// QRY-09: a recall `limit` above the shipped ceiling of 1500 is refused by name, never
+/// clamped; 1500 itself is admitted.
+#[test]
+fn a_limit_above_the_ceiling_is_refused_by_name_and_the_ceiling_is_admitted() {
+    let store = SqliteStore::open_memory().unwrap();
+    created(&store, "Fact", "quokka at the ceiling");
+    let query = |limit| RecallQuery {
+        query: "quokka".into(),
+        limit,
+        hops: 1,
+        ..Default::default()
+    };
+    assert_eq!(store.recall(&query(1500)).unwrap().len(), 1);
+    match store.recall(&query(1501)) {
+        Err(StoreError::QueryLimit {
+            limit: "limit",
+            value: 1501,
+        }) => {}
+        other => panic!("1501 must be refused by name: {other:?}"),
+    }
+}
+
+/// QRY-09: `truncated` says a cut dropped a deliverable result; a page that holds every
+/// result is not cut.
+#[test]
+fn a_recall_cut_by_its_limit_is_truncated_and_a_complete_one_is_not() {
+    let store = SqliteStore::open_memory().unwrap();
+    for i in 0..3 {
+        created(&store, "Fact", &format!("quokka number {i}"));
+    }
+    let recall = |limit| {
+        let q = RecallQuery {
+            query: "quokka".into(),
+            limit,
+            hops: 0,
+            ..Default::default()
+        };
+        let (hits, truncated) = store.recall_eligible(&q, &|_| true).unwrap();
+        (hits.len(), truncated)
+    };
+    assert_eq!(recall(2), (2, true));
+    assert_eq!(recall(3), (3, false));
+}
+
+/// Graph expansion keeps every path's contribution (Q6): each edge met adds to its far end's
+/// score and `why`, so two edges between the same nodes count twice.
+#[test]
+fn expansion_counts_each_edge_between_the_same_nodes() {
+    let store = SqliteStore::open_memory().unwrap();
+    let a = created(&store, "Fact", "quokka alpha anchors the loop");
+    let b = created(&store, "Fact", "bravo is reached twice");
+    let c = created(&store, "Fact", "charlie is reached once");
+    for (src, dst) in [(&a, &b), (&b, &a), (&a, &c)] {
+        store
+            .link(&nid(&src.id), &nid(&dst.id), "RELATES_TO", None, None, &ctx())
+            .unwrap();
+    }
+    let hits = store
+        .recall(&RecallQuery {
+            query: "alpha anchors".into(),
+            hops: 1,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    let why = |id: &str| {
+        let hit = hits.iter().find(|h| h.node.id == id).unwrap();
+        (hit.why.clone(), hit.score)
+    };
+    let (why_a, _) = why(&a.id);
+    let (why_b, score_b) = why(&b.id);
+    let (why_c, score_c) = why(&c.id);
+    assert_eq!(why_a, ["bm25:1"]);
+    assert_eq!(why_b, ["hop1:RELATES_TO", "hop1:RELATES_TO"]);
+    assert_eq!(why_c, ["hop1:RELATES_TO"]);
+    assert!((score_b - 2.0 * score_c).abs() < 1e-12, "{score_b} {score_c}");
 }

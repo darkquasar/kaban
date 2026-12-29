@@ -193,6 +193,8 @@ impl Model {
                 ("created_at", "n.created_at"),
                 ("updated_at", "n.updated_at"),
                 ("workspace", "n.workspace_id"),
+                ("lifecycle", "n.lifecycle"),
+                ("dup_key", "n.dup_key"),
             ]),
             "FROM main.node n WHERE n.lifecycle IN ('active','archived')",
             reads(&[(
@@ -207,6 +209,7 @@ impl Model {
                     "updated_at",
                     "workspace_id",
                     "lifecycle",
+                    "dup_key",
                 ],
             )]),
         )?;

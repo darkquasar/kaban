@@ -89,33 +89,33 @@ pub trait MemoryStore: Send + Sync {
         props: Option<Value>,
         ctx: &WriteCtx,
     ) -> Result<Edge>;
-    /// Hybrid recall (BM25 + graph expansion + RRF), deterministic order. Lifecycle is
+    /// Hybrid recall (BM25 + graph expansion + RRF), deterministic order, the hits of
+    /// [`Self::recall_eligible`] with every record eligible. Lifecycle is
     /// enforced while every hop frontier is built (R2-4): expansion runs through active nodes,
     /// through archived ones only when `include_archived` opts in, never through tombstoned
     /// or purged ones, so a hidden node never bridges to an otherwise unreachable one.
     ///
     /// # Errors
-    /// Backend errors.
+    /// `QueryLimit` for a `limit` above 1500 (QRY-09); backend errors.
     fn recall(&self, q: &RecallQuery) -> Result<Vec<Hit>>;
     /// [`Self::recall`] whose results all satisfy `eligible` (the caller's read gate: a
     /// record it hides is no deliverable result), with retrieval continued until the limit
     /// is filled with eligible results or the candidates are exhausted (spec 05 SS-11). The
     /// default filters a plain recall's page; a store that pages its seed index refills
     /// through one pinned generation instead, and then runs `eligible` under its own lock:
-    /// the predicate must not call back into the store.
+    /// the predicate must not call back into the store. With the hits comes `truncated`
+    /// (QRY-09): a cut (the expansion cap, the ranked candidates or `limit`) dropped one; the
+    /// default, over a plain recall's page, reports none.
     ///
     /// # Errors
-    /// Backend errors.
+    /// `QueryLimit` for a `limit` above 1500 (QRY-09); backend errors.
     fn recall_eligible(
         &self,
         q: &RecallQuery,
         eligible: &dyn Fn(&Node) -> bool,
-    ) -> Result<Vec<Hit>> {
-        Ok(self
-            .recall(q)?
-            .into_iter()
-            .filter(|hit| eligible(&hit.node))
-            .collect())
+    ) -> Result<(Vec<Hit>, bool)> {
+        let hits = self.recall(q)?;
+        Ok((hits.into_iter().filter(|hit| eligible(&hit.node)).collect(), false))
     }
     /// Bounded traversal over active nodes only (core-spec §4, F6): a start id that is not
     /// active in the queried workspace is `NotFound`, and every frontier expands through

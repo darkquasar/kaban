@@ -6,6 +6,11 @@
 //!              ==> far ends kept when active and in scope (row id, kind only);
 //!                  `node_kinds` matches take the lowest row ids at the cut depth
 //!   end        ==> kept nodes and their edges read whole; the change head still the first
+//!
+//!   recall hop  ==> one `edges` statement per relation set, both directions, far ends
+//!                   active (or archived on request) and in scope, capped per statement
+//!   duplicates  ==> one `nodes` statement (workspace, `dup_key`, active), rows read by id
+//!   stats       ==> physical counts by kind and relation, one aggregate statement each
 //! ```
 //!
 //! One walk is one request: every statement runs under one [`QueryBudget`] (the rows already
@@ -20,7 +25,7 @@ use crate::sql_error::SqlResultExt;
 use crate::sqlite::SqliteStore;
 use kaban_core::query_budget::QueryBudget;
 use kaban_core::{
-    ChangeLogStore, QueryLimits, Result, SqlValue, Statement, StoreError, TraverseQuery,
+    ChangeLogStore, Node, QueryLimits, Result, SqlValue, Statement, StoreError, TraverseQuery,
     TraverseResult, ViewName,
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -98,7 +103,7 @@ fn placeholders(first: usize, count: usize) -> String {
 
 /// One request of named memory statements: its budget, the rows it holds charged to it, and
 /// the change head it reads.
-struct Request<'s> {
+pub(crate) struct Request<'s> {
     store: &'s SqliteStore,
     limits: QueryLimits,
     budget: QueryBudget,
@@ -107,7 +112,7 @@ struct Request<'s> {
 }
 
 impl<'s> Request<'s> {
-    fn new(store: &'s SqliteStore) -> Result<Self> {
+    pub(crate) fn new(store: &'s SqliteStore) -> Result<Self> {
         let limits = QueryLimits {
             rows: ROW_CEILING,
             ..QueryLimits::default()
@@ -161,7 +166,7 @@ impl<'s> Request<'s> {
     }
 
     /// Refuse the request when a write moved the change head since it began.
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.store.changes_head()? != self.head {
             return Err(refused(
                 "generation",
@@ -204,15 +209,23 @@ fn validate_filters(conn: &Connection, q: &TraverseQuery) -> Result<()> {
     Ok(())
 }
 
-/// The row id and kind of the node `id` when it is active in the workspace `ws`: what a walk
-/// needs to keep or cut it, without its body.
-fn eligible(conn: &Connection, id: &str, ws: Option<&str>) -> Result<Option<(i64, String)>> {
+/// The row id and kind of the node `id` when it is active (or archived, when `archived` opts
+/// in) in the workspace `ws`: what a walk needs to keep or cut it, without its body.
+fn eligible(
+    conn: &Connection,
+    id: &str,
+    ws: Option<&str>,
+    archived: bool,
+) -> Result<Option<(i64, String)>> {
     conn.prepare_cached(
-        "SELECT rid, kind FROM node WHERE id=?1 AND lifecycle='active' \
+        "SELECT rid, kind FROM node WHERE id=?1 \
+         AND (lifecycle='active' OR (?3 AND lifecycle='archived')) \
          AND (?2 IS NULL OR workspace_id=?2)",
     )
     .sql()?
-    .query_row(rusqlite::params![id, ws], |r| Ok((r.get(0)?, r.get(1)?)))
+    .query_row(rusqlite::params![id, ws, archived], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
     .optional()
     .sql()
 }
@@ -289,7 +302,7 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
         let conn = store.lock();
         validate_filters(&conn, q)?;
         for id in &q.start_ids {
-            let (rid, kind) = eligible(&conn, id.as_str(), ws)?
+            let (rid, kind) = eligible(&conn, id.as_str(), ws, false)?
                 .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
             starts.insert(rid, (id.to_string(), kind));
         }
@@ -321,7 +334,7 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
             ];
             for far in ends.into_iter().flatten() {
                 if !far_ends.contains_key(far) {
-                    let end = eligible(&conn, far, ws)?;
+                    let end = eligible(&conn, far, ws, false)?;
                     request.hold(far.len() + end.as_ref().map_or(0, |(_, k)| 8 + k.len()))?;
                     far_ends.insert(far.to_owned(), end);
                 }
@@ -380,4 +393,146 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
         edges,
         truncated,
     })
+}
+
+/// A recall `limit` above the shipped ceiling of 1500 (`QueryLimit` naming it, QRY-09); 0
+/// asks for the default.
+pub(crate) fn check_recall_limit(limit: usize) -> Result<()> {
+    if limit > ROW_CEILING as usize {
+        return Err(super::limit("limit", limit as u64));
+    }
+    Ok(())
+}
+
+/// A neighbour one recall hop reached: its row id, id and the relation of the edge met.
+pub(crate) type Neighbour = (i64, String, String);
+
+/// One hop of recall's graph expansion (core-spec F3, QRY-09) under `request`: each group is a
+/// relation set (`None`: every relation) and the frontier ids expanding along it, read as one
+/// statement over `edges` in both directions, paged in `(src, rel, dst)` order. A far end
+/// counts when it is active in `ws`, or archived and `archived` opts in. Per group, each
+/// frontier id's neighbours in (row id, outgoing first, relation) order, one per edge end: a
+/// self-loop yields its node twice, each parallel edge once. `expand_cap` counts the distinct
+/// nodes a group reaches; past it the lowest row ids are kept and the hop reports the cut.
+pub(crate) fn recall_hop(
+    request: &mut Request<'_>,
+    groups: &[(Option<BTreeSet<String>>, BTreeSet<String>)],
+    ws: Option<&str>,
+    archived: bool,
+    expand_cap: u32,
+) -> Result<(Vec<HashMap<String, Vec<Neighbour>>>, bool)> {
+    let mut cut = false;
+    let mut far_ends: HashMap<String, Option<i64>> = HashMap::new();
+    let mut out = Vec::with_capacity(groups.len());
+    for (rels, ids) in groups {
+        let q = TraverseQuery {
+            rels: rels.iter().flatten().cloned().collect(),
+            ..TraverseQuery::default()
+        };
+        let frontier: Vec<String> = ids.iter().cloned().collect();
+        let (sql, params) = hop(&q, &frontier)?;
+        let rows = request.rows(&sql, &params)?;
+        let mut adjacent: HashMap<String, Vec<(i64, bool, String, String)>> = HashMap::new();
+        let conn = request.store.lock();
+        for row in &rows {
+            let [src, rel, dst] = row.as_slice() else {
+                return Err(refused("edges", "unexpected row"));
+            };
+            let (src, rel, dst) = (text(src)?, text(rel)?, text(dst)?);
+            for (near, far, outgoing) in [(src, dst, true), (dst, src, false)] {
+                if !ids.contains(near) {
+                    continue;
+                }
+                if !far_ends.contains_key(far) {
+                    let end = eligible(&conn, far, ws, archived)?.map(|(rid, _)| rid);
+                    request.hold(far.len() + 8)?;
+                    far_ends.insert(far.to_owned(), end);
+                }
+                if let Some(rid) = far_ends[far] {
+                    adjacent.entry(near.to_owned()).or_default().push((
+                        rid,
+                        !outgoing,
+                        rel.to_owned(),
+                        far.to_owned(),
+                    ));
+                }
+            }
+        }
+        drop(conn);
+        let reached: BTreeSet<i64> = adjacent.values().flatten().map(|n| n.0).collect();
+        // the first row id past the cap, when the group reaches more than `expand_cap` nodes
+        let past = reached.iter().nth(expand_cap as usize).copied();
+        cut |= past.is_some();
+        out.push(
+            adjacent
+                .into_iter()
+                .map(|(near, mut ends)| {
+                    ends.retain(|end| past.is_none_or(|past| end.0 < past));
+                    ends.sort();
+                    let ends = ends.into_iter().map(|(rid, _, rel, far)| (rid, far, rel));
+                    (near, ends.collect())
+                })
+                .collect(),
+        );
+    }
+    Ok((out, cut))
+}
+
+/// `stats`' physical counts (QRY-05: unchanged numbers): every `node` row of the workspace by
+/// kind, and every `edge` row with both endpoints in it by relation (`ws` `None`: all). They
+/// count rows the `nodes` and `edges` views hide (tombstoned and purged ones), so they read
+/// the tables, one aggregate statement each.
+pub(crate) fn stats_counts(
+    conn: &Connection,
+    ws: Option<&str>,
+) -> Result<(HashMap<String, i64>, HashMap<String, i64>)> {
+    const BY_KIND: &str = "SELECT n.kind, count(*) FROM node n \
+        WHERE (?1 IS NULL OR n.workspace_id = ?1) GROUP BY n.kind";
+    const BY_REL: &str = "SELECT e.rel, count(*) FROM edge e \
+        JOIN node s ON s.rid=e.src JOIN node d ON d.rid=e.dst \
+        WHERE (?1 IS NULL OR (s.workspace_id = ?1 AND d.workspace_id = ?1)) GROUP BY e.rel";
+    let count = |sql: &str| -> Result<HashMap<String, i64>> {
+        conn.prepare_cached(sql)
+            .sql()?
+            .query_map([ws], |r| Ok((r.get(0)?, r.get(1)?)))
+            .sql()?
+            .collect::<rusqlite::Result<_>>()
+            .sql()
+    };
+    Ok((count(BY_KIND)?, count(BY_REL)?))
+}
+
+/// The near-duplicate read of `remember` (QRY-05): the active nodes of workspace `ws` carrying
+/// `dup_key`, oldest first by (`created_at`, id), found through one `nodes` statement (the
+/// indexed workspace and key lookup) and read whole by id. A node that stops being active
+/// between the two is left out.
+pub(crate) fn duplicates(store: &SqliteStore, ws: &str, dup_key: &str) -> Result<Vec<Node>> {
+    const SQL: &str = "SELECT id FROM nodes WHERE lifecycle='active' AND workspace=?1 \
+        AND dup_key=?2 ORDER BY created_at, id LIMIT -1 OFFSET ?3";
+    let mut request = Request::new(store)?;
+    let rows = request.rows(
+        SQL,
+        &[SqlValue::Text(ws.into()), SqlValue::Text(dup_key.into())],
+    )?;
+    let conn = store.lock();
+    let mut st = conn
+        .prepare_cached(&format!(
+            "SELECT {NODE_COLS} FROM node WHERE id=?1 AND lifecycle='active'"
+        ))
+        .sql()?;
+    let mut nodes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let [id] = row.as_slice() else {
+            return Err(refused("nodes", "unexpected row"));
+        };
+        if let Some(node) = st
+            .query_row([text(id)?], |r| row_node_at(r, 0))
+            .optional()
+            .sql()?
+        {
+            request.hold(serde_json::to_vec(&node)?.len())?;
+            nodes.push(node);
+        }
+    }
+    Ok(nodes)
 }

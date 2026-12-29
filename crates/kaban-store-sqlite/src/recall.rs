@@ -11,7 +11,8 @@
 
 use crate::rows::{NODE_COLS, row_node};
 use crate::sql_error::SqlResultExt;
-use crate::sqlite::{WS_COL, in_workspace};
+use crate::query::memory;
+use crate::sqlite::{SqliteStore, WS_COL, in_workspace};
 use kaban_core::ident::{QueryClass, classify};
 use kaban_core::ontology::meta::RankHints;
 use kaban_core::query_budget::QueryBudget;
@@ -21,7 +22,7 @@ use kaban_core::text_index::{
 use kaban_core::{Hit, Lifecycle, Node, RecallQuery, Result, StoreError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 /// How a recall reaches the connection (spec 05 OWN-M, constraint 1). The seed index may read
@@ -128,6 +129,7 @@ struct Seeds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seed {
     rid: i64,
+    id: String,
     revision: i64,
     kind: String,
 }
@@ -136,7 +138,7 @@ impl Seeds {
     fn new(q: &RecallQuery, mode: MatchMode, page: usize, in_play: bool) -> Self {
         let predicates = Predicates::of(&SeedFilter::of(q));
         let sql = format!(
-            "SELECT n.rid, n.rev, n.kind FROM node n WHERE n.rid IN (SELECT value FROM json_each(?1)) AND {}",
+            "SELECT n.rid, n.rev, n.kind, n.id FROM node n WHERE n.rid IN (SELECT value FROM json_each(?1)) AND {}",
             predicates.sql
         );
         Self {
@@ -201,20 +203,21 @@ impl Seeds {
                     .map(|b| b.as_ref() as &dyn rusqlite::ToSql),
             );
             let conn = access.conn();
-            let mut current: HashMap<i64, (i64, String)> = conn
+            let mut current: HashMap<i64, (i64, String, String)> = conn
                 .prepare_cached(&self.sql)
                 .sql()?
                 .query_map(binds.as_slice(), |r| {
-                    Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
+                    Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
                 })
                 .sql()?
                 .collect::<rusqlite::Result<_>>()
                 .sql()?;
             drop(conn);
             self.kept.extend(hits.into_iter().filter_map(|hit| {
-                let (revision, kind) = current.remove(&hit.rid)?;
+                let (revision, kind, id) = current.remove(&hit.rid)?;
                 Some(Seed {
                     rid: hit.rid,
+                    id,
                     revision,
                     kind,
                 })
@@ -248,9 +251,8 @@ fn rank_hints<'a>(ontology: &'a kaban_core::Ontology, kind: &str) -> Option<&'a 
         .and_then(|(_, kind)| kind.rank.as_ref())
 }
 
-pub(crate) fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
+/// The most scored candidates a fusion materializes, best first.
+const RANKED: usize = 300;
 
 /// RRF rank contribution `1 / (k + rank + 1)`; ranks are small list positions.
 #[allow(clippy::cast_precision_loss)] // ranks are < 300
@@ -283,7 +285,7 @@ fn chunk_card(mut node: Node) -> Node {
 /// exhausted, all through one pinned catalog generation (`at`, searched under `budget`).
 #[allow(clippy::too_many_arguments)] // the recall's inputs and the one snapshot it reads
 pub(crate) fn recall_with(
-    access: &Access<'_>,
+    store: &SqliteStore,
     ontology: &kaban_core::Ontology,
     config: &kaban_core::config::Recall,
     q: &RecallQuery,
@@ -291,9 +293,13 @@ pub(crate) fn recall_with(
     at: &TextSnapshot<'_>,
     budget: &QueryBudget,
     eligible: &dyn Fn(&Node) -> bool,
-) -> Result<Vec<Hit>> {
+) -> Result<(Vec<Hit>, bool)> {
+    memory::check_recall_limit(q.limit)?;
+    let access = &Access(store.connection());
     let permits = |mode| q.modes.as_ref().is_none_or(|modes| modes.contains(&mode));
-    let limit = if q.limit == 0 { 10 } else { q.limit.min(100) };
+    let limit = if q.limit == 0 { 10 } else { q.limit };
+    // the ranked cut bounds what one fusion can deliver: past it a refill finds nothing more
+    let deliverable = limit.min(RANKED);
     let seed_k = (limit * 5).clamp(20, 100);
     let k =
         f64::from(config.effective_rrf_k().map_err(|_| {
@@ -322,38 +328,42 @@ pub(crate) fn recall_with(
         if fuzzy_in_play {
             fuzzy.fill(index, at, budget, q, target, limit, access)?;
         }
-        let out = fuse(
-            &access.conn(),
+        let (out, truncated) = fuse(
+            store,
             ontology,
-            k,
+            (k, config.expand_cap),
             q,
             lexical.first(target),
             fuzzy_in_play.then(|| fuzzy.first(target)),
             limit,
             eligible,
         )?;
-        if out.len() >= limit || (lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted)) {
-            return Ok(out);
+        if out.len() >= deliverable
+            || (lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted))
+        {
+            return Ok((out, truncated));
         }
         target = target.saturating_mul(2);
     }
 }
 
 /// Steps 2 and 3 of a recall over the seeds retrieved so far: RRF fusion of the `lexical`
-/// list (and the `fuzzy` one when in play) with `k`, bounded graph expansion from the lexical
-/// seeds, materialization under the request's filters and `eligible`, and the deterministic
-/// final order, cut to `limit`.
+/// list (and the `fuzzy` one when in play) with `k`, graph expansion from the lexical seeds
+/// through [`memory::recall_hop`] (each hop's statements reach at most `expand_cap` nodes),
+/// materialization under the request's filters and `eligible`, and the deterministic final
+/// order, cut to `limit`. `true` when a cut dropped a candidate: the expansion cap, the ranked
+/// cut or `limit` itself.
 #[allow(clippy::too_many_arguments)] // the recall's own inputs, split from the refill loop
 fn fuse(
-    conn: &Connection,
+    store: &SqliteStore,
     ontology: &kaban_core::Ontology,
-    k: f64,
+    (k, expand_cap): (f64, u32),
     q: &RecallQuery,
     lexical: &[Seed],
     fuzzy: Option<&[Seed]>,
     limit: usize,
     eligible: &dyn Fn(&Node) -> bool,
-) -> Result<Vec<Hit>> {
+) -> Result<(Vec<Hit>, bool)> {
     // the revision every seed was revalidated at (SS-11, review t8a-3): a row that changed
     // since (a write between the seed's revalidation and this fusion) is dropped when it is
     // materialized below, under the one lock this fusion holds, never returned as new text
@@ -363,7 +373,7 @@ fn fuse(
         .chain(fuzzy.into_iter().flatten())
         .map(|hit| (hit.rid, hit.revision))
         .collect();
-    // 2) RRF over the lexical list + graph expansion (neighbour fetch capped per node)
+    // 2) RRF over the lexical list + graph expansion
     let mut score: HashMap<i64, (f64, Vec<String>)> = HashMap::new();
     for (rank, seed) in lexical.iter().enumerate() {
         let e = score.entry(seed.rid).or_insert_with(|| (0.0, vec![]));
@@ -379,72 +389,74 @@ fn fuse(
     // archived rows (superseded records, archived notes) join the frontier and the result only
     // on request; invalidated records are tombstoned (F5) and never return (M3-12)
     let archived_ok = q.include_archived;
+    let mut truncated = false;
     if hops > 0 {
-        let mut frontier: Vec<(i64, f64, usize)> = lexical
+        // each entry: the node's row id and id, its score and the seed it came from (origin)
+        let mut frontier: Vec<(i64, String, f64, usize)> = lexical
             .iter()
             .take(20)
             .enumerate()
-            .map(|(r, seed)| (seed.rid, rrf(k, r), r))
+            .map(|(r, seed)| (seed.rid, seed.id.clone(), rrf(k, r), r))
             .collect();
-        // the workspace (review R1-5) and lifecycle (review R2-4) predicates apply while
-        // the frontier is built: a neighbour outside the workspace, tombstoned or purged,
-        // or archived without `include_archived` (M3-12), is never scored and never expanded
-        // from
-        let graph_sql: Vec<[String; 2]> = lexical.iter().take(20).map(|Seed { kind, .. }| {
-            std::array::from_fn(|index| {
-                let rels = match rank_hints(ontology, kind) {
-                    Some(hints) => hints.expand_rels.iter().map(String::as_str).collect::<Vec<_>>(),
-                    None if index == 1 => DEFAULT_SECOND_HOP_RELS.to_vec(),
-                    None => vec![],
-                };
-                let rel_filter = if rels.is_empty() {
-                    if rank_hints(ontology, kind).is_some() { " AND 0".into() } else { String::new() }
-                } else {
-                    format!(" AND x.rel IN ({})", rels.into_iter().map(sql_literal).collect::<Vec<_>>().join(","))
-                };
-                format!(
-            "SELECT x.nb, x.rel FROM (SELECT e.dst AS nb, e.rel FROM edge e WHERE e.src=?1 UNION ALL SELECT e.src, e.rel FROM edge e WHERE e.dst=?1) x JOIN node n ON n.rid = x.nb WHERE (?2 IS NULL OR {WS_COL} = ?2) AND (n.lifecycle = 'active' OR (?3 AND n.lifecycle = 'archived')){rel_filter} ORDER BY x.nb LIMIT 200"
-                )
-            })
-        }).collect();
+        // the relations an origin's seed expands along at `hop` (`None`: every relation; none
+        // when its kind's rank hints name none or its depth override ends before `hop`)
+        let rels = |origin: usize, hop: u8| -> Option<Option<BTreeSet<String>>> {
+            let hints = rank_hints(ontology, &lexical[origin].kind);
+            let rels: BTreeSet<String> = match hints {
+                Some(h) if h.expand_depth.is_some_and(|depth| hop > depth) => return None,
+                Some(h) => h.expand_rels.iter().cloned().collect(),
+                None if hop == 1 => return Some(None),
+                None => DEFAULT_SECOND_HOP_RELS.iter().map(|r| (*r).to_owned()).collect(),
+            };
+            (!rels.is_empty()).then_some(Some(rels))
+        };
+        // the workspace (review R1-5) and lifecycle (review R2-4) predicates apply while the
+        // frontier is built: a neighbour outside the workspace, tombstoned or purged, or
+        // archived without `include_archived` (M3-12), is never scored and never expanded from
+        let mut request = memory::Request::new(store)?;
         for hop in 1..=hops {
+            // one statement per distinct relation set; every entry keeps its own origin
+            let mut groups: BTreeMap<Option<BTreeSet<String>>, BTreeSet<String>> =
+                BTreeMap::new();
+            let group_of: Vec<Option<Option<BTreeSet<String>>>> = frontier
+                .iter()
+                .map(|(_, id, _, origin)| {
+                    let set = rels(*origin, hop)?;
+                    groups.entry(set.clone()).or_default().insert(id.clone());
+                    Some(set)
+                })
+                .collect();
+            let groups: Vec<_> = groups.into_iter().collect();
+            let (reached, cut) =
+                memory::recall_hop(&mut request, &groups, q.workspace_id.as_deref(), archived_ok, expand_cap)?;
+            truncated |= cut;
             let mut next = Vec::new();
-            for (rid, s, origin) in &frontier {
-                if rank_hints(ontology, &lexical[*origin].kind)
-                    .and_then(|hints| hints.expand_depth)
-                    .is_some_and(|depth| hop > depth)
-                {
-                    continue;
-                }
-                let mut st = conn
-                    .prepare_cached(&graph_sql[*origin][usize::from(hop - 1)])
-                    .sql()?;
-                let rows = st
-                    .query_map(params![rid, q.workspace_id, archived_ok], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .sql()?;
-                for row in rows {
-                    let (nb, rel) = row.sql()?;
+            for ((_, id, s, origin), set) in frontier.iter().zip(&group_of) {
+                let Some(set) = set else { continue };
+                let g = groups.partition_point(|(key, _)| key < set);
+                for (nb, nb_id, rel) in reached[g].get(id).into_iter().flatten() {
                     let contrib = s * DEFAULT_HOP_DECAY.powi(i32::from(hop));
-                    let e = score.entry(nb).or_insert_with(|| (0.0, vec![]));
+                    let e = score.entry(*nb).or_insert_with(|| (0.0, vec![]));
                     e.0 += contrib;
                     if e.1.len() < 4 {
                         e.1.push(format!("hop{hop}:{rel}"));
                     }
-                    next.push((nb, contrib, *origin));
+                    next.push((*nb, nb_id.clone(), contrib, *origin));
                 }
             }
-            next.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2)));
+            next.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.3.cmp(&b.3)));
             next.truncate(50);
             frontier = next;
         }
+        request.finish()?;
     }
     // 3) materialize (neighbours still need the filters), weight by confidence, rank deterministically
     let mut ranked: Vec<(i64, f64, Vec<String>)> =
         score.into_iter().map(|(rid, (s, w))| (rid, s, w)).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    ranked.truncate(300);
+    truncated |= ranked.len() > RANKED;
+    ranked.truncate(RANKED);
+    let conn = store.lock();
     let mut st = conn
         .prepare_cached(&format!("SELECT {NODE_COLS} FROM node WHERE rid=?"))
         .sql()?;
@@ -505,8 +517,9 @@ fn fuse(
             .then_with(|| a.node.store_scope.cmp(&b.node.store_scope))
             .then_with(|| a.node.id.cmp(&b.node.id))
     });
+    truncated |= out.len() > limit;
     out.truncate(limit);
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// The most chunks of one path a `<path>:<offset>` lookup examines
@@ -545,7 +558,7 @@ pub(crate) fn chunk_covering(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 mod tests {
-    use super::{Access, recall_with};
+    use super::recall_with;
     use kaban_core::query_budget::QueryBudget;
     use kaban_core::text_index::TextHit;
     use kaban_core::text_index::TextSnapshot;
@@ -636,7 +649,7 @@ mod tests {
         let ontology = kaban_core::shipped::resolved().unwrap();
         let config = kaban_core::config::Recall::default();
         let hits = recall_with(
-            &Access(store.connection()),
+            &store,
             &ontology,
             &config,
             &q,
@@ -645,7 +658,7 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &|_| true,
         )
-        .unwrap();
+        .unwrap().0;
         let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         assert_eq!(ids, vec![valid.id.as_str()], "{ids:?}");
     }
@@ -676,7 +689,7 @@ mod tests {
         let ontology = kaban_core::shipped::resolved().unwrap();
         let config = kaban_core::config::Recall::default();
         let hits = recall_with(
-            &Access(store.connection()),
+            &store,
             &ontology,
             &config,
             &q,
@@ -685,7 +698,7 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &|_| true,
         )
-        .unwrap();
+        .unwrap().0;
         let mut ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         ids.sort_unstable();
         let mut expected: Vec<&str> = valid.iter().map(|n| n.id.as_str()).collect();
@@ -723,7 +736,7 @@ mod tests {
         let config = kaban_core::config::Recall::default();
         let eligible = |node: &Node| !node.text.contains("hidden");
         let hits = recall_with(
-            &Access(store.connection()),
+            &store,
             &ontology,
             &config,
             &q,
@@ -732,7 +745,7 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &eligible,
         )
-        .unwrap();
+        .unwrap().0;
         let ids: Vec<&str> = hits.iter().map(|h| h.node.id.as_str()).collect();
         assert_eq!(ids, vec![shown.id.as_str()]);
     }
@@ -757,7 +770,7 @@ mod tests {
         let ontology = kaban_core::shipped::resolved().unwrap();
         let config = kaban_core::config::Recall::default();
         let hits = recall_with(
-            &Access(store.connection()),
+            &store,
             &ontology,
             &config,
             &q,
@@ -766,6 +779,6 @@ mod tests {
             &QueryBudget::new(u64::MAX, None),
             &|_| true,
         );
-        assert!(hits.unwrap().is_empty());
+        assert!(hits.unwrap().0.is_empty());
     }
 }
