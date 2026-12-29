@@ -71,7 +71,7 @@ pub(crate) const OCCURRENCES: u8 = 2;
 pub(crate) const SNIPPET: u8 = 3;
 /// Fact key: a symbol's name and label (files and locals have none), what the import report
 /// pairs a removed symbol by at a later child.
-const SYMBOL: u8 = 4;
+pub(crate) const SYMBOL: u8 = 4;
 /// Fact key: a symbol's or a local's raw SCIP symbol, as the view's producer wrote it.
 pub(crate) const RAW: u8 = 5;
 /// Fact key: a file's language.
@@ -345,7 +345,7 @@ fn encode_symbol(name: &str, label: &str) -> Result<Vec<u8>> {
 ///
 /// # Errors
 /// [`CodeRefused::FactFormat`] for another version, a short fact or text that is not UTF-8.
-fn decode_symbol(bytes: &[u8]) -> Result<(&str, &str)> {
+pub(crate) fn decode_symbol(bytes: &[u8]) -> Result<(&str, &str)> {
     let [FACT_VERSION, rest @ ..] = bytes else {
         return Err(CodeRefused::FactFormat.into());
     };

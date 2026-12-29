@@ -2,12 +2,13 @@
 //! graph of the statement's `code@` view through its pinned graph, so a node's facts are those
 //! of that commit. Rows share one shape: a leading `present` or `id` cell, the defining file,
 //! the definition range, the enclosing range, the roles, the raw SCIP symbol, the file's
-//! language and the test flag (an absent range or text is null). The file and range functions
+//! language, the test flag and a symbol's name and label at the view (an absent range or text
+//! is null). The file and range functions
 //! enumerate the file's members in the view (its `MEMBERS` fact), never every node.
 //!
 //! ```text
 //!   code_node(id)            => one row: present (0/1), file, def range, enclosing range, roles,
-//!                               raw, language, is_test
+//!                               raw, language, is_test, name, label
 //!   code_nodes_in_file(path) => every present node defined in the file `path`, in id order
 //!   code_nodes_in_ranges(path, start_line, end_line)
 //!                            => those whose definition range touches the inclusive lines
@@ -41,14 +42,14 @@ use rusqlite::{Connection, OptionalExtension};
 use super::functions::Out;
 use super::refused;
 use crate::catalog::code_class::{
-    DEFINITION, Definition, LANGUAGE, MEMBERS, OCCURRENCES, Occurrence, RAW, SNIPPET,
-    current_facts, decode_members, decode_text, view_info,
+    DEFINITION, Definition, LANGUAGE, MEMBERS, OCCURRENCES, Occurrence, RAW, SNIPPET, SYMBOL,
+    current_facts, decode_members, decode_symbol, decode_text, view_info,
 };
 use crate::catalog::graph_class::graph_error;
 use crate::sql_error::SqlResultExt;
 
 /// The cells of one row.
-pub(super) const WIDTH: usize = 14;
+pub(super) const WIDTH: usize = 16;
 
 const fn column(name: &'static str, kind: ColumnKind, argument: bool) -> ColumnDef {
     ColumnDef {
@@ -64,7 +65,7 @@ const fn column(name: &'static str, kind: ColumnKind, argument: bool) -> ColumnD
 
 use ColumnKind::{Integer, Text};
 
-/// The leading cell, the thirteen fact cells, then the arguments.
+/// The leading cell, the fifteen fact cells, then the arguments.
 macro_rules! fact_columns {
     ($first:expr, $($argument:expr),+) => {
         &[
@@ -82,6 +83,8 @@ macro_rules! fact_columns {
             column("raw", Text, false),
             column("language", Text, false),
             column("is_test", Integer, false),
+            column("name", Text, false),
+            column("label", Text, false),
             $($argument),+
         ]
     };
@@ -461,6 +464,14 @@ fn row(
     d: Definition,
     lease: &mut BudgetLease,
 ) -> Result<[Out; WIDTH]> {
+    // a symbol's name and label as this view recorded them (its row holds only the latest)
+    let (name, label) = match graph.fact(n, SYMBOL).map(decode_symbol).transpose()? {
+        Some((name, label)) => {
+            super::charge(lease, (name.len() + label.len()) as u64)?;
+            (Out::Text(name.into()), Out::Text(label.into()))
+        }
+        None => (Out::Null, Out::Null),
+    };
     let mut text = |key: u8| -> Result<Out> {
         let Some(t) = graph.fact(n, key).map(decode_text).transpose()? else {
             return Ok(Out::Null);
@@ -490,5 +501,7 @@ fn row(
         text(RAW)?,
         text(LANGUAGE)?,
         Out::Integer(i64::from(d.is_test)),
+        name,
+        label,
     ])
 }

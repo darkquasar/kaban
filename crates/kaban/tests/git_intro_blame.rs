@@ -380,3 +380,50 @@ fn history_rows_are_cut_at_the_limit_and_a_limit_above_1500_is_refused() {
         }
     }
 }
+
+/// The history statements bind the rows the caller still needs (`?3`, counted from the offset
+/// `?1`): a request fetches and decodes no more of `alpha_fn`'s rows than it takes, never a
+/// whole page (a one-row request, `limit + 1`, at most 2; review R-Md10).
+#[test]
+fn history_statements_fetch_only_the_rows_still_needed() {
+    use kaban_codegraph::queries::history::{BLAME, INTRO};
+    use kaban_core::{QueryLimits, SqlValue, Statement, ViewName};
+    let s = Scratch::new("kaban-git-intro", "bound");
+    let Indexed { api, .. } = indexed(&s, true);
+    let store = api.store();
+    let ask = |sql: &str, params: Vec<SqlValue>| {
+        let statement = Statement {
+            sql: sql.to_owned(),
+            params,
+            view: ViewName::Main,
+        };
+        store
+            .query(&statement, &QueryLimits::default())
+            .unwrap()
+            .rows
+    };
+    let alpha = match ask(
+        "SELECT id FROM \"code:Symbol\" WHERE name = 'alpha_fn'",
+        vec![],
+    )
+    .as_slice()
+    {
+        [row] => row[0].clone(),
+        other => panic!("one alpha_fn row: {other:?}"),
+    };
+    let at = |offset: i64, rows: i64| {
+        vec![
+            SqlValue::Integer(offset),
+            alpha.clone(),
+            SqlValue::Integer(rows),
+        ]
+    };
+    for sql in [INTRO, BLAME] {
+        assert!(
+            ask(sql, at(0, 1500)).len() >= 2,
+            "the control reads every row"
+        );
+        assert_eq!(ask(sql, at(0, 1)).len(), 1, "only the rows still needed");
+        assert_eq!(ask(sql, at(1, 2)).len(), 1, "counted from the offset");
+    }
+}

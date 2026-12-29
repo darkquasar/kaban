@@ -10,7 +10,8 @@
 //!
 //! Commits come by `(committed_at, sha)`; a blame commit's chunks by `(distance, score desc,
 //! chunk id)`, each pair once; a touched commit with no explaining chunk is one row without
-//! a chunk. `?1` is the page offset, `?2` the symbol's row id.
+//! a chunk. `?1` is the page offset, `?2` the symbol's row id, `?3` the rows the request
+//! takes in all (more than `?1`): a page fetches only the rows still needed.
 
 use std::sync::atomic::Ordering;
 
@@ -25,7 +26,7 @@ pub const INTRO: &str = "SELECT c.sha, c.committed_at, \
      (SELECT b.body FROM body(c.id) AS b) AS subject, NULL, NULL, NULL \
      FROM \"git:Commit\" AS c WHERE c.id IN (SELECT ic.dst FROM \"git:TOUCHES\" AS t \
      JOIN \"git:IN_COMMIT\" AS ic ON ic.src = t.src WHERE t.dst = ?2) \
-     ORDER BY c.committed_at, c.sha LIMIT -1 OFFSET ?1";
+     ORDER BY c.committed_at, c.sha LIMIT ?3 - ?1 OFFSET ?1";
 
 /// [`INTRO`]'s commits, each paired with the chunks that mention the symbol `?2` and that a
 /// hunk of the same commit (distance 0) or of a parent or child commit (distance 1) touched;
@@ -46,20 +47,21 @@ pub const BLAME: &str = "WITH touched AS (SELECT DISTINCT ic.dst AS commit_id \
      pr.chunk, pr.distance, pr.score FROM touched AS tc \
      JOIN \"git:Commit\" AS c ON c.id = tc.commit_id \
      LEFT JOIN paired AS pr ON pr.commit_id = tc.commit_id \
-     ORDER BY c.committed_at, c.sha, pr.distance, pr.score DESC, pr.chunk LIMIT -1 OFFSET ?1";
+     ORDER BY c.committed_at, c.sha, pr.distance, pr.score DESC, pr.chunk \
+     LIMIT ?3 - ?1 OFFSET ?1";
 
-/// The symbols after the row id `?1` whose name can be identifier-like, one page of them in id
-/// order, each with its name and whether the view defines it in a file (present, not
-/// external): the ids are paged before the join, so a page evaluates `code_node` for its own
-/// rows only. The name prefilter is a superset of the producer's exact test (4 or more bytes,
-/// and an `_`, an ASCII capital or a non-ASCII character), which the caller still applies. The
-/// `LIMIT` is [`PAGE_ROWS`].
-pub const SYMBOL_NAMES: &str = "SELECT s.id, s.name, \
-     CASE WHEN c.present = 1 AND c.file IS NOT NULL THEN 1 ELSE 0 END \
-     FROM (SELECT id, name FROM \"code:Symbol\" WHERE id > ?1 \
-     AND length(CAST(name AS BLOB)) >= 4 AND (name LIKE '%\\_%' ESCAPE '\\' \
-     OR name <> lower(name) OR length(CAST(name AS BLOB)) > length(name)) \
-     ORDER BY id LIMIT 1500) AS s \
+/// The symbols after the row id `?1`, one page of them in id order, each with its name as the
+/// view recorded it (a row holds only the latest import's) when the view defines it in a file
+/// (present, not external) under a name that can be identifier-like, else a null name: the
+/// ids are paged before the join, so a page evaluates `code_node` for its own rows only and
+/// holds one row per id. The name prefilter is a superset of the producer's exact test (4 or
+/// more bytes, and an `_`, an ASCII capital or a non-ASCII character), which the caller still
+/// applies. The `LIMIT` is [`PAGE_ROWS`].
+pub const SYMBOL_NAMES: &str = "SELECT s.id, CASE WHEN c.present = 1 AND c.file IS NOT NULL \
+     AND length(CAST(c.name AS BLOB)) >= 4 AND (c.name LIKE '%\\_%' ESCAPE '\\' \
+     OR c.name <> lower(c.name) OR length(CAST(c.name AS BLOB)) > length(c.name)) \
+     THEN c.name END \
+     FROM (SELECT id FROM \"code:Symbol\" WHERE id > ?1 ORDER BY id LIMIT 1500) AS s \
      JOIN code_node(s.id) AS c ORDER BY s.id";
 
 /// The reads `kaban bench git` records after a range (S5's store table and GIT-04), at `main`,
@@ -119,7 +121,8 @@ impl SqliteCodeReader {
         max_rows: usize,
     ) -> Result<Vec<HistoryRow>, ReadError> {
         let sql = if chunks { BLAME } else { INTRO };
-        let args = [text_arg(symbol.as_str())];
+        let rows = i64::try_from(max_rows).unwrap_or(i64::MAX);
+        let args = [text_arg(symbol.as_str()), SqlValue::Integer(rows)];
         let (mut rows, _) = self.page_at(&ViewName::Main, sql, &args, max_rows, row)?;
         rows.truncate(max_rows);
         Ok(rows)
@@ -127,8 +130,8 @@ impl SqliteCodeReader {
 }
 
 impl SqliteCodeReader {
-    /// The `(name, id)` of every symbol the view defines in a file whose name passes
-    /// [`SYMBOL_NAMES`]' prefilter, in id order: the names a history document's mentions
+    /// The `(name, id)` of every symbol the view defines in a file whose name at the view
+    /// passes [`SYMBOL_NAMES`]' prefilter, in id order: the names a history document's mentions
     /// match (spec 11 T19), read once per view in pages of
     /// [`PAGE_ROWS`] ids under this request, which refuses a read the view changed under.
     ///
@@ -143,12 +146,11 @@ impl SqliteCodeReader {
             self.retained
                 .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
             for cells in &page.rows {
-                let [id, name, defined] = cells.as_slice() else {
+                let [id, name] = cells.as_slice() else {
                     return Err(ReadError::Malformed { column: "row" });
                 };
                 after = text(id).ok_or(ReadError::Malformed { column: "id" })?;
-                if int(defined) == Some(1) {
-                    let name = text(name).ok_or(ReadError::Malformed { column: "name" })?;
+                if let Some(name) = text(name) {
                     names.push((name, row_id(id, "id")?));
                 }
             }

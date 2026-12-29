@@ -155,3 +155,39 @@ fn a_rename_between_two_reads_of_one_request_refuses_the_second() {
     let e = second.expect_err("the second read of the request after a child import");
     assert!(refused_by_generation(&e), "refused by generation: {e:?}");
 }
+
+#[test]
+fn a_fresh_read_after_a_rename_matches_the_name_the_older_view_recorded() {
+    // Arrange: commit 1 names the first symbol `Old_x`, its child commit 2 renames it `New_x`
+    // at the same stable key; the row now holds the latest name only
+    let s = Scratch::new("renamed");
+    let store = s.open();
+    import(&store, 1, None, "Old_x");
+    import(&store, 2, Some(1), "New_x");
+
+    // Act: fresh readers after commit 2, at each view
+    let old = SqliteCodeReader::at(store.clone(), ViewName::Code(sha(1))).unwrap();
+    let new = SqliteCodeReader::at(store.clone(), ViewName::Code(sha(2))).unwrap();
+    let names = |rows: Vec<kaban_codegraph::NodeRow>| -> Vec<String> {
+        rows.into_iter().map(|r| r.name).collect()
+    };
+
+    // Assert: each view's exact-name lookups and mention dictionary use its own recorded name
+    assert_eq!(names(old.by_name("Old_x").unwrap()), ["Old_x"]);
+    assert_eq!(names(old.by_name("New_x").unwrap()), [] as [String; 0]);
+    assert_eq!(
+        names(old.by_label_name("Function", "Old_x").unwrap()),
+        ["Old_x"]
+    );
+    assert_eq!(names(new.by_name("New_x").unwrap()), ["New_x"]);
+    assert_eq!(names(new.by_name("Old_x").unwrap()), [] as [String; 0]);
+    let dictionary = |r: &SqliteCodeReader| -> Vec<String> {
+        r.symbol_names()
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect()
+    };
+    assert_eq!(dictionary(&old), ["Old_x"]);
+    assert_eq!(dictionary(&new), ["New_x"]);
+}

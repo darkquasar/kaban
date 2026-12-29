@@ -19,7 +19,8 @@
 /// Project the rows whose ids `$source` selects (one column, `id`), present at the view, in
 /// `(path, ref, id, $extra..)` order (total, so pages never overlap or skip a tie) from the
 /// page offset `?1`; `$filter` narrows the projected rows further (`c` is the node's
-/// `code_node` row, `src.s_label` its symbol label, `TRUE` for none); `$extra`, when given,
+/// `code_node` row, `c.name` and `c.label` a symbol's at the view, `src.s_id` non-null for a
+/// symbol, `TRUE` for none); `$extra`, when given,
 /// appends columns of the source after the projection (`, src.<column>, ..`).
 ///
 /// Each label fact is a scalar lookup by id ([`label_fact!`]): a label view is a join, and
@@ -37,9 +38,9 @@ macro_rules! node_rows {
             "coalesce(src.s_key, src.l_key, ",
             label_fact!("CodeFile", "key", "coalesce(c.file, src.id)"),
             ") AS key, ",
-            "CASE WHEN src.s_id IS NOT NULL THEN src.s_label ",
+            "CASE WHEN src.s_id IS NOT NULL THEN coalesce(c.label, src.s_label) ",
             "WHEN src.l_id IS NOT NULL THEN src.l_label ELSE 'File' END AS label, ",
-            "coalesce(src.s_name, src.l_name, ",
+            "coalesce(c.name, src.s_name, src.l_name, ",
             label_fact!("CodeFile", "name", "coalesce(c.file, src.id)"),
             ") AS name, src.s_signature AS signature, src.s_doc AS doc, ",
             "CASE WHEN src.s_id IS NOT NULL AND c.file IS NULL THEN 1 ELSE 0 END AS external, ",
