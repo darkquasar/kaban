@@ -649,10 +649,10 @@ pub fn forget_document(
     ctx: &kaban_core::WriteCtx,
     path: &str,
 ) -> Result<ForgottenDocument, kaban_api::ApiError> {
-    let gated = gate_path(policy, path)
-        .map_err(|_| kaban_api::ApiError::Invalid("path rejected by the denylist".to_owned()))?;
     // a live Document changed between its read and the forget's transaction is read again
     const TRIES: usize = 3;
+    let gated = gate_path(policy, path)
+        .map_err(|_| kaban_api::ApiError::Invalid("path rejected by the denylist".to_owned()))?;
     let ws = &ctx.workspace_id;
     let id = document_id(&SourceId::new(ws, &gated));
     for _ in 0..TRIES {

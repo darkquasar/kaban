@@ -838,7 +838,11 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
             },
         ],
     );
-    let authored = rig.store.apply_batch(authored, &ctx()).unwrap().stale_source;
+    let authored = rig
+        .store
+        .apply_batch(authored, &ctx())
+        .unwrap()
+        .stale_source;
     assert_eq!(
         (last_path, authored),
         (1, 0),
@@ -961,7 +965,10 @@ fn a_forget_of_a_document_changed_since_it_was_read_is_refused_and_retried() {
     std::fs::write(repo.join("docs/notes.md"), "# Notes\n\nchanged meanwhile\n").unwrap();
     rig.run_with(&cfg);
 
-    let (report, _) = rig.store.forget_path(stale, "docs/notes.md", &ctx()).unwrap();
+    let (report, _) = rig
+        .store
+        .forget_path(stale, "docs/notes.md", &ctx())
+        .unwrap();
 
     let now = rig.store.get(&live, false).unwrap();
     assert_eq!(
@@ -973,8 +980,13 @@ fn a_forget_of_a_document_changed_since_it_was_read_is_refused_and_retried() {
         (1, Some(Lifecycle::Active), Some(false)),
         "(stale, live lifecycle, marked)"
     );
-    kaban_ingest::forget_document(rig.store.as_ref(), &Policy::empty(), &ctx(), "docs/notes.md")
-        .unwrap();
+    kaban_ingest::forget_document(
+        rig.store.as_ref(),
+        &Policy::empty(),
+        &ctx(),
+        "docs/notes.md",
+    )
+    .unwrap();
     assert!(rig.store.get(&live, false).unwrap().is_none());
 }
 
@@ -1004,7 +1016,9 @@ fn a_purged_section_or_commit_neither_hides_a_version_from_forget_nor_lists_it_l
             second[0]
         ),
     );
-    commits.iter().for_each(|c| purge(c));
+    for c in &commits {
+        purge(c);
+    }
     let ws = WorkspaceId::default();
     let listed = store
         .list_nodes("Document", ws.as_str(), 0, 500)
@@ -1085,7 +1099,11 @@ fn an_archived_or_purged_history_document_takes_no_version_and_the_range_goes_on
     let report = index(&store, &repo, "HEAD");
 
     assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(chunks(), before, "no chunk added under the archived document");
+    assert_eq!(
+        chunks(),
+        before,
+        "no chunk added under the archived document"
+    );
     store.forget(&root, ForgetMode::Purge, &ctx()).unwrap();
     let rerun = try_index(&store, &repo, REPO, "HEAD");
     assert!(
