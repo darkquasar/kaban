@@ -39,6 +39,7 @@ kaban-api.workspace = true
 kaban-codegraph.workspace = true  # `identity::{resolve_common_dir, repo_id}` and `DiscoverProvider` for `serve` (CG5.2)
 kaban-ingest = { workspace = true, optional = true }
 kaban-index-graph = { workspace = true, optional = true }
+kaban-index.workspace = true  # `git-index`: the strict git admission and repository id of code imports (spec 11 T19); the fixture snapshots of `tests/acceptance_north_star.rs` (CG10.2 stop 1 grant)
 # The standalone CLI's pre-main virtual-table bootstrap: implemented by T12, inert until then.
 kaban-vtab = { workspace = true, features = ["process-bootstrap"] }
 rmcp.workspace = true
@@ -57,7 +58,6 @@ rusqlite.workspace = true
 sha2.workspace = true        # the byte-for-byte compare of the older-format fixtures (CMP-01)
 tracing-log.workspace = true  # install the `log` bridge explicitly in the RD-1 regression
 insta.workspace = true        # `tools/list` input-schema snapshot (C3.1)
-kaban-index.workspace = true  # publishes the fixture snapshots for `tests/acceptance_north_star.rs` (CG10.2 stop 1 grant)
 
 [lints]
 workspace = true
