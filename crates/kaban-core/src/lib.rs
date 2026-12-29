@@ -15,6 +15,7 @@ mod canon;
 mod changelog;
 pub mod config;
 mod error;
+pub mod git;
 pub mod ident;
 mod ids;
 mod lease;

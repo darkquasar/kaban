@@ -608,7 +608,11 @@ pub(super) fn envelope(notes: usize, section: Value, kind: &str) -> Result<Value
     let mut machine = super::report::machine_profile();
     machine["rustc"] = json!(command("rustc", &["--version"])?);
     machine["cargo"] = json!(command("cargo", &["--version"])?);
-    machine["git_head"] = json!(command("git", &["rev-parse", "HEAD"])?);
+    let git = kaban_core::git::GitRunner {
+        timeout: Duration::from_secs(5),
+        ..kaban_core::git::GitRunner::default()
+    };
+    machine["git_head"] = json!(git.run(Path::new("."), &["rev-parse", "HEAD"])?.trim());
     machine["binary_sha256"] = json!(hash(&binary)?);
     machine["binary_bytes"] = json!(std::fs::metadata(binary)?.len());
     let mut result = json!({ "bench_schema": 3, "evaluation_kind": kind,

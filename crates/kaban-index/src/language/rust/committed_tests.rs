@@ -49,7 +49,8 @@ pub(crate) fn classify(
         }
         // FileRow paths already passed the structural/formed gates and relative-path rule.
         // Commit is the validated 40-hex type: neither revision nor path is shell syntax.
-        let bytes = identity_cli::git_show_with(repo, commit.as_str(), &file.path, inherited_fds)
+        let git = identity_cli::trusted_git().map_err(|_| IndexError::SourceClassification)?;
+        let bytes = kaban_core::git::blob(git, inherited_fds, repo, commit.as_str(), &file.path)
             .map_err(|_| IndexError::SourceClassification)?;
         total += bytes.len();
         if bytes.len() > MAX_SOURCE_BYTES || total > MAX_TOTAL_BYTES || bytes.contains(&0) {

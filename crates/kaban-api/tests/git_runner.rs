@@ -228,11 +228,11 @@ fn an_incomplete_worktree_enumeration_skips_retention() {
     ];
     for (i, listing) in listings.iter().enumerate() {
         let wrapper = scratch.0.join(format!("git-{i}.sh"));
-        // `$6` is the subcommand after `--no-pager -C <root> -c core.fsmonitor=false`
+        // `${10}` is the subcommand after `--no-pager`, the three `-c` overrides and `-C <root>`
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\ncase \"$6\" in\n  rev-parse) echo . ;;\n  for-each-ref) echo '{sha} ' ;;\n  worktree) printf '{listing}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"${{10}}\" in\n  rev-parse) echo . ;;\n  for-each-ref) echo '{sha} ' ;;\n  worktree) printf '{listing}' ;;\nesac\n"
             ),
         )
         .unwrap();

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::KabanApi;
 use crate::error::ApiError;
-use crate::git::{self, GitError};
+use crate::git::GitError;
 use kaban_codegraph::reader::TestsTarget;
 use kaban_codegraph::{
     CodeGraphReader, Depth, EdgeType, Limits, NodeKind, NodeRow, ReadError,
@@ -164,7 +164,7 @@ fn parse_log(out: &str) -> Option<LastChange> {
     let commit = fields.next()?.trim();
     let author_date = fields.next()?.trim();
     let summary = fields.next()?.trim_end_matches('\n');
-    if commit.len() != 40 || !git::is_commit_hex(commit) || author_date.is_empty() {
+    if kaban_core::CommitSha::parse(commit).is_none() || author_date.is_empty() {
         return None;
     }
     Some(LastChange {

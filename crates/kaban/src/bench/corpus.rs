@@ -247,11 +247,9 @@ impl Corpus {
 pub(crate) const FIXTURE_COMMITS: usize = 50;
 /// Files touched per fixture commit, each under its own `src/<vocab>/` directory.
 const FIXTURE_FILES_PER_COMMIT: usize = 4;
-/// Fixed dates so the fixture history is identical on every run.
-const FIXTURE_DATE: &str = "2026-10-26T08:16:02Z";
 
 /// Build the `why_one_path` fixture repository at `root` (M3-22): `FIXTURE_COMMITS` commits
-/// dated `FIXTURE_DATE`, each touching `FIXTURE_FILES_PER_COMMIT` files `src/<vocab>/c<i>.rs`
+/// through `GitRunner::fixture` (one fixed date, so the history is identical on every run), each touching `FIXTURE_FILES_PER_COMMIT` files `src/<vocab>/c<i>.rs`
 /// under vocabulary directories the corpus Decisions govern (`src/<vocab>/**`). Returns the id
 /// of commit 25, the `accepted_commit` stamped on every accepted Decision, so the currency of a
 /// governing Decision reads the 25 commits after it.
@@ -262,23 +260,15 @@ pub(crate) fn fixture_repo(root: &std::path::Path, corpus: &Corpus) -> anyhow::R
     use anyhow::Context as _;
     let _ = std::fs::remove_dir_all(root);
     std::fs::create_dir_all(root)?;
+    let runner = kaban_core::git::GitRunner {
+        timeout: std::time::Duration::from_secs(30),
+        ..kaban_core::git::GitRunner::default()
+    };
     let git = |args: &[&str]| -> anyhow::Result<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .env("GIT_AUTHOR_DATE", FIXTURE_DATE)
-            .env("GIT_COMMITTER_DATE", FIXTURE_DATE)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
+        let out = runner
+            .fixture(root, args)
             .with_context(|| format!("running git {args:?} for the bench fixture"))?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        Ok(out.trim().to_owned())
     };
     git(&["init", "-q", "-b", "main"])?;
     git(&["config", "user.email", "bench@example.invalid"])?;

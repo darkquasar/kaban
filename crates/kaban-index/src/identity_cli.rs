@@ -1,14 +1,14 @@
 //! The `kaban-index` side of repository identity (stage1-plan CG4.1; stage1-spec G1-S6, §4.1):
-//! the two git calls through the one-shot runner, the key file through
+//! the two git calls through the git runner, the key file through
 //! `kaban_policy::open_or_create_key`, the content gate over the canonical path before
 //! `repo_id`, and the admission of the per-repository data directory
 //! `<KABAN_HOME>/codegraph/<repo-id>` as a validated handle (0700, owned by the user, reached by
 //! the symlink-refusing walk) that every later open goes through (U1 residual 1).
 //!
 //! ```text
-//!   git(cwd, args) ==> Exec::Handle(/usr/bin/git | /bin/git | /usr/local/bin/git: the handle
-//!                  rule) -c core.fsmonitor=false -c core.hooksPath=/dev/null ... <args>
-//!                  env = GIT_QUERY_INTERNAL + LC_ALL=C (no PATH, no HOME), InheritedFds::Refuse
+//!   trusted_git() ==> Exec::Handle(kaban_core::git::GIT_CANDIDATES: the handle rule; Darwin:
+//!                     admission and recheck), once per invocation
+//!   kaban_core::git::{query, blob}(exec, InheritedFds::Refuse, ..) ==> the strict git runner
 //!   resolve(repo) ==> git rev-parse --git-common-dir ==> identity::resolve_common_dir
 //!                 ==> git rev-list --max-parents=0 HEAD ==> identity::root_commits
 //!                 ==> Resolved { identity, handle, canonical_common_dir, canonical_repo }
@@ -23,14 +23,13 @@
 //! configuration are not read, and every execution-capable key of the repository's own
 //! configuration is overridden on the command line.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use kaban_codegraph::identity::{
     self, CommonDirHandle, DirHandle, IdentityError, RepoIdKey, RepoIdentity,
 };
-use kaban_core::process::{Exec, InheritedFds, ProcessError, Spec};
+use kaban_core::git::{self as git_runner, GIT_CANDIDATES, GitError};
+use kaban_core::process::{Exec, InheritedFds, ProcessError};
 use kaban_policy::Policy;
 use thiserror::Error;
 
@@ -70,10 +69,19 @@ pub enum IdentityCliError {
     /// regular ELF file owned by root or the user, or writable by group or other).
     #[error("git_untrusted")]
     GitUntrusted,
-    /// `git show <sha>:<path>` exited non-zero (the path is not in that commit) or was killed
-    /// (the 2 s deadline or the 1 MiB output cap): the snippet source is skipped (CG8.2).
-    #[error("git show failed or was bounded")]
-    ShowBounded,
+}
+
+/// The class of a failed strict query: a refusal before the spawn keeps its cause, output that
+/// is not text (or past the cap) is malformed, every other failure (a non-zero exit, the
+/// deadline) means not a repository or no `HEAD`.
+impl From<GitError> for IdentityCliError {
+    fn from(e: GitError) -> Self {
+        match e {
+            GitError::Spawn(cause) => Self::Git(cause),
+            GitError::Output => Self::GitOutput,
+            GitError::Timeout(_) | GitError::Status(_) => Self::NotARepository,
+        }
+    }
 }
 
 /// The cause of a git refusal in plain words: the inherited descriptor is this process's
@@ -110,31 +118,15 @@ pub struct Resolved {
     pub canonical_repo: PathBuf,
 }
 
-/// Deadline of one git call.
-const GIT_DEADLINE: Duration = Duration::from_secs(10);
-
-/// The fixed git candidates (U2 RU2-4; the S5.2 handle rule, as the `unshare` wrapper): never
-/// the caller's `PATH`.
-pub const GIT_CANDIDATES: [&str; 3] = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"];
-
-/// The configuration every query carries on the command line (it wins over every file): no
-/// fsmonitor command, no hooks, no signature verification by an external program. The
-/// commands this crate runs (`rev-parse`, `rev-list`, `status --porcelain`, `log --no-walk`,
-/// `show <sha>:<path>` for a blob, which streams the object raw and applies no textconv unless
-/// asked on the command line) execute nothing else that a repository could configure.
-pub const GIT_OVERRIDES: [&str; 6] = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "log.showSignature=false",
-];
-
-/// The pinned git handle: the first candidate that exists decides (a refused one is the
-/// error, as for the wrappers).
+/// The pinned git handle: the first of [`GIT_CANDIDATES`] that exists decides (a refused one is
+/// the error, as for the wrappers). Every strict git invocation of this crate admits it again
+/// and passes it to `kaban_core::git::{query, blob}`, which add the overrides, the environment
+/// (no `PATH`, no `HOME`), the deadlines and the caps.
+///
+/// # Errors
+/// [`IdentityCliError::GitUntrusted`].
 #[cfg(not(target_os = "macos"))]
-fn trusted_git() -> Result<Exec, IdentityCliError> {
+pub fn trusted_git() -> Result<Exec, IdentityCliError> {
     let candidates: Vec<PathBuf> = GIT_CANDIDATES.iter().map(PathBuf::from).collect();
     let refs: Vec<&Path> = candidates.iter().map(PathBuf::as_path).collect();
     crate::isolate::wrapper::resolve_wrapper(&refs, None)
@@ -142,10 +134,13 @@ fn trusted_git() -> Result<Exec, IdentityCliError> {
         .map_err(|_| IdentityCliError::GitUntrusted)
 }
 
-/// Darwin uses the fixed candidates with native admission and pre-spawn revalidation.
-/// Never consult the caller's `PATH`.
+/// Darwin uses the fixed candidates with native admission and pre-spawn revalidation (this
+/// runs once per invocation, right before the spawn). Never consult the caller's `PATH`.
+///
+/// # Errors
+/// [`IdentityCliError::GitUntrusted`].
 #[cfg(target_os = "macos")]
-fn trusted_git() -> Result<Exec, IdentityCliError> {
+pub fn trusted_git() -> Result<Exec, IdentityCliError> {
     for candidate in GIT_CANDIDATES {
         let path = Path::new(candidate);
         if !path
@@ -162,103 +157,6 @@ fn trusted_git() -> Result<Exec, IdentityCliError> {
     Err(IdentityCliError::GitUntrusted)
 }
 
-/// Run `git <args>` in `cwd` through the runner with the production descriptor policy
-/// ([`InheritedFds::Refuse`]): the pinned executable, [`GIT_OVERRIDES`], the
-/// `runner::git_query_env` environment (no `PATH`, no `HOME`), stdin null, 1 MiB caps. Shared
-/// with the `index` preconditions and `gc` (CG4.6): the one way this crate runs git.
-///
-/// # Errors
-/// [`IdentityCliError::GitUntrusted`], [`IdentityCliError::Git`],
-/// [`IdentityCliError::NotARepository`] (non-zero exit or killed), [`IdentityCliError::GitOutput`].
-pub fn git(cwd: &Path, args: &[&str]) -> Result<String, IdentityCliError> {
-    git_with(cwd, args, InheritedFds::Refuse)
-}
-
-/// [`git`] with an explicit descriptor policy: a library test launched under `flock(1)` passes
-/// [`InheritedFds::Tolerate`]; production callers use [`git`].
-///
-/// # Errors
-/// As [`git`].
-pub fn git_with(
-    cwd: &Path,
-    args: &[&str],
-    inherited_fds: InheritedFds,
-) -> Result<String, IdentityCliError> {
-    let exec = trusted_git()?;
-    let env = crate::runner::git_query_env().map_err(IdentityCliError::Git)?;
-    let mut command_line: Vec<OsString> = GIT_OVERRIDES.iter().map(OsString::from).collect();
-    command_line.extend(args.iter().map(OsString::from));
-    let outcome = kaban_core::process::run(Spec {
-        exec,
-        args: command_line,
-        cwd,
-        env,
-        deadline: GIT_DEADLINE,
-        stdout_cap: 1 << 20,
-        stderr_cap: 1 << 20,
-        monitors: Vec::new(),
-        join_bound: Duration::from_secs(2),
-        inherited_fds,
-    })
-    .map_err(IdentityCliError::Git)?;
-    if outcome.killed.is_some() || !outcome.status.is_some_and(|s| s.success()) {
-        return Err(IdentityCliError::NotARepository);
-    }
-    String::from_utf8(outcome.stdout).map_err(|_| IdentityCliError::GitOutput)
-}
-
-/// Deadline of one `git show <sha>:<path>` (CG8.2): a blob that cannot be streamed in this time
-/// is skipped, the run continues.
-const GIT_SHOW_DEADLINE: Duration = Duration::from_secs(2);
-
-/// The bytes of the blob at `path` in commit `sha` (`git show <sha>:<path>`, G1-F17, G1-F7:
-/// never the working tree) through the same pinned git, overrides, environment and descriptor
-/// policy as [`git`], with a 2 s deadline and a 1 MiB stdout cap. Bytes come back as they are:
-/// the caller slices and decides about UTF-8 (`snippets::collect`).
-///
-/// # Errors
-/// [`IdentityCliError::GitUntrusted`], [`IdentityCliError::Git`],
-/// [`IdentityCliError::ShowBounded`] (non-zero exit, the deadline or the cap).
-pub fn git_show(repo: &Path, sha: &str, path: &str) -> Result<Vec<u8>, IdentityCliError> {
-    git_show_with(repo, sha, path, InheritedFds::Refuse)
-}
-
-/// [`git_show`] with an explicit descriptor policy (as [`git_with`]: an in-process test under
-/// `cargo-slot.sh` or `flock(1)` passes [`InheritedFds::Tolerate`]; production uses
-/// [`git_show`]).
-///
-/// # Errors
-/// As [`git_show`].
-pub fn git_show_with(
-    repo: &Path,
-    sha: &str,
-    path: &str,
-    inherited_fds: InheritedFds,
-) -> Result<Vec<u8>, IdentityCliError> {
-    let exec = trusted_git()?;
-    let env = crate::runner::git_query_env().map_err(IdentityCliError::Git)?;
-    let mut command_line: Vec<OsString> = GIT_OVERRIDES.iter().map(OsString::from).collect();
-    command_line.push(OsString::from("show"));
-    command_line.push(OsString::from(format!("{sha}:{path}")));
-    let outcome = kaban_core::process::run(Spec {
-        exec,
-        args: command_line,
-        cwd: repo,
-        env,
-        deadline: GIT_SHOW_DEADLINE,
-        stdout_cap: 1 << 20,
-        stderr_cap: 1 << 20,
-        monitors: Vec::new(),
-        join_bound: Duration::from_secs(2),
-        inherited_fds,
-    })
-    .map_err(IdentityCliError::Git)?;
-    if outcome.killed.is_some() || !outcome.status.is_some_and(|s| s.success()) {
-        return Err(IdentityCliError::ShowBounded);
-    }
-    Ok(outcome.stdout)
-}
-
 /// Resolve the identity of the repository at `repo` (G1-S6): canonical walk, common directory
 /// through git, `(dev, ino, btime)` of the handle, sorted root commits, worktree reciprocity.
 ///
@@ -269,7 +167,8 @@ pub fn resolve(repo: &Path) -> Result<Resolved, IdentityCliError> {
     resolve_with(repo, InheritedFds::Refuse)
 }
 
-/// [`resolve`] with an explicit descriptor policy for its git calls (see [`git_with`]).
+/// [`resolve`] with an explicit descriptor policy for its git calls: a library test launched
+/// under `flock(1)` passes [`InheritedFds::Tolerate`]; production uses [`resolve`].
 ///
 /// # Errors
 /// As [`resolve`].
@@ -279,16 +178,18 @@ pub fn resolve_with(
 ) -> Result<Resolved, IdentityCliError> {
     let canonical_repo = std::fs::canonicalize(repo).map_err(IdentityError::from)?;
     let repo_handle = identity::walk(&canonical_repo)?;
-    let common_out = git_with(
+    let common_out = git_runner::query(
+        trusted_git()?,
+        inherited_fds,
         &canonical_repo,
         &["rev-parse", "--git-common-dir"],
-        inherited_fds,
     )?;
     let (handle, canonical_common) = identity::resolve_common_dir(&canonical_repo, &common_out)?;
-    let roots_out = git_with(
+    let roots_out = git_runner::query(
+        trusted_git()?,
+        inherited_fds,
         &canonical_repo,
         &["rev-list", "--max-parents=0", "HEAD"],
-        inherited_fds,
     )?;
     let root_commits = identity::root_commits(&roots_out)?;
     identity::worktree_reciprocal(&canonical_repo, &handle)?;

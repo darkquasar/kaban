@@ -783,8 +783,8 @@ fn index_verb(policy: &Policy, args: IndexArgs) -> Result<Report, Box<Failure>> 
         }
     };
     ctx.commit = Some(commit.to_string());
-    let porcelain = identity_cli::git(&repo, &["status", "--porcelain", "--untracked-files=no"])
-        .map_err(|_| {
+    let porcelain = trusted_query(&repo, &["status", "--porcelain", "--untracked-files=no"])
+        .ok_or_else(|| {
             ctx.fail(
                 "tree_dirty",
                 "git status could not be read; indexing refused",
@@ -1419,11 +1419,17 @@ fn load_config(ctx: &Ctx, path: &Path) -> Result<EngineConfig, Box<Failure>> {
     })
 }
 
+/// `git <args>` in `repo` through the pinned git and the strict runner with the production
+/// descriptor policy, or `None` on any failure (the callers name their own refusal).
+fn trusted_query(repo: &Path, args: &[&str]) -> Option<String> {
+    let git = identity_cli::trusted_git().ok()?;
+    kaban_core::git::query(git, InheritedFds::Refuse, repo, args).ok()
+}
+
 /// `git rev-parse --verify <spec>^{commit}` in `repo`, or `None`.
 fn rev_parse(repo: &Path, spec: &str) -> Option<String> {
     let spec = format!("{spec}^{{commit}}");
-    identity_cli::git(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
-        .ok()
+    trusted_query(repo, &["rev-parse", "--verify", "--end-of-options", &spec])
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() == 40)
 }
@@ -1432,7 +1438,7 @@ fn rev_parse(repo: &Path, spec: &str) -> Option<String> {
 /// time in milliseconds, read from that commit; `None` when git fails or prints anything else.
 fn parent_and_time(repo: &Path, commit: &Commit) -> Option<(Option<Commit>, i64)> {
     let sha = commit.to_string();
-    let out = identity_cli::git(repo, &["log", "-1", "--format=%ct %P", &sha, "--"]).ok()?;
+    let out = trusted_query(repo, &["log", "-1", "--format=%ct %P", &sha, "--"])?;
     let mut fields = out.split_whitespace();
     let secs = fields.next()?.parse::<i64>().ok()?;
     let parent = match fields.next() {

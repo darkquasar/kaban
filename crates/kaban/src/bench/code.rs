@@ -109,6 +109,7 @@ mod imp {
     use crate::bench::report::{machine_profile, raw_series};
     use crate::cli::output::print_error;
     use anyhow::{Context, Result, bail, ensure};
+    use kaban_core::git::GitRunner;
     use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, Spec};
     use kaban_core::{CommitSha, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, ViewName};
     use kaban_store_sqlite::SqliteStore;
@@ -181,8 +182,10 @@ mod imp {
         Ok(ExitCode::SUCCESS)
     }
 
-    /// The child processes of one run: `git` and `kaban-index` under the run's `KABAN_HOME`.
+    /// The child processes of one run: `git` through the git runner and `kaban-index` under the
+    /// run's `KABAN_HOME`.
     struct Children<'a> {
+        git: GitRunner,
         tool: &'a Path,
         home: PathBuf,
         checkout: PathBuf,
@@ -238,11 +241,6 @@ mod imp {
             }
         }
 
-        fn git(&self, cwd: &Path, args: &[&str]) -> Result<String> {
-            let args: Vec<OsString> = args.iter().map(Into::into).collect();
-            self.spawn(Path::new("git"), &args, cwd, GIT_DEADLINE)
-        }
-
         /// `kaban-index <args>` from the checkout, its JSON report.
         fn kaban_index(&self, args: &[OsString]) -> Result<Value> {
             let out = self.spawn(self.tool, args, &self.checkout, PRODUCER_DEADLINE)?;
@@ -291,6 +289,10 @@ mod imp {
             fs::write(home.join("config.yaml"), format!("catalog:\n{catalog}"))?;
         }
         let children = Children {
+            git: GitRunner {
+                timeout: GIT_DEADLINE,
+                ..GitRunner::default()
+            },
             tool,
             home,
             checkout: dir.join("checkout"),
@@ -298,9 +300,11 @@ mod imp {
         };
         let repo = repo.as_os_str().to_string_lossy();
         let checkout = children.checkout.to_string_lossy();
-        children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
+        children
+            .git
+            .run(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let n = args.commits.to_string();
-        let listed = children.git(
+        let listed = children.git.run(
             &children.checkout,
             &["rev-list", "--first-parent", "--max-count", &n, "HEAD"],
         )?;
@@ -324,7 +328,7 @@ mod imp {
         let alone = |k: usize| dir.join(format!("alone-{k}"));
         let mut imports = Vec::new();
         for (k, commit) in commits.iter().enumerate() {
-            children.git(
+            children.git.run(
                 &children.checkout,
                 &["checkout", "-q", "--detach", commit.as_str()],
             )?;
@@ -427,6 +431,10 @@ mod imp {
         let home = dir.join("home");
         fs::DirBuilder::new().mode(0o700).create(&home)?;
         let children = Children {
+            git: GitRunner {
+                timeout: GIT_DEADLINE,
+                ..GitRunner::default()
+            },
             tool,
             home,
             checkout: dir.join("checkout"),
@@ -434,9 +442,12 @@ mod imp {
         };
         let repo = repo.as_os_str().to_string_lossy();
         let checkout = children.checkout.to_string_lossy();
-        children.git(dir, &["clone", "-q", "--", &repo, &checkout])?;
+        children
+            .git
+            .run(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let head: CommitSha = children
-            .git(&children.checkout, &["rev-parse", "HEAD"])?
+            .git
+            .run(&children.checkout, &["rev-parse", "HEAD"])?
             .trim()
             .parse()?;
         children.kaban_index(&[

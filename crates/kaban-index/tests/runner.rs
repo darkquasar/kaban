@@ -99,7 +99,10 @@ fn rust_actual_producer_runner_publication_query() {
                     .success()
             );
         }
-        let commit_text = identity_cli::git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+        let git = identity_cli::trusted_git().unwrap();
+        let commit_text =
+            kaban_core::git::query(git, InheritedFds::Refuse, &checkout, &["rev-parse", "HEAD"])
+                .unwrap();
         let checked_commit = Commit::parse(commit_text.trim()).unwrap();
         let scratch = Scratch::create(&dir).unwrap();
         let policy = Policy::empty();

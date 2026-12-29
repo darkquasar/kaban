@@ -14,7 +14,7 @@ mod coderef;
 pub mod control;
 pub mod enrich;
 mod error;
-mod git;
+use kaban_core::git;
 pub mod hooks;
 mod inventory;
 pub mod ontology;
