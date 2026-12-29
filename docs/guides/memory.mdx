@@ -35,6 +35,10 @@ Exact duplicates can return an existing record. Compact recall cards are the def
 add `--full-text` when you need bodies and properties. Retrieval starts with enabled
 lexical sources and graph expansion; it is not embedding search.
 
+A write is visible to every reader of the same database, including an MCP server that
+is already running, as soon as the command or tool call returns. There is no background
+indexing step to wait for.
+
 An MCP host calls the same service. The following is a `tools/call` request body
 (the host supplies the JSON-RPC envelope):
 

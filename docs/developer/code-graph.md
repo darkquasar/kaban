@@ -5,7 +5,7 @@
 that diffs the commit against that parent and stores the changes (spec 11 T16). `kaban serve`
 reads the layers for the `code_*` tools. There are no `.cg.db` files and no `gc`, `publish`,
 snapshot discovery or attach; retention of old layers is `kaban compact`'s. Indexing
-is explicit: nothing in `kaban serve`, the hooks or `sync` ever starts an indexer. The producer
+is explicit: nothing in `kaban serve` or the hooks ever starts an indexer. The producer
 is a SCIP indexer: `scip-go`, `scip-typescript` or `kaban-rust-scip` (this repository's own
 Rust producer, `tools/kaban-rust-scip/`). Its stdout and stderr are gated before the log is
 written; the content-policy scan over the SCIP output itself is opt-in (`index.policy_scan`,
@@ -354,6 +354,11 @@ no longer that one) and leaves the parent readable.
   names them on its `catalog_verify` row. Re-import those commits.
 - A purge folds every code view that holds the purged record with the record omitted, so no
   view and no later compaction brings it back.
+- `kaban git-index <REV_RANGE>` (spec 11 GIT-01) writes `Commit` and `Hunk` rows, one
+  `apply_batch` per commit, oldest first, under the repository id the code imports carry. A
+  hunk gets `TOUCHES` edges to the innermost symbols of its new-side lines when `code@<commit>`
+  is imported; writes are additive, so a rerun after more imports adds the missing edges. The
+  `intro` and `blame` tools read this history.
 - `kaban compact` retention keeps every git-live layer: the commits a ref points at
   (annotated tags peeled) and every worktree's `HEAD`. It runs only when the database's
   code was imported from the current repository, whose id compaction derives the way the

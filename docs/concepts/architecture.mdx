@@ -19,14 +19,14 @@ flowchart TD
   Host[Optional host extractor outside Kaban] -. uses bounded structured briefs .-> Service
   Repo[Trusted repository] --> Index[Explicit kaban-index and SCIP tool]
   Index --> IndexGate[Indexer policy gate]
-  IndexGate --> Snapshot[(Code graph snapshot)]
-  Snapshot --> Reader[Read-only code graph provider]
+  IndexGate --> Layers[(Code layers in the project database)]
+  Layers --> Reader[Read-only code graph provider]
   Reader --> Service
 ```
 
 The diagram is a conceptual separation, not a claim that every read follows the
-same physical query. Code snapshots have their own producer/reader path and their
-own trust and policy handling.
+same physical query. Code layers have their own explicit producer and their own
+trust and policy handling.
 
 ## Canonical records and retrieval
 
@@ -67,19 +67,19 @@ for these briefs. A submission is written as active records, its edges tagged wi
 the extractor producer; extractor output cannot write lifecycle relationships
 (`SUPERSEDES`, `INVALIDATES`, `CONTRADICTS`). See [documents](../guides/documents.mdx).
 
-## Code snapshots have a separate producer
+## Code layers have a separate producer
 
 `kaban-index` explicitly invokes a SCIP indexer (scip-go, scip-typescript or the
 repository's own `kaban-rust-scip`) on a trusted checkout, gates emitted material
-and writes a per-commit snapshot that also records what the producer skipped
-(its `coverage:*` rows). Indexers may execute repository build code; the selected
-isolation tier matters. Default Kaban code tools read an existing snapshot without
-invoking that producer. With no usable snapshot they return `no_snapshot` rather
-than starting a background build.
+and imports a per-commit code layer into the project database that also records
+what the producer skipped (its `coverage:*` rows). Indexers may execute repository
+build code; the selected isolation tier matters. Default Kaban code tools read an
+imported layer without invoking that producer. With no usable layer they return
+`no_snapshot` rather than starting a background build.
 
 Code references on memory records connect project reasoning to source locations.
 They are not the code index itself. The [code-graph guide](../guides/code-graph.mdx)
-explains snapshot selection, trust and language/toolchain limits.
+explains layer selection, trust and language/toolchain limits.
 
 ## Files and processes stay distinct
 

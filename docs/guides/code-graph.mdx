@@ -73,6 +73,12 @@ at, keeps the `catalog.view_retention` (default 200) most recently used others, 
 marks the older ones `needs_reimport`. Otherwise it skips retention for that pass and
 says why in `retention_skipped`.
 
+To record history, run `kaban git-index <REV_RANGE>` in the repository (or pass
+`--repo`). Every commit of the range becomes a `Commit` row and each changed line range
+a `Hunk` row, one write per commit, oldest first. A hunk links to the symbols it touches
+when its commit's layer is imported; rerun after importing more layers to add those
+links. A rerun never deletes what an earlier run stored.
+
 Every verb takes `--repo` (default: the working directory) and `--policy <file>`
 (before or after the verb; unlike `kaban`, `kaban-index` does not read
 `KABAN_POLICY`). The flags of `index` are in the

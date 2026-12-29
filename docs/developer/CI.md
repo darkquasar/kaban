@@ -525,12 +525,15 @@ less than 2,000,000,000 free bytes before compiling. Use the native setup above,
 `TMPDIR=/private/tmp`, a private `KABAN_HOME`/target and one Cargo slot with two
 build jobs. The Mac group does not invoke Linux `all`.
 
-The focused selections reuse proven M4/M5 binaries: core process; codegraph open
-and discover; index writer, runner and trust; five CLI isolation/no-probe and
-revalidation cases; full-feature Markdown/chunk/PDF ingest; memory walkthrough,
-sync/recall, graph queries, MCP control/privacy/docs, and installed-host hook paths.
+The focused selections reuse proven M4/M5 binaries: core process; codegraph open;
+index writer, runner and trust; five CLI isolation/no-probe and revalidation cases;
+full-feature Markdown/chunk/PDF ingest; memory walkthrough, recall determinism,
+graph queries, MCP control/privacy/docs, and installed-host hook paths.
 The store query surface, guard, plan and S1 suites and the `kaban` query tool
-suite also run there, since the query path opens SQLite natively on each host.
+suite also run there, since the query path opens SQLite natively on each host, as do
+the code-layer import, `no_cg_db`, `visible_at_commit`, `kbx_rebuild` and code purge
+suites. `kaban bench crash` (SIGKILL at the catalog crash points) is Linux-only
+manual evidence, not a CI step.
 Linux retains complete generic, feature, doctest, quality, size and namespace
 coverage. The broader M5 manual recipe above remains qualification evidence;
 its extra ingestion/store cases are outside routine Mac CI. Fixture graph queries
