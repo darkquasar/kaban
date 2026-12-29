@@ -7,8 +7,9 @@
 //! ```text
 //!   fixtures/codegraph/rust-qualification/<fixture> --copy--> <scratch>/<fixture> (one commit)
 //!   kaban-index trust / index --lang rust --indexer rust=<producer> --isolation off --db
-//!     ==> code rows in <scratch>/kaban.db                     (KABAN_HOME = <scratch>/home)
-//!   kaban serve (cwd = <scratch>/<fixture>, same KABAN_HOME) <== stdio
+//!       --workspace <fixture>
+//!     ==> code rows in <scratch>/kaban.db, workspace <fixture> (KABAN_HOME = <scratch>/home)
+//!   kaban serve --workspace <fixture> (cwd = <scratch>/<fixture>, same KABAN_HOME) <== stdio
 //!     workspace: code_definition(answer), code_references(generated_value)
 //!     minimal:   code_implementers(DatabaseDriver), code_tests_for(production),
 //!                code_references(production) with include_tests false and true
@@ -164,10 +165,11 @@ fn json(out: &Output, what: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// A published fixture: its one-commit repository (the server's cwd); its code rows are in
-/// the project database.
+/// A published fixture: its one-commit repository (the server's cwd) and the workspace its
+/// code rows are in (named after the fixture, as `kaban` binds a repository root's name).
 struct Published {
     repo: PathBuf,
+    workspace: String,
 }
 
 /// Copy `fixture` into a fresh repository, trust it and import its Rust code rows into the
@@ -215,20 +217,30 @@ fn publish_language(
                 "off",
                 "--db",
                 db.to_str().unwrap(),
+                "--workspace",
+                fixture,
             ],
         ),
         "index",
     );
     assert_eq!(report["languages"], json!([lang]), "{fixture}: {report}");
-    Published { repo }
+    Published {
+        repo,
+        workspace: fixture.to_owned(),
+    }
 }
 
-/// The SCIP label the imported code rows give the one node named `name` in `path`: the
-/// `{label, name}` selector of the public tools.
-fn label_of(s: &Scratch, path: &str, name: &str) -> String {
+/// The SCIP label the code rows imported for `published` give the one node named `name` in
+/// `path`: the `{label, name}` selector of the public tools.
+fn label_of(s: &Scratch, published: &Published, path: &str, name: &str) -> String {
     let store = SqliteStore::open(&s.db(), &s.home().join("keys")).unwrap();
     let nodes = store
-        .list_nodes(CodeKind::Symbol.stored(), "default", 0, usize::MAX)
+        .list_nodes(
+            CodeKind::Symbol.stored(),
+            &published.workspace,
+            0,
+            usize::MAX,
+        )
         .unwrap();
     let text =
         |n: &kaban_core::Node, k: &str| n.props.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -244,13 +256,13 @@ fn label_of(s: &Scratch, path: &str, name: &str) -> String {
     labels.remove(0)
 }
 
-fn start(s: &Scratch, repo: &Path) -> McpClient {
+fn start(s: &Scratch, published: &Published) -> McpClient {
     McpClient::start(&Spawn {
         home: &s.home(),
         db: &s.db(),
-        cwd: repo,
+        cwd: &published.repo,
         policy: None,
-        workspace: "default",
+        workspace: &published.workspace,
     })
 }
 
@@ -312,9 +324,9 @@ fn go_and_typescript_snapshots_support_public_queries() {
         };
         let source = fixtures_dir().parent().unwrap().join(fixture).join("repo");
         let published = publish_language(&inputs, &s, &source, fixture, lang);
-        let label = label_of(&s, definition_path, "PostgresDriver");
-        let trait_label = label_of(&s, trait_path, "DatabaseDriver");
-        let mut c = start(&s, &published.repo);
+        let label = label_of(&s, &published, definition_path, "PostgresDriver");
+        let trait_label = label_of(&s, &published, trait_path, "DatabaseDriver");
+        let mut c = start(&s, &published);
         let mut latencies = Vec::new();
         let definition = call(
             &mut c,
@@ -385,15 +397,16 @@ fn rust_snapshot_public_queries_through_the_mcp_server() {
     let Some(inputs) = inputs() else {
         return;
     };
-    let s = Scratch::new("kaban-rust-mcp", "queries");
+    // a project database holds one repository's code: a fresh scratch per fixture
+    let s = Scratch::new("kaban-rust-mcp", "workspace");
     let mut latencies = Vec::new();
 
     // workspace: the definition card of `answer`, the references of the macro-generated
     // `generated_value` (enclosed by `answer`)
     let workspace = publish(&inputs, &s, "workspace");
-    let answer = label_of(&s, "app/src/lib.rs", "answer");
-    let generated = label_of(&s, "app/src/lib.rs", "generated_value");
-    let mut c = start(&s, &workspace.repo);
+    let answer = label_of(&s, &workspace, "app/src/lib.rs", "answer");
+    let generated = label_of(&s, &workspace, "app/src/lib.rs", "generated_value");
+    let mut c = start(&s, &workspace);
     let definition = call(
         &mut c,
         &mut latencies,
@@ -425,10 +438,11 @@ fn rust_snapshot_public_queries_through_the_mcp_server() {
 
     // minimal: the two implementers of the trait, the tests of `production`, and the
     // `include_tests` filter on its references
+    let s = Scratch::new("kaban-rust-mcp", "minimal");
     let minimal = publish(&inputs, &s, "minimal");
-    let trait_label = label_of(&s, "src/lib.rs", "DatabaseDriver");
-    let production = label_of(&s, "src/lib.rs", "production");
-    let mut c = start(&s, &minimal.repo);
+    let trait_label = label_of(&s, &minimal, "src/lib.rs", "DatabaseDriver");
+    let production = label_of(&s, &minimal, "src/lib.rs", "production");
+    let mut c = start(&s, &minimal);
     let implementers = call(
         &mut c,
         &mut latencies,
