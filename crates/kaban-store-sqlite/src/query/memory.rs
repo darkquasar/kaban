@@ -179,7 +179,13 @@ impl<'s> Request<'s> {
         charge(&mut self.retained, bytes as u64)
     }
 
-    /// Refuse the request when a write moved the change head since it began.
+    /// Read the change head again: [`Self::finish`] compares against it from here on.
+    pub(crate) fn rebase(&mut self) -> Result<()> {
+        self.head = self.store.changes_head()?;
+        Ok(())
+    }
+
+    /// Refuse the request when a write moved the change head since it began (or was rebased).
     pub(crate) fn finish(self) -> Result<()> {
         if self.store.changes_head()? != self.head {
             return Err(refused(

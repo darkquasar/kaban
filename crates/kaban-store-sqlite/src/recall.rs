@@ -294,8 +294,10 @@ fn chunk_card(mut node: Node) -> Node {
 /// rejection stage (revalidation, lifecycle, workspace, kind and tag, canonical resolution
 /// and `eligible`: the caller's read gate), or the candidates of every mode in play are
 /// exhausted, all through one pinned catalog generation (`at`, searched under `budget`). One
-/// change head and one request budget span the first seed read through the last hydrated
-/// card: a write in between refuses the recall (`generation`).
+/// request budget spans every fusion; the fusion returned reads one state, from its change
+/// head through the last hydrated card (a write in between refuses the recall, `generation`).
+/// A write while seeds are retrieved is tolerated: a seed whose row changed since its
+/// revalidation is neither expanded from nor returned.
 #[allow(clippy::too_many_arguments)] // the recall's inputs and the one snapshot it reads
 pub(crate) fn recall_with(
     store: &SqliteStore,
@@ -373,7 +375,8 @@ pub(crate) fn recall_with(
 /// list (and the `fuzzy` one when in play) with `k`, graph expansion from the lexical seeds
 /// through [`memory::recall_hop`] (each hop's statements reach at most `expand_cap` nodes),
 /// materialization under the request's filters and `eligible`, and the deterministic final
-/// order, cut to `limit`, all under `request`. `true` when a cut dropped a candidate: the
+/// order, cut to `limit`, all under `request`, rebased to the change head as the fusion
+/// begins. `true` when a cut dropped a candidate: the
 /// expansion cap, the frontier cut before a further hop, the ranked cut or `limit` itself.
 #[allow(clippy::too_many_arguments)] // the recall's own inputs, split from the refill loop
 fn fuse(
@@ -391,6 +394,7 @@ fn fuse(
     // since (a write between the seed's revalidation and this fusion) is dropped when it is
     // materialized below, under the one lock this fusion holds, never returned as new text
     // under an obsolete match and score
+    request.rebase()?;
     let revalidated: HashMap<i64, i64> = lexical
         .iter()
         .chain(fuzzy.into_iter().flatten())
@@ -414,11 +418,26 @@ fn fuse(
     let archived_ok = q.include_archived;
     let mut truncated = false;
     if hops > 0 {
-        // each entry: the node's row id and id, its score and the seed it came from (origin)
-        let mut frontier: Vec<(i64, String, f64, usize)> = lexical
+        // each entry: the node's row id and id, its score and the seed it came from (origin);
+        // a seed whose row changed since its revalidation (archived, say) expands nothing
+        let starts = &lexical[..lexical.len().min(20)];
+        let current: HashSet<(i64, i64)> = {
+            let rids = serde_json::to_string(&starts.iter().map(|s| s.rid).collect::<Vec<_>>())?;
+            let conn = store.lock();
+            conn.prepare_cached(
+                "SELECT rid, rev FROM node WHERE rid IN (SELECT value FROM json_each(?1)) \
+                 AND lifecycle = 'active'",
+            )
+            .sql()?
+            .query_map([rids], |r| Ok((r.get(0)?, r.get(1)?)))
+            .sql()?
+            .collect::<rusqlite::Result<_>>()
+            .sql()?
+        };
+        let mut frontier: Vec<(i64, String, f64, usize)> = starts
             .iter()
-            .take(20)
             .enumerate()
+            .filter(|(_, seed)| current.contains(&(seed.rid, seed.revision)))
             .map(|(r, seed)| (seed.rid, seed.id.clone(), rrf(k, r), r))
             .collect();
         // the relations an origin's seed expands along at `hop` (`None`: every relation; none

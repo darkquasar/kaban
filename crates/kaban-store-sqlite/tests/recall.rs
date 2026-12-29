@@ -246,10 +246,10 @@ fn a_graph_cap_outside_one_to_1500_is_refused() {
     }
 }
 
-/// One recall reads one state (review M1): a seed archived after its revalidation and before
-/// the graph expansion refuses the recall (`generation`) instead of bridging to its neighbour.
+/// A recall never bridges through a stale seed (review M1): a seed archived after its
+/// revalidation and before the graph expansion reaches nothing, not even its neighbour.
 #[test]
-fn a_seed_archived_after_its_check_refuses_the_recall() {
+fn a_seed_archived_after_its_check_bridges_nowhere() {
     let scratch = Scratch::new("kaban-recall", "seed-race");
     let reader = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
     let writer = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
@@ -282,9 +282,10 @@ fn a_seed_archived_after_its_check_refuses_the_recall() {
         ..Default::default()
     });
     catalog_testing::set_failpoint(&reader, Window::TraverseStarts, None);
+    let hits = r.unwrap();
     assert!(
-        matches!(&r, Err(StoreError::QueryRefused { construct, .. }) if construct == "generation"),
-        "{r:?}"
+        hits.is_empty(),
+        "the archived seed bridges nowhere: {hits:?}"
     );
 }
 
