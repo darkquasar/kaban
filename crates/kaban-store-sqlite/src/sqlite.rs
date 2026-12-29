@@ -157,6 +157,9 @@ pub struct SqliteStore {
     /// The database file, `None` for an in-memory store (which has no second connection to
     /// open and refuses an attach).
     path: Option<std::path::PathBuf>,
+    /// The in-memory store's shared `memdb` name, which the named memory statements open as a
+    /// second, read-only connection (spec 11 T18); `None` for a file-backed store.
+    memdb: Option<std::path::PathBuf>,
     /// Registration in the live-store registry ([`LiveGuard`]) for file-backed stores; dropped after
     /// `conn`.
     _live: Option<LiveGuard>,
@@ -207,6 +210,12 @@ impl SqliteStore {
     /// The database's catalog (spec 11 KER-07).
     pub(crate) fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    /// The database the named memory statements open: the file, or the in-memory store's
+    /// `memdb` name.
+    pub(crate) fn statement_db(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.memdb.as_deref())
     }
 
     /// Run `f` over the text of the latest catalog generation under one recall budget.
@@ -798,19 +807,19 @@ impl SqliteStore {
     /// # Errors
     /// As [`Self::open_memory`].
     pub fn open_memory_as(actor: &ActorId) -> Result<Self> {
-        let mut conn = Connection::open_in_memory().sql()?;
+        // a named `memdb` database, private to this process and freed with its last
+        // connection: the named memory statements read it through their own connection
+        let memdb = std::path::PathBuf::from(format!(
+            "file:/kaban-{}?vfs=memdb",
+            kaban_core::NodeId::new().as_str()
+        ));
+        let mut conn = Connection::open(&memdb).sql()?;
         let (db_id, report) = Self::init_schema(&mut conn, actor)?;
         let signer = KeySigner::ephemeral().map_err(|e| StoreError::Audit(Box::new(e)))?;
         let catalog = Catalog::in_memory(&mut conn)?;
-        Ok(Self::assemble(
-            conn,
-            catalog,
-            db_id,
-            Arc::new(signer),
-            report,
-            None,
-            None,
-        ))
+        let mut store = Self::assemble(conn, catalog, db_id, Arc::new(signer), report, None, None);
+        store.memdb = Some(memdb);
+        Ok(store)
     }
     /// Open the database file with owner-only permissions (core-spec S5; see
     /// [`prepare_database_files`] for the file rules), then create or check its schema and
@@ -861,6 +870,7 @@ impl SqliteStore {
             rules: RwLock::new(RuleSet::shipped()),
             recall,
             path: path.map(Path::to_path_buf),
+            memdb: None,
             _live: live,
         }
     }
