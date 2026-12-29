@@ -52,8 +52,9 @@ fn text(s: &str) -> Value {
     Value::Text(s.to_owned())
 }
 
-fn reserved(name: &str) -> bool {
-    matches!(name, "nodes" | "edges" | "body" | "code_symbol_names")
+fn reserved(name: &str, view: &ViewName) -> bool {
+    matches!(name, "nodes" | "edges" | "body")
+        || (name == "code_symbol_names" && matches!(view, ViewName::Code(_)))
         || FUNCTIONS.iter().any(|(fixed, _)| *fixed == name)
         || name.starts_with("sqlite_")
 }
@@ -141,7 +142,7 @@ impl Model {
         }
         let mapped = |kind: &str, ns: &str, name: &str| {
             let key = name.to_ascii_lowercase();
-            if reserved(&key) || counts.get(&key).is_some_and(|n| *n > 1) {
+            if reserved(&key, view) || counts.get(&key).is_some_and(|n| *n > 1) {
                 distinct(kind, ns, name)
             } else {
                 name.to_owned()

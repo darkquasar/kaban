@@ -240,6 +240,34 @@ fn unused_ontology_descriptions_do_not_consume_the_query_working_set() {
 }
 
 #[test]
+fn main_can_query_a_relationship_named_code_symbol_names() {
+    let scratch = Scratch::new("query", "code-symbol-names");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let rel = serde_json::json!({
+        "kind": "rel", "name": "CODE_SYMBOL_NAMES", "description": "A symbol names a fact"
+    });
+    store
+        .schema_extend(serde_json::from_value(rel).unwrap())
+        .unwrap();
+    let src = created(&store, "Entity", "symbol").id;
+    let dst = created(&store, "Fact", "named fact").id;
+    store
+        .link(
+            &common::nid(&src),
+            &common::nid(&dst),
+            "CODE_SYMBOL_NAMES",
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap();
+
+    let sql = statement("SELECT src, dst FROM CODE_SYMBOL_NAMES");
+    let rows = store.query(&sql, &QueryLimits::default()).unwrap().rows;
+    assert_eq!(rows, vec![vec![SqlValue::Text(src), SqlValue::Text(dst)]]);
+}
+
+#[test]
 fn earlier_format_14_relationships_have_row_views_without_a_per_commit_flag() {
     let scratch = Scratch::new("query", "early-model");
     let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();

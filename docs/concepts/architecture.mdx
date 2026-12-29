@@ -34,7 +34,7 @@ SQLite holds records, typed edges and the change log. The text index beside it
 (Tantivy) is derived retrieval state, projected from the records; SQLite stays
 authoritative. Recall can combine lexical matches, the index's
 fuzzy (typo-tolerant) matching and bounded graph expansion; embeddings are
-unavailable. There is one storage model (spec 05 OWN-M) and one schema version (14):
+unavailable. There is one storage model (spec 05 OWN-M) and one schema version (15):
 opening a store creates that schema on a fresh database and yields a store whose text
 index exists, admitted as it stands or rebuilt from SQLite before the open returns. A
 fresh database is created in SQLite's incremental auto-vacuum mode. A database of any

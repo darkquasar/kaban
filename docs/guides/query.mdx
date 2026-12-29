@@ -5,8 +5,9 @@ description: "Read the memory and code views with one read-only SQL statement, w
 
 The `query` tool (CLI `kaban query`) runs one read-only SQL statement against one
 view: `main`, the memory view (the default), or `code@<commit>`, the code graph of
-one indexed commit. Every name it can read is listed by `model()`, which the
-`schema_describe` tool also returns. Inside the SQL, a `GRAPH_TABLE` clause holds
+one indexed commit. The `schema_describe` tool lists the names readable at `main`.
+To find code-view names such as `code_symbol_names`, query `model()` at the
+selected `code@<commit>` view. Inside the SQL, a `GRAPH_TABLE` clause holds
 a graph pattern written in a subset of openCypher; it is rewritten to plain SQL
 over the same views before the statement runs.
 
