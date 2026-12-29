@@ -46,21 +46,24 @@ const CODEREF_MATCH: &str = "json_extract(c.props, '$.relative_path') = ? AND (?
 
 /// The revalidation predicates of a [`SeedFilter`] (spec 05 SS-11): what the index may have
 /// matched is re-checked against the current row under them, inside the statement so `LIMIT` never starves a filtered recall.
+/// Each distinct kind and tag is bound once; a statement needing more than SQLite binds is
+/// refused (`binds`) before it is prepared.
 struct Predicates {
     sql: String,
     binds: Vec<Box<dyn rusqlite::ToSql>>,
 }
 
 impl Predicates {
-    fn of(f: &SeedFilter<'_>) -> Self {
+    fn of(f: &SeedFilter<'_>) -> Result<Self> {
         // the index holds active rows only, the predicate guards against a stale index
         let mut sql = String::from("n.lifecycle = 'active'");
         let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if !f.kinds.is_empty() {
+        let kinds: BTreeSet<&String> = f.kinds.iter().collect();
+        if !kinds.is_empty() {
             sql.push_str(" AND n.kind IN (");
-            sql.push_str(&vec!["?"; f.kinds.len()].join(","));
+            sql.push_str(&vec!["?"; kinds.len()].join(","));
             sql.push(')');
-            for k in f.kinds {
+            for k in kinds {
                 binds.push(Box::new(k.clone()));
             }
         }
@@ -71,11 +74,12 @@ impl Predicates {
             binds.push(Box::new(ws.to_owned()));
         }
         // tags inside the join (m2 M5): any of the requested tags among the node's JSON tags
-        if !f.tags.is_empty() {
+        let tags: BTreeSet<&String> = f.tags.iter().collect();
+        if !tags.is_empty() {
             sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(n.tags) WHERE value IN (");
-            sql.push_str(&vec!["?"; f.tags.len()].join(","));
+            sql.push_str(&vec!["?"; tags.len()].join(","));
             sql.push_str("))");
-            for t in f.tags {
+            for t in tags {
                 binds.push(Box::new(t.clone()));
             }
         }
@@ -92,7 +96,14 @@ impl Predicates {
                 binds.push(Box::new(opt.clone()));
             }
         }
-        Self { sql, binds }
+        // the page's row ids are the first parameter
+        if binds.len() + 1 > memory::MAX_BINDS {
+            return Err(StoreError::QueryLimit {
+                limit: "binds",
+                value: (binds.len() + 1) as u64,
+            });
+        }
+        Ok(Self { sql, binds })
     }
 }
 
@@ -135,13 +146,13 @@ struct Seed {
 }
 
 impl Seeds {
-    fn new(q: &RecallQuery, mode: MatchMode, page: usize, in_play: bool) -> Self {
-        let predicates = Predicates::of(&SeedFilter::of(q));
+    fn new(q: &RecallQuery, mode: MatchMode, page: usize, in_play: bool) -> Result<Self> {
+        let predicates = Predicates::of(&SeedFilter::of(q))?;
         let sql = format!(
             "SELECT n.rid, n.rev, n.kind, n.id FROM node n WHERE n.rid IN (SELECT value FROM json_each(?1)) AND {}",
             predicates.sql
         );
-        Self {
+        Ok(Self {
             sql,
             predicates,
             mode,
@@ -149,7 +160,7 @@ impl Seeds {
             kept: Vec::new(),
             skip: 0,
             exhausted: !in_play,
-        }
+        })
     }
 
     /// Retrieve until `target` eligible seeds are kept or the candidates are exhausted. Each
@@ -282,7 +293,9 @@ fn chunk_card(mut node: Node) -> Node {
 /// continues (SS-11) until `limit` deliverable results are filled, counted after every
 /// rejection stage (revalidation, lifecycle, workspace, kind and tag, canonical resolution
 /// and `eligible`: the caller's read gate), or the candidates of every mode in play are
-/// exhausted, all through one pinned catalog generation (`at`, searched under `budget`).
+/// exhausted, all through one pinned catalog generation (`at`, searched under `budget`). One
+/// change head and one request budget span the first seed read through the last hydrated
+/// card: a write in between refuses the recall (`generation`).
 #[allow(clippy::too_many_arguments)] // the recall's inputs and the one snapshot it reads
 pub(crate) fn recall_with(
     store: &SqliteStore,
@@ -295,6 +308,7 @@ pub(crate) fn recall_with(
     eligible: &dyn Fn(&Node) -> bool,
 ) -> Result<(Vec<Hit>, bool)> {
     memory::check_recall_limit(q.limit)?;
+    let mut request = memory::Request::new(store)?;
     let access = &Access(store.connection());
     let permits = |mode| q.modes.as_ref().is_none_or(|modes| modes.contains(&mode));
     let limit = if q.limit == 0 { 10 } else { q.limit };
@@ -312,24 +326,30 @@ pub(crate) fn recall_with(
         MatchMode::Lexical,
         seed_k,
         permits(kaban_core::RecallMode::Lexical),
-    );
+    )?;
     let mut fuzzy = Seeds::new(
         q,
         MatchMode::Fuzzy,
         seed_k,
         permits(kaban_core::RecallMode::Fuzzy),
-    );
+    )?;
     let mut target = seed_k;
     loop {
         // 1) lexical candidates, revalidated and refilled (an unavailable index seeds nothing)
-        lexical.fill(index, at, budget, q, target, limit, access)?;
+        // one seed past `target` tells a cut from an exact fit
+        lexical.fill(index, at, budget, q, target + 1, limit, access)?;
         // the fuzzy seeds join on request, or when the lexical ones are empty
         let fuzzy_in_play = q.fuzzy || lexical.kept.is_empty();
         if fuzzy_in_play {
-            fuzzy.fill(index, at, budget, q, target, limit, access)?;
+            fuzzy.fill(index, at, budget, q, target + 1, limit, access)?;
         }
+        // the seeds are checked and the graph is not read yet
+        store
+            .catalog()
+            .failpoint(crate::catalog::failpoint::Window::TraverseStarts);
         let (out, truncated) = fuse(
             store,
+            &mut request,
             ontology,
             (k, config.expand_cap),
             q,
@@ -338,8 +358,12 @@ pub(crate) fn recall_with(
             limit,
             eligible,
         )?;
-        if out.len() >= deliverable || (lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted)) {
-            return Ok((out, truncated));
+        // a kept seed past `target` is a candidate this fusion left unread
+        let unread = lexical.kept.len() > target || (fuzzy_in_play && fuzzy.kept.len() > target);
+        let exhausted = lexical.exhausted && (!fuzzy_in_play || fuzzy.exhausted);
+        if out.len() >= deliverable || (exhausted && !unread) {
+            request.finish()?;
+            return Ok((out, truncated || unread));
         }
         target = target.saturating_mul(2);
     }
@@ -349,11 +373,12 @@ pub(crate) fn recall_with(
 /// list (and the `fuzzy` one when in play) with `k`, graph expansion from the lexical seeds
 /// through [`memory::recall_hop`] (each hop's statements reach at most `expand_cap` nodes),
 /// materialization under the request's filters and `eligible`, and the deterministic final
-/// order, cut to `limit`. `true` when a cut dropped a candidate: the expansion cap, the ranked
-/// cut or `limit` itself.
+/// order, cut to `limit`, all under `request`. `true` when a cut dropped a candidate: the
+/// expansion cap, the frontier cut before a further hop, the ranked cut or `limit` itself.
 #[allow(clippy::too_many_arguments)] // the recall's own inputs, split from the refill loop
 fn fuse(
     store: &SqliteStore,
+    request: &mut memory::Request<'_>,
     ontology: &kaban_core::Ontology,
     (k, expand_cap): (f64, u32),
     q: &RecallQuery,
@@ -414,7 +439,6 @@ fn fuse(
         // the workspace (review R1-5) and lifecycle (review R2-4) predicates apply while the
         // frontier is built: a neighbour outside the workspace, tombstoned or purged, or
         // archived without `include_archived` (M3-12), is never scored and never expanded from
-        let mut request = memory::Request::new(store)?;
         for hop in 1..=hops {
             // one statement per distinct relation set; every entry keeps its own origin
             let mut groups: BTreeMap<Option<BTreeSet<String>>, BTreeSet<String>> = BTreeMap::new();
@@ -428,7 +452,7 @@ fn fuse(
                 .collect();
             let groups: Vec<_> = groups.into_iter().collect();
             let (reached, cut) = memory::recall_hop(
-                &mut request,
+                request,
                 &groups,
                 q.workspace_id.as_deref(),
                 archived_ok,
@@ -450,10 +474,15 @@ fn fuse(
                 }
             }
             next.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)).then(a.3.cmp(&b.3)));
+            // an entry cut here is a path the next hop would have read
+            truncated |= hop < hops
+                && next
+                    .iter()
+                    .skip(50)
+                    .any(|(_, _, _, origin)| rels(*origin, hop + 1).is_some());
             next.truncate(50);
             frontier = next;
         }
-        request.finish()?;
     }
     // 3) materialize (neighbours still need the filters), weight by confidence, rank deterministically
     let mut ranked: Vec<(i64, f64, Vec<String>)> =

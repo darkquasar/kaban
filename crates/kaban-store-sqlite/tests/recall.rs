@@ -6,9 +6,11 @@
 
 mod common;
 
-use common::{created, ctx, nid};
+use common::{Scratch, created, ctx, nid};
 use kaban_core::{ForgetMode, MemoryStore, NewNode, RecallQuery, RememberOutcome, StoreError};
 use kaban_store_sqlite::SqliteStore;
+use kaban_store_sqlite::catalog_testing::{self, Window};
+use std::sync::Arc;
 
 fn tagged(store: &SqliteStore, text: &str, tag: &str) -> String {
     match store
@@ -241,5 +243,121 @@ fn a_graph_cap_outside_one_to_1500_is_refused() {
             "{expand_cap}: {:?}",
             e.err()
         );
+    }
+}
+
+/// One recall reads one state (review M1): a seed archived after its revalidation and before
+/// the graph expansion refuses the recall (`generation`) instead of bridging to its neighbour.
+#[test]
+fn a_seed_archived_after_its_check_refuses_the_recall() {
+    let scratch = Scratch::new("kaban-recall", "seed-race");
+    let reader = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let writer = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let seed = created(&reader, "Fact", "magpie seed");
+    let far = created(&reader, "Fact", "far neighbour");
+    reader
+        .link(
+            &nid(&seed.id),
+            &nid(&far.id),
+            "RELATES_TO",
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap();
+    let archived = seed.id.clone();
+    catalog_testing::set_failpoint(
+        &reader,
+        Window::TraverseStarts,
+        Some(Arc::new(move || {
+            writer
+                .forget(&nid(&archived), ForgetMode::Archive, &ctx())
+                .unwrap();
+        })),
+    );
+    let r = reader.recall(&RecallQuery {
+        query: "magpie".into(),
+        hops: 1,
+        limit: 10,
+        ..Default::default()
+    });
+    catalog_testing::set_failpoint(&reader, Window::TraverseStarts, None);
+    assert!(
+        matches!(&r, Err(StoreError::QueryRefused { construct, .. }) if construct == "generation"),
+        "{r:?}"
+    );
+}
+
+/// `truncated` accounts for unread candidates (review M2): 101 matches at `limit` 100 and no
+/// hops fill the page from the first 100 and say a further one exists; exactly 100 do not.
+#[test]
+fn a_page_filled_before_the_last_match_is_truncated() {
+    let store = SqliteStore::open_memory().unwrap();
+    for i in 0..100 {
+        created(&store, "Fact", &format!("quokka number {i}"));
+    }
+    let recall = || {
+        let q = RecallQuery {
+            query: "quokka".into(),
+            limit: 100,
+            hops: 0,
+            ..Default::default()
+        };
+        let (hits, truncated) = store.recall_eligible(&q, &|_| true).unwrap();
+        (hits.len(), truncated)
+    };
+    assert_eq!(recall(), (100, false), "an exact fit");
+    created(&store, "Fact", "quokka number 100");
+    assert_eq!(recall(), (100, true), "one match left unread");
+}
+
+/// `truncated` accounts for the frontier cut (review M2): a seed with 51 neighbours keeps 50
+/// of them in the frontier of hop two, so the paths through the 51st are dropped and said so.
+#[test]
+fn a_frontier_cut_before_the_second_hop_is_truncated() {
+    let store = SqliteStore::open_memory().unwrap();
+    let seed = created(&store, "Fact", "heron seed");
+    for i in 0..51 {
+        let bridge = created(&store, "Entity", &format!("bridge {i}"));
+        store
+            .link(
+                &nid(&seed.id),
+                &nid(&bridge.id),
+                "RELATES_TO",
+                None,
+                None,
+                &ctx(),
+            )
+            .unwrap();
+    }
+    let q = RecallQuery {
+        query: "heron".into(),
+        limit: 100,
+        hops: 2,
+        ..Default::default()
+    };
+    let (hits, truncated) = store.recall_eligible(&q, &|_| true).unwrap();
+    assert_eq!(hits.len(), 52, "the seed and its neighbours");
+    assert!(truncated, "the 51st neighbour never expanded");
+}
+
+/// Seed filters bind each distinct value once (review T18 end): a tag repeated past SQLite's
+/// bind limit still recalls, and more distinct tags than it binds are refused by name.
+#[test]
+fn repeated_seed_tags_bind_once_and_too_many_are_refused_as_binds() {
+    let store = SqliteStore::open_memory().unwrap();
+    let id = tagged(&store, "quokka with a tag", "wanted");
+    let recall = |tags: Vec<String>| {
+        store.recall(&RecallQuery {
+            query: "quokka".into(),
+            tags,
+            ..Default::default()
+        })
+    };
+    let hits = recall(vec!["wanted".into(); 33_000]).unwrap();
+    assert_eq!(hits.iter().map(|h| &h.node.id).collect::<Vec<_>>(), [&id]);
+    match recall((0..33_000).map(|i| format!("tag{i}")).collect()) {
+        Err(StoreError::QueryLimit { limit: "binds", .. }) => {}
+        other => panic!("33,000 distinct tags must be refused as binds: {other:?}"),
     }
 }

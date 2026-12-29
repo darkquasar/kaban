@@ -40,7 +40,7 @@ use std::fmt::Write as _;
 const GRAPH_CAP: usize = ROW_CEILING as usize;
 
 /// SQLite's bound on the parameters of one statement (`SQLITE_MAX_VARIABLE_NUMBER`).
-const MAX_BINDS: usize = 32_766;
+pub(crate) const MAX_BINDS: usize = 32_766;
 
 /// One hop of `traverse`: the edges leaving (`out`) and entering (`in`) the `frontier` ids that
 /// pass the relation and edge filter of `q`, each once, in `(src, rel, dst)` order (unique, so
