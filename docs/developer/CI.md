@@ -653,7 +653,7 @@ incomplete before compilation because available Python 3.14 differs from the
 part of that initial workflow edit. Subsequent hosted runs passed producer and
 doctest baselines, and PR #3 now exercises the parallel workflow. The hosted
 isolation split above addresses the recorded capability gap; its actual selected
-test results determine completeness. The current musl index limit is 12 MB.
+test results determine completeness. The current musl index limit is 14.5 MB.
 
 `clean-room.sh` remains an explicit costly clean/reproducibility tool, outside
 routine validation. Its summary and exit are `INCOMPLETE`/3 when its CI child is
@@ -668,6 +668,8 @@ eighteen namespace subchecks lacked evidence and musl index was 8,361,968 bytes,
 above the then-current strict 8,000,000-byte bound. On 2026-11-04 the owner raised
 the musl index bound to 12,000,000 bytes; that measured size fits the new bound.
 The historical run remains incomplete, and its namespace coverage gap is separate.
+On 2026-12-29 the owner raised the bound to 14,500,000 bytes after the writable store
+joined `index --db` (measured 13,614,640 bytes).
 
 Linux ARM64 native discovery with Rust 1.99.0 and nextest 0.9.150 found:
 
@@ -693,7 +695,7 @@ All existing product assertions, Tantivy coverage and budgets remain:
 | Default GNU Kaban | <40 MiB |
 | Optional no-default size table | <17 MiB |
 | Graph on/off delta | <900,000 bytes |
-| Native musl index | <12,000,000 bytes |
+| Native musl index | <14,500,000 bytes |
 
 GNU index and musl Kaban sizes remain informational. Actual product-suite execution
 and current producer/doctest baselines remain required before activation and composed
@@ -727,7 +729,7 @@ local invocations add no automatic pruning.
 | Explicit graph-on | Kept distinct from workspace default; historical bytes differed. Paired with graph-off for the strict <900,000-byte delta. |
 | Graph-off | Retains `--no-default-features --features ingest,text-index-tantivy`; Tantivy stays selected. |
 | Optional no-default / md-splitter / PDF | Separate staged copies; no-default stays strictly <17 MiB, other table entries informational. |
-| Native musl | Separate explicit-target Kaban/index build; index stays strictly <12,000,000 bytes. No musl runtime/smoke claim. |
+| Native musl | Separate explicit-target Kaban/index build; index stays strictly <14,500,000 bytes. No musl runtime/smoke claim. |
 
 Before each size/smoke consumer, the script checks that its staged binary exists,
 is executable and matches its saved SHA-256. Missing or changed bytes fail the
