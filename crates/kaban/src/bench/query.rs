@@ -46,8 +46,8 @@ mod imp {
         Actor, IngestStore, MemoryStore, NewNode, NodeId, Op, QueryLimits, Statement, WorkspaceId,
         WriteBatch, WriteCtx,
     };
-    use kaban_store_sqlite::SqliteStore;
-    use kaban_store_sqlite::catalog_testing::s1::{self, Row};
+    use kaban_storage_engine::SqliteStore;
+    use kaban_storage_engine::catalog_testing::s1::{self, Row};
     use serde_json::{Value, json};
     use std::fs;
     use std::io::Write;

@@ -1,12 +1,12 @@
 # Unified database
 
 Memory, documents, code layers and git history live in one project database. One kernel
-commit in `kaban-store-sqlite` (`Catalog::commit`) admits every write; derived index data sits
+commit in `kaban-storage-engine` (`Catalog::commit`) admits every write; derived index data sits
 in one container file beside the database. This page says what shipped with spec 11, how to
 maintain it, and where delivery reads or deviates from the spec.
 
 ```text
-  producers                                    kernel [kaban-store-sqlite]
+  producers                                    kernel [kaban-storage-engine]
   +---------------------------+  apply_batch   +----------------+  rows    +-----------+
   | kaban ingest              | =============> |                | =======> | kaban.db  |
   | kaban-index index --db    |                | Catalog::commit|          | rows +    |

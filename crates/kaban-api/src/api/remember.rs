@@ -436,7 +436,7 @@ mod tests {
     use crate::types::WriteOutcome;
     use kaban_core::{MemoryStore, StoreError};
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
 
     /// A create stands when the near-duplicate read after its commit fails (review M7): the
     /// response is `created` with the committed receipt and no candidates, never the error a

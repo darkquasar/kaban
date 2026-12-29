@@ -18,7 +18,7 @@ use crate::cli::output::{
 use crate::cli::seam;
 use kaban_api::{ApiConfig, DoctorContext, DoctorReport, KabanApi};
 use kaban_core::{StoreError, WorkspaceId};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::Deserialize;
 use serde_json::json;
 use std::cell::Cell;

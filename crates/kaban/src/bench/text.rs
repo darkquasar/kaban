@@ -71,7 +71,7 @@ mod imp {
         WorkspaceId, WriteBatch, WriteCtx,
     };
     use kaban_index_tantivy::TantivyIndex;
-    use kaban_store_sqlite::{SqliteStore, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, catalog_testing};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 
@@ -192,7 +192,7 @@ mod imp {
         }
         let _maintenance = store.compact()?;
         // A new store inserted in export order must preserve the source rid lookup.
-        let ids = kaban_store_sqlite::catalog_testing::present_local_ids(&store)?;
+        let ids = kaban_storage_engine::catalog_testing::present_local_ids(&store)?;
         ensure!(
             ids.len() == rows.len() && ids.iter().zip(rows).all(|(id, r)| i64::from(id.0) == r.rid),
             "store/source rid mismatch"

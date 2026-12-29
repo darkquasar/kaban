@@ -17,7 +17,7 @@ mod common;
 
 use common::Scratch;
 use kaban_core::LeaseStore;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -370,7 +370,7 @@ fn multi_process_eight_writers_and_three_lease_contenders_share_one_database() {
     assert_eq!(usize::try_from(nodes).unwrap(), WRITERS * NOTES_PER_WRITER);
 
     let conn = rusqlite::Connection::open(s.db()).unwrap();
-    kaban_store_sqlite::register_body_reader(&conn).unwrap();
+    kaban_storage_engine::register_body_reader(&conn).unwrap();
     let raw: i64 = conn
         .query_row(
             "SELECT count(*) FROM node WHERE kaban_body(text) LIKE ?1",

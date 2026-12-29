@@ -1,7 +1,7 @@
 //! An older-format project is refused by every entry point and left byte-for-byte as it was
 //! (spec 11 CMP-01, OD-1; unified-db-plan Task 4 Step 1). The fixtures are real v3.0.0
 //! databases (schema version 13) written by the c15cd88 binary
-//! (`crates/kaban-store-sqlite/fixtures/README.md`): `v3.0.0/` closed cleanly (`kaban.db`
+//! (`crates/kaban-storage-engine/fixtures/README.md`): `v3.0.0/` closed cleanly (`kaban.db`
 //! only) and `v3.0.0-wal/` from a killed writer (`kaban.db` plus a non-empty `kaban.db-wal`).
 //!
 //! Each case copies one fixture directory into a scratch project, runs one entry point on it
@@ -16,7 +16,7 @@ mod common;
 
 use common::Scratch;
 use kaban_core::{ActorId, StoreError};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -49,7 +49,7 @@ const WAL: &[(&str, &str)] = &[
 
 fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../kaban-store-sqlite/fixtures")
+        .join("../kaban-storage-engine/fixtures")
         .join(name)
 }
 
@@ -328,7 +328,7 @@ fn hold_then_open(fixture: &str, files: &[(&str, &str)]) {
     let project = Project::copy(fixture, files, "hold");
     let keys = project.home().join("keys");
     let actor = ActorId::default();
-    let hold = kaban_store_sqlite::exclusive_hold(&project.db());
+    let hold = kaban_storage_engine::exclusive_hold(&project.db());
     let opens = [
         ("open", SqliteStore::open(&project.db(), &keys).map(drop)),
         (

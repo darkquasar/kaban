@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use kaban_core::{MemoryStore as _, QueryLimits, SqlValue, Statement, ViewName};
 use kaban_index::isolate::namespaces::SELFCHECK_FAILED_TEXT;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use protobuf::Message;
 use serde_json::Value;
 

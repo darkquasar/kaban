@@ -166,7 +166,7 @@ jobs:
                               'crates/kaban/tests/acceptance_north_star',
                               'fixtures/codegraph/', 'scripts/ci/', '.cargo/', '.github/')):
                           return True
-                      if path.startswith(('crates/kaban-ingest/', 'crates/kaban-store-sqlite/',
+                      if path.startswith(('crates/kaban-ingest/', 'crates/kaban-storage-engine/',
                               'crates/kaban-index-tantivy/', 'crates/kaban/src/cli/',
                               'hooks/', 'fixtures/ingest/', 'fixtures/walkthrough/', 'examples/')):
                           return False

@@ -873,7 +873,7 @@ mod tests {
     use super::*;
     use kaban_api::{CatalogMaintenance, CatalogVerify, CompactReport};
     use kaban_core::StoreError;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 

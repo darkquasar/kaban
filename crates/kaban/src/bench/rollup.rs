@@ -37,7 +37,7 @@ mod imp {
         Actor, IngestStore, MemoryStore, NewNode, NodeId, Op, SchemaStore, SqlValue, WorkspaceId,
         WriteBatch, WriteCtx,
     };
-    use kaban_store_sqlite::{SqliteStore, catalog_testing::recount_rollup_bench};
+    use kaban_storage_engine::{SqliteStore, catalog_testing::recount_rollup_bench};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;

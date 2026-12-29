@@ -114,7 +114,7 @@ impl LeaseKeeper {
 mod tests {
     use super::*;
     use kaban_core::GraphStore;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use std::path::PathBuf;
 
     struct Scratch(PathBuf);

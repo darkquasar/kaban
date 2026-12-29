@@ -15,7 +15,7 @@ use kaban_core::{
     WriteBatch, WriteCtx,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::sync::Arc;

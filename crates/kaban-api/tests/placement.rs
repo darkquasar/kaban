@@ -13,14 +13,14 @@
 //!   itself are the named exceptions for `SqliteStore` ([`COMPOSITION_EXCEPTIONS`]); the scan
 //!   covers every other workspace crate's production sources for it.
 //! * Direct crate edges (`cargo metadata --no-deps`, the declared dependencies): no
-//!   `kaban-core -> kaban-api` edge, no `kaban-codegraph -> {kaban-policy, kaban-store-sqlite,
+//!   `kaban-core -> kaban-api` edge, no `kaban-codegraph -> {kaban-policy, kaban-storage-engine,
 //!   kaban-api}` edge and no direct normal `rusqlite` dependency of `kaban-api`, `kaban-ingest`,
 //!   `kaban-core` or `kaban-policy` (a dev-dependency is not a production edge, as
 //!   `scripts/ci/ci.sh` `store_boundary_deps` reads it).
 //! * Resolved normal edges (`cargo metadata --all-features` without `--no-deps`,
 //!   `resolve.nodes[].deps[].dep_kinds`): every normal path from `kaban-api` or `kaban-ingest`
 //!   to `rusqlite` runs through `kaban-codegraph` (the SO-5 grant), and neither reaches
-//!   `kaban-store-sqlite` through normal edges.
+//!   `kaban-storage-engine` through normal edges.
 //!
 //! The source scan is textual on purpose and copies the E1.0 helper's semantics
 //! (`crates/kaban/tests/sql_boundary.rs`: `production_sources`, `non_test_lines`): every `.rs`
@@ -73,7 +73,7 @@ const CONCRETE_STORE: [&str; 1] = ["SqliteStore"];
 /// the MCP server, the lease keeper and the bench; the indexer binary, which opens the
 /// project store for `index --db`; the owner boundary item of the E2-end review, kept
 /// explicit here rather than silently outside the scan).
-const COMPOSITION_EXCEPTIONS: [&str; 3] = ["kaban-store-sqlite", "kaban", "kaban-index"];
+const COMPOSITION_EXCEPTIONS: [&str; 3] = ["kaban-storage-engine", "kaban", "kaban-index"];
 
 /// The attached code-graph schema's qualified names (SO-10): the store's own SQL names them,
 /// nothing above the seam may.
@@ -352,22 +352,22 @@ fn reaches(
 
 /// The resolved-graph violations (SO-5): a normal path from `kaban-api` or `kaban-ingest` to
 /// `rusqlite` that avoids `kaban-codegraph`, or any normal path from them to
-/// `kaban-store-sqlite`.
+/// `kaban-storage-engine`.
 fn transitive_violations(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
     let mut out = Vec::new();
     for from in ["kaban-api", "kaban-ingest"] {
         if reaches(graph, from, "rusqlite", Some("kaban-codegraph")) {
             out.push(format!("{from} reaches rusqlite without kaban-codegraph"));
         }
-        if reaches(graph, from, "kaban-store-sqlite", None) {
-            out.push(format!("{from} reaches kaban-store-sqlite (normal)"));
+        if reaches(graph, from, "kaban-storage-engine", None) {
+            out.push(format!("{from} reaches kaban-storage-engine (normal)"));
         }
     }
     out
 }
 
 /// The forbidden edges of a dependency map (EN-E10 `Verify:`, SO-5): `kaban-core -> kaban-api`
-/// of any kind, `kaban-codegraph -> {kaban-policy, kaban-store-sqlite, kaban-api}` of any kind,
+/// of any kind, `kaban-codegraph -> {kaban-policy, kaban-storage-engine, kaban-api}` of any kind,
 /// and a normal `rusqlite` edge from `kaban-api`, `kaban-ingest`, `kaban-core` or
 /// `kaban-policy` (so `rusqlite` reaches `kaban-api` through `kaban-codegraph` alone).
 fn forbidden_edges(edges: &BTreeMap<String, Vec<(String, String)>>) -> Vec<String> {
@@ -382,7 +382,7 @@ fn forbidden_edges(edges: &BTreeMap<String, Vec<(String, String)>>) -> Vec<Strin
             .collect::<Vec<_>>()
     };
     out.extend(any_kind("kaban-core", "kaban-api"));
-    for to in ["kaban-policy", "kaban-store-sqlite", "kaban-api"] {
+    for to in ["kaban-policy", "kaban-storage-engine", "kaban-api"] {
         out.extend(any_kind("kaban-codegraph", to));
     }
     for from in ["kaban-api", "kaban-ingest", "kaban-core", "kaban-policy"] {
@@ -459,10 +459,10 @@ fn kaban_api_and_kaban_ingest_sources_carry_no_sql_and_no_rusqlite_type() {
     assert_eq!(
         findings(
             Path::new("s.rs"),
-            "use kaban_store_sqlite::SqliteStore;\n#[cfg(test)]\nmod t {\n use kaban_store_sqlite::SqliteStore;\n}\n",
+            "use kaban_storage_engine::SqliteStore;\n#[cfg(test)]\nmod t {\n use kaban_storage_engine::SqliteStore;\n}\n",
             &CONCRETE_STORE
         ),
-        ["s.rs:1: use kaban_store_sqlite::SqliteStore;"]
+        ["s.rs:1: use kaban_storage_engine::SqliteStore;"]
     );
 
     let root = workspace_root();
@@ -583,7 +583,7 @@ fn the_crate_graph_has_no_forbidden_edge_and_no_direct_rusqlite_above_the_store(
         "kaban-api",
         "kaban-ingest",
         "kaban-codegraph",
-        "kaban-store-sqlite",
+        "kaban-storage-engine",
     ] {
         assert!(edges.contains_key(member), "{member} is a workspace member");
     }
@@ -634,14 +634,14 @@ fn kaban_codegraph_is_the_only_resolved_normal_route_from_the_api_to_rusqlite() 
     leaky.extend([
         ("kaban-api", "kaban-policy"),
         ("kaban-policy", "rusqlite"),
-        ("kaban-ingest", "kaban-store-sqlite"),
+        ("kaban-ingest", "kaban-storage-engine"),
     ]);
     assert_eq!(
         transitive_violations(&graph(&leaky)),
         [
             "kaban-api reaches rusqlite without kaban-codegraph",
             "kaban-ingest reaches rusqlite without kaban-codegraph",
-            "kaban-ingest reaches kaban-store-sqlite (normal)",
+            "kaban-ingest reaches kaban-storage-engine (normal)",
         ]
     );
 

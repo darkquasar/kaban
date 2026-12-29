@@ -3,7 +3,7 @@ resolver = "3"
 members = [
   "crates/kaban-core",
   "crates/kaban-policy",
-  "crates/kaban-store-sqlite",
+  "crates/kaban-storage-engine",
   "crates/kaban-api",
   "crates/kaban",
   "crates/kaban-ingest",
@@ -26,7 +26,7 @@ repository = "https://github.com/darkquasar/kaban"
 # internal crates
 kaban-core = { path = "crates/kaban-core", version = "3.0.0" }
 kaban-policy = { path = "crates/kaban-policy", version = "3.0.0" }
-kaban-store-sqlite = { path = "crates/kaban-store-sqlite", version = "3.0.0" }
+kaban-storage-engine = { path = "crates/kaban-storage-engine", version = "3.0.0" }
 kaban-api = { path = "crates/kaban-api", version = "3.0.0" }
 kaban-ingest = { path = "crates/kaban-ingest", version = "3.0.0" }
 kaban-codegraph = { path = "crates/kaban-codegraph", version = "3.0.0" }
@@ -57,7 +57,7 @@ tantivy = { version = "=0.26.2", default-features = false, features = ["mmap", "
 
 # Patched SS-17 compression stack: zstd-safe 8.2.0 and zstd-sys 2.1.2+zstd.1.5.7.
 # MIT (`zstd`), BSD-3-Clause (`zstd-safe`, `zstd-sys`: libzstd itself). Per-record body
-# compression with the one shipped dictionary (`kaban-store-sqlite/src/body_codec.rs`). Default features off: no
+# compression with the one shipped dictionary (`kaban-storage-engine/src/body_codec.rs`). Default features off: no
 # `legacy` formats, no `arrays`, no `zdict_builder` in the binary (the dictionary trainer is a dev-only feature there).
 zstd = { version = "=0.14.3", default-features = false }
 # exact pin, already in the lock through tantivy: the checksum of a body stored plain behind the tag (spec 05 SS-17; T8c review t8c-3). MIT OR Apache-2.0.

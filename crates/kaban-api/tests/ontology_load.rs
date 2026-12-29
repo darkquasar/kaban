@@ -13,7 +13,7 @@ use kaban_core::{
     IngestStore, MemoryStore, NewNode, NodeId, Op, SchemaStore, SqlValue, TypeDef, WriteBatch,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 /// The builtin `schema_type` rows exactly as `schema.rs` `SEED_LABELS` seeded them before E1.3
@@ -435,7 +435,7 @@ fn the_work_file_loads_typed_columns_and_rollups_under_the_qualified_label() {
     let mut missing = Vec::new();
     for stage in ["sediment", "sealed", "folded"] {
         match stage {
-            "sealed" => assert_work_compaction(&repo, kaban_store_sqlite::WorkKind::Seal),
+            "sealed" => assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Seal),
             "folded" => {
                 // A fold needs a second sealed extent. These two independent core writes
                 // add two text packs and graph operations without changing the work corpus.
@@ -445,12 +445,12 @@ fn the_work_file_loads_typed_columns_and_rollups_under_the_qualified_label() {
                         vec![record(&NodeId::new(), "Entity", serde_json::json!({}))],
                     );
                 }
-                assert_work_compaction(&repo, kaban_store_sqlite::WorkKind::Seal);
+                assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Seal);
                 let second = extent_counts(&repo);
                 for class in &core_classes {
                     assert_eq!(second[class], (0, 2), "{class} before fold");
                 }
-                assert_work_compaction(&repo, kaban_store_sqlite::WorkKind::Fold);
+                assert_work_compaction(&repo, kaban_storage_engine::WorkKind::Fold);
             }
             _ => {}
         }
@@ -862,7 +862,7 @@ fn staged_classes(
         .collect()
 }
 
-fn assert_work_compaction(repo: &Repo, kind: kaban_store_sqlite::WorkKind) {
+fn assert_work_compaction(repo: &Repo, kind: kaban_storage_engine::WorkKind) {
     let report = repo.store.compact().unwrap();
     for class in ["graph_layer", "text_tier"] {
         assert!(

@@ -11,7 +11,7 @@ use common::{Scratch, Server};
 use kaban_api::{ApiConfig, KabanApi, QueryRequest, RecallRequest, RememberRequest};
 use kaban_core::config::{EngineConfig, QueryCfg};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};

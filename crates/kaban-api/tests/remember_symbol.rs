@@ -23,7 +23,7 @@ use kaban_core::{
     WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 
 /// The imported code layer's commit without a repository (40 hex).

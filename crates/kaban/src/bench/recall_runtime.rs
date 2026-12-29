@@ -17,7 +17,7 @@ use kaban_core::{
     ActorId, ForgetMode, GraphStore, NodeId, TraverseDirection, WorkspaceId, config::EngineConfig,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

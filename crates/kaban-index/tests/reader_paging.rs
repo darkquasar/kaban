@@ -14,7 +14,7 @@ use kaban_core::{
     Actor, CodeKind, CodeLayerInput, CodeNode, CommitSha, IngestStore, StoreError, ViewName,
     WorkspaceId, WriteBatch, WriteCtx,
 };
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 /// More same-name symbols than one 1500-row page holds.
 const SAME_NAME: usize = 1600;

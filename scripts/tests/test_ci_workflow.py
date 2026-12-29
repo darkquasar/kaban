@@ -88,7 +88,7 @@ class WorkflowResults(unittest.TestCase):
         for path, expected in (
             ('docs/guide.md', 'false'), ('scripts/tests/test_ci_workflow.py', 'false'),
             ('crates/kaban-ingest/src/chunk.rs', 'false'),
-            ('crates/kaban-store-sqlite/src/lib.rs', 'false'),
+            ('crates/kaban-storage-engine/src/lib.rs', 'false'),
             ('crates/kaban-index-tantivy/src/lib.rs', 'false'),
             ('crates/kaban/src/cli/remember.rs', 'false'),
             ('hooks/codex/stop.sh', 'false'), ('fixtures/ingest/doc.md', 'false'),

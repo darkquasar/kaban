@@ -556,7 +556,7 @@ rels:
     # server over the same database (the main server exited before the CLI sections) and the same
     # CLI binding. Every message starts `e2:`. Not reachable black-box in 3.0.0 and therefore not
     # asserted here: a layer assertion on a human-linked edge (no CLI or MCP surface submits a
-    # producer claim; `kaban-store-sqlite/tests/protection.rs` holds the property).
+    # producer claim; `kaban-storage-engine/tests/protection.rs` holds the property).
     class E2Server:
         """One stdio server for the section: `tools/list` and `tools/call` over the smoke's db."""
         def __init__(self):

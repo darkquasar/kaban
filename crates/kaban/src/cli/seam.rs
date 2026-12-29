@@ -183,7 +183,7 @@ pub(crate) fn read_stdin_json() -> Result<Value, ExitCode> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 mod tests {
     use super::*;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// Text only the failing serializer's message carries; it must reach neither stream.

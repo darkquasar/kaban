@@ -27,7 +27,7 @@ const NEW_CRATES: [&str; 10] = [
     "crates/kaban-index/",
     "crates/kaban-ingest/",
     "crates/kaban-policy/",
-    "crates/kaban-store-sqlite/",
+    "crates/kaban-storage-engine/",
     "crates/kaban/",
 ];
 

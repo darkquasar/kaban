@@ -10,7 +10,7 @@ use kaban_core::IndexMeta;
 use kaban_core::config::EngineConfig;
 use kaban_core::{DatabaseFileModes, IngestStore};
 use kaban_policy::Policy;
-use kaban_store_sqlite::{LATEST_SCHEMA_VERSION, SqliteStore};
+use kaban_storage_engine::{LATEST_SCHEMA_VERSION, SqliteStore};
 use std::sync::Arc;
 
 #[test]

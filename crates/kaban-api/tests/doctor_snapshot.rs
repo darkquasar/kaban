@@ -19,7 +19,7 @@ use kaban_core::{
     IngestStore, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::{LATEST_SCHEMA_VERSION, SqliteStore};
+use kaban_storage_engine::{LATEST_SCHEMA_VERSION, SqliteStore};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -307,7 +307,7 @@ fn catalog_api(store: &Arc<SqliteStore>, catalog: kaban_core::config::CatalogCfg
 fn doctor_retains_a_real_three_extent_fold_refusal_until_a_larger_budget_succeeds() {
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::{Actor, IngestStore, NewNode, NodeId, Op, WorkspaceId, WriteBatch, WriteCtx};
-    use kaban_store_sqlite::{SkipReason, WorkKind};
+    use kaban_storage_engine::{SkipReason, WorkKind};
 
     let s = Scratch::new("doctor-budget", "fold-retry");
     let policy = CatalogCfg {

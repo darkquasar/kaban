@@ -17,7 +17,7 @@ mod common;
 use common::{Scratch, Server};
 use kaban_core::{Actor, IngestStore, MemoryStore, NewNode, RescanAction, WorkspaceId, WriteCtx};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::time::Duration;
 

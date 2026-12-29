@@ -6,7 +6,7 @@
 use anyhow::{Result, ensure};
 use kaban_core::{Actor, IngestStore, NewNode, NodeId, Op, WorkspaceId, WriteBatch, WriteCtx};
 use kaban_index_graph::{Attr, EdgeOp, LocalId, NodeOp, OpKind, Records, RelId};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 /// Relation types the edges are spread over.
 const RELATIONS: [&str; 8] = [

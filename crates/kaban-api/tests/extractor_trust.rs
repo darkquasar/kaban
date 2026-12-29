@@ -10,7 +10,7 @@ mod common;
 use kaban_api::{ApiConfig, ApiError, KabanApi, OntologyRegistry};
 use kaban_core::{NodeId, Op};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 
 fn edge(rel: &str) -> Op {

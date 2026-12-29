@@ -467,7 +467,7 @@ cargo nextest run --locked -p kaban-ingest --features pdf,md-splitter \
   --test golden_markdown --test chunk --test golden_pdf --test incremental \
   --test gate_parity --test derived_sanitization --test hostile --test gazetteer \
   --test ingest_path_security -j 1
-cargo nextest run --locked -p kaban-store-sqlite \
+cargo nextest run --locked -p kaban-storage-engine \
   --test tantivy_search --test text_catalog --test purge_space \
   --test recall -j 1
 cargo test --locked --doc --workspace \
@@ -557,7 +557,7 @@ and existing 27-profile semantic/refusal oracle. It selects producer source,
 Rust consumer/admission, shared core/process/environment/protocol/fixture,
 manifest/lock/toolchain/pin/setup and unknown changes, plus initial/manual qualification. Merge-group scope uses its base SHA while
 preserving Linux's existing conservative selection. Named unrelated ingest,
-store-sqlite, Tantivy, memory CLI/tests, hooks, ingest/walkthrough fixtures and
+storage-engine, Tantivy, memory CLI/tests, hooks, ingest/walkthrough fixtures and
 examples omit producer qualification; manifests/build inputs inside those trees
 still select it. Unknown paths and mixed relevant changes retain qualification. Linux's existing producer selection is unchanged.
 Locally set `KABAN_MACOS_PRODUCER_QUALIFY=1` for explicit qualification; the normal

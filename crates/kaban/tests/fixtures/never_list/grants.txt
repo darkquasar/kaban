@@ -195,7 +195,7 @@ TANTIVY/OWN-J windows_x86_64_gnu 0.52.6
 TANTIVY/OWN-J windows_x86_64_gnullvm 0.52.6
 TANTIVY/OWN-J windows_x86_64_msvc 0.52.6
 
-# ZSTD/OWN-I: the body codec of spec 05 SS-17 (`kaban-store-sqlite/src/body_codec.rs`): `zstd 0.13.3` (the latest stable
+# ZSTD/OWN-I: the body codec of spec 05 SS-17 (`kaban-storage-engine/src/body_codec.rs`): `zstd 0.13.3` (the latest stable
 # available offline at T7, 2026-10-26) with default features off, its safe layer and libzstd 1.5.7, plus `jobserver`,
 # which `zstd-sys`'s `cc` build dependency (`parallel`) pulls in; every lock tuple new since the rows above from
 # `cargo metadata --offline` at the pin; 4 packages

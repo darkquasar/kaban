@@ -11,7 +11,7 @@ use kaban_api::{
 };
 use kaban_core::query_budget::Limit;
 use kaban_core::{CommitSha, StoreError, ViewName};
-use kaban_store_sqlite::{ClassExtents, SkipReason, SqliteStore, WorkKind};
+use kaban_storage_engine::{ClassExtents, SkipReason, SqliteStore, WorkKind};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use std::sync::Arc;

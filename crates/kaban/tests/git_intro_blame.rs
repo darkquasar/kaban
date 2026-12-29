@@ -31,7 +31,7 @@ use kaban_core::{
 };
 use kaban_ingest::{HistoryRepo, index_history};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 const REPO: &str = "fixture-repo";
 

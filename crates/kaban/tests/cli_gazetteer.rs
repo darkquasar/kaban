@@ -9,7 +9,7 @@ use std::process::Command;
 /// Import one commit of `path` holding one non-external `Symbol` row (`key`, `name`, `label`)
 /// into the default workspace: the rows the gazetteer reads (spec 11 T16).
 fn import_symbol(
-    store: &kaban_store_sqlite::SqliteStore,
+    store: &kaban_storage_engine::SqliteStore,
     commit: &str,
     (key, name, label, path): (&str, &str, &str, &str),
 ) {
@@ -65,7 +65,7 @@ fn admitted_symbol_source_drops_once_over_budget_and_forced_run_keeps_it() {
         ChunkConfig, DocumentPreparer, IngestConfig, Ingestor, WalkConfig, run_blocking,
     };
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -274,7 +274,7 @@ fn split_symbol_alias_requires_a_distinctive_part_in_the_document_corpus() {
     };
     use kaban_ingest::{build_dictionary, find_mentions};
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use serde_json::json;
     const RENAMED_KEY: &str = "scip-go gomod github.com/spf13/afero . MemMapFs#CreateFile().";
 
@@ -364,7 +364,7 @@ fn a_symbol_removed_at_the_head_adds_no_alias() {
     use kaban_core::{Actor, MemoryStore, NewNode, NodeId, RememberOutcome, WorkspaceId, WriteCtx};
     use kaban_ingest::{build_dictionary_at, find_mentions};
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
     use std::sync::Arc;
     const OLD: (&str, &str) = (
         "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",

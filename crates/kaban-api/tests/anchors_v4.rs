@@ -21,7 +21,7 @@ use kaban_core::{
     WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 

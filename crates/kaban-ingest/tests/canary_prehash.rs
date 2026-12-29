@@ -15,7 +15,7 @@ use kaban_ingest::{
     config_hash, should_skip_blocked, walk,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

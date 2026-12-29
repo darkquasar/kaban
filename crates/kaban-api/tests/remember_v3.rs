@@ -8,7 +8,7 @@ mod common;
 use common::Scratch;
 use kaban_api::{ApiError, KabanApi, RememberRequest, RememberStatus};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -205,7 +205,7 @@ fn serena_find_symbol_fixture_yields_a_coderef_with_line_from_body_start() {
     let fixture = json!([{
         "name_path": "SqliteStore/open",
         "kind": "Method",
-        "relative_path": "crates\\kaban-store-sqlite\\src\\sqlite.rs",
+        "relative_path": "crates\\kaban-storage-engine\\src\\sqlite.rs",
         "body_location": {"start_line": 120, "end_line": 160},
         "body": "pub fn open(path: &Path) -> Result<Self> { ... }"
     }]);
@@ -227,7 +227,7 @@ fn serena_find_symbol_fixture_yields_a_coderef_with_line_from_body_start() {
     assert_eq!(p["line"], json!(120));
     assert_eq!(
         p["relative_path"],
-        json!("crates/kaban-store-sqlite/src/sqlite.rs")
+        json!("crates/kaban-storage-engine/src/sqlite.rs")
     );
     assert_eq!(p["kind"], json!("Method"));
     assert_eq!(

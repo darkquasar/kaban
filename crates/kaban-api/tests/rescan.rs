@@ -12,7 +12,7 @@ use kaban_api::{KabanApi, RESCAN_BATCH, RecallRequest, RememberRequest, RescanSt
 use kaban_core::ActorId;
 use kaban_core::{GraphStore, IndexMeta, IngestStore, Lifecycle, MemoryStore, NodeId, RecallQuery};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -383,7 +383,7 @@ fn bookkeeping_text(s: &Scratch) -> Vec<String> {
 /// derived from (spec 05 OWN-M; the in-database FTS5 table is gone).
 fn body_matches(s: &Scratch, term: &str) -> i64 {
     let conn = rusqlite::Connection::open(s.db()).unwrap();
-    kaban_store_sqlite::register_body_reader(&conn).unwrap();
+    kaban_storage_engine::register_body_reader(&conn).unwrap();
     conn.query_row(
         "SELECT count(*) FROM node WHERE lifecycle = 'active' \
          AND (instr(kaban_body(text), ?1) > 0 OR instr(coalesce(summary, ''), ?1) > 0)",

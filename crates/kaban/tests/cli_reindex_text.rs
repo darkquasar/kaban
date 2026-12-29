@@ -3,7 +3,7 @@
 mod common;
 use common::Scratch;
 use kaban_core::{Actor, IngestStore, MemoryStore, NewNode, RecallQuery, WorkspaceId, WriteCtx};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::process::Command;
 
 #[test]

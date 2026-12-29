@@ -467,7 +467,7 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code: failures are the assertion
 
     use super::*;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
 
     #[test]
     fn a_durable_service_commits_every_write_with_a_full_sync() {

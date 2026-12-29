@@ -621,7 +621,7 @@ mod tests {
     use crate::ApiConfig;
     use kaban_core::{MemoryStore, NewNode, RememberOutcome};
     use kaban_policy::Policy;
-    use kaban_store_sqlite::SqliteStore;
+    use kaban_storage_engine::SqliteStore;
 
     /// A scratch repository root with `.kaban/ontology/`, removed on drop.
     struct Scratch(PathBuf);

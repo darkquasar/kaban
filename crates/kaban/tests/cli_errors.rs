@@ -12,7 +12,7 @@
 mod common;
 
 use common::Scratch;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::process::{Command, Output, Stdio};
 
 const CANARY: &str = "CANARY-driver-text-7f3a9c";

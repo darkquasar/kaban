@@ -8,7 +8,7 @@ use kaban_api::{ApiConfig, KabanApi, RememberRequest, StatsRequest};
 use kaban_core::IngestStore;
 use kaban_core::config::EngineConfig;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ fn stats_is_a_superset_with_engine_schema_version_stores_and_effective_hash() {
     assert_eq!(v["engine"], json!("sqlite"), "{v}");
     assert_eq!(
         v["schema_version"],
-        json!(kaban_store_sqlite::LATEST_SCHEMA_VERSION),
+        json!(kaban_storage_engine::LATEST_SCHEMA_VERSION),
         "{v}"
     );
     assert_eq!(v["stores"], json!(["project"]), "{v}");

@@ -1466,7 +1466,7 @@ dependencies = [
  "kaban-index-tantivy",
  "kaban-ingest",
  "kaban-policy",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "kaban-vtab",
  "rmcp",
  "rusqlite",
@@ -1490,7 +1490,7 @@ dependencies = [
  "kaban-core",
  "kaban-index",
  "kaban-policy",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "kaban-vtab",
  "proptest",
  "protobuf",
@@ -1551,7 +1551,7 @@ dependencies = [
  "kaban-codegraph",
  "kaban-core",
  "kaban-policy",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "kaban-vtab",
  "proc-macro2",
  "protobuf",
@@ -1579,7 +1579,7 @@ name = "kaban-index-tantivy"
 version = "3.0.0"
 dependencies = [
  "kaban-core",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1603,7 +1603,7 @@ dependencies = [
  "kaban-codegraph",
  "kaban-core",
  "kaban-policy",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "kaban-vtab",
  "pdf_oxide",
  "proptest",
@@ -1645,7 +1645,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kaban-store-sqlite"
+name = "kaban-storage-engine"
 version = "3.0.0"
 dependencies = [
  "crc32fast",
@@ -1653,7 +1653,7 @@ dependencies = [
  "kaban-index-graph",
  "kaban-index-tantivy",
  "kaban-policy",
- "kaban-store-sqlite",
+ "kaban-storage-engine",
  "kaban-vtab",
  "open-cypher",
  "rusqlite",

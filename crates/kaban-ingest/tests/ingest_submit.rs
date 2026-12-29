@@ -258,7 +258,7 @@ async fn submitted_records_and_edges_are_active_for_a_second_process() {
     // a second process: its own connection to the same database
     let db = rig.db.clone().unwrap();
     let other = std::sync::Arc::new(
-        kaban_store_sqlite::SqliteStore::open(&db, &db.parent().unwrap().join("keys")).unwrap(),
+        kaban_storage_engine::SqliteStore::open(&db, &db.parent().unwrap().join("keys")).unwrap(),
     );
     let reader = KabanApi::new(other.clone(), kaban_policy::Policy::empty(), other.signer());
     let found = reader

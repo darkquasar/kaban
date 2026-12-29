@@ -17,7 +17,7 @@ use kaban_core::{
     Actor, CodeLayerInput, CodeNode, CommitSha, IngestStore, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_index::writer::{FileRow, SymbolRow};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 /// The `repo_id` meta value (`hmac_hex(..)[0..32]` in production): deliberately not the
 /// process repository identity `ApiConfig.repo` the join compares (SD-5 identity test).

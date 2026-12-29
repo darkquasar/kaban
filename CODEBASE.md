@@ -13,7 +13,7 @@ layers into the same database.
 | --- | --- |
 | `crates/kaban-core` | Models, IDs, configuration, ontologies and persistence traits |
 | `crates/kaban-policy` | YAML denylist, normalization, scanning and audit signing |
-| `crates/kaban-store-sqlite` | SQLite storage, the catalog and its one commit, records, jobs and change log |
+| `crates/kaban-storage-engine` | SQLite storage, the catalog and its one commit, records, jobs and change log |
 | `crates/kaban-index-tantivy` | Tantivy text indexing and query adapter |
 | `crates/kaban-api` | Service rules, content gates, recall, ingestion and code context |
 | `crates/kaban` | CLI, MCP tool adapters and the retained `kaban bench` command |

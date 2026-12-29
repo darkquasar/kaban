@@ -22,18 +22,18 @@ ingest = ["dep:kaban-ingest"]
 code-graph = []
 # `bench` (never default) adds the spec 11 benches that need the graph index and the store's
 # failpoints; `binary_sizes` never measures it.
-bench = ["kaban-index-graph", "kaban-store-sqlite/failpoints"]
+bench = ["kaban-index-graph", "kaban-storage-engine/failpoints"]
 # `text-index-tantivy` (default on since spec 05 SS-13b, T5.1): since OWN-M the store owns its
 # Tantivy index in every build (`--no-default-features` included; lane T8b), so the feature only
 # enables `kaban bench recall --text-index tantivy` through the store's `text-index-override` and
 # the tests that need it. `tantivy` pulls `nom 7.1.3`, a never-list package, under
 # `tantivy-query-grammar` only: granted by OWN-J (`tests/never_list.rs`, grant row `TANTIVY/OWN-J`).
-text-index-tantivy = ["kaban-store-sqlite/text-index-override"]
+text-index-tantivy = ["kaban-storage-engine/text-index-override"]
 
 [dependencies]
 kaban-core.workspace = true
 kaban-policy.workspace = true
-kaban-store-sqlite.workspace = true
+kaban-storage-engine.workspace = true
 kaban-index-tantivy.workspace = true  # the pack admission of a captured index (SS-19)
 kaban-api.workspace = true
 kaban-codegraph.workspace = true  # `identity::{resolve_common_dir, repo_id}` and `DiscoverProvider` for `serve` (CG5.2)

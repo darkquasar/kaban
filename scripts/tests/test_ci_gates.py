@@ -628,7 +628,7 @@ class CiToolSelection(unittest.TestCase):
             for member in ("kaban-policy", "kaban-api", "kaban-ingest"):
                 with self.subTest(label, member=member):
                     metadata = {"packages": [
-                        self.boundary_package("kaban-store-sqlite", (None, False, None)),
+                        self.boundary_package("kaban-storage-engine", (None, False, None)),
                         self.boundary_package(member, dependency),
                     ]}
                     result, calls = self.run_gate(args=("quality",), tools=("deny",), fail="",
@@ -641,7 +641,7 @@ class CiToolSelection(unittest.TestCase):
     @unittest.skipUnless(shutil.which("jq"), "jq absent")
     def test_store_boundary_accepts_permitted_parents_and_dev_dependencies(self):
         metadata = {"packages": [
-            self.boundary_package("kaban-store-sqlite", (None, False, None)),
+            self.boundary_package("kaban-storage-engine", (None, False, None)),
             self.boundary_package("kaban-codegraph", (None, True, None)),
             self.boundary_package("kaban-vtab", (None, False, "cfg(unix)"), ("dev", False, None)),
             self.boundary_package("kaban-api", ("dev", False, None)),
@@ -651,7 +651,7 @@ class CiToolSelection(unittest.TestCase):
         result, calls = self.run_gate(args=("quality",), tools=("deny",), fail="",
                                       missing_tool="musl-gcc", boundary_metadata=metadata)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("store boundary: no normal rusqlite outside kaban-store-sqlite, kaban-codegraph, kaban-vtab", result.stdout)
+        self.assertIn("store boundary: no normal rusqlite outside kaban-storage-engine, kaban-codegraph, kaban-vtab", result.stdout)
         self.assertEqual([c[0] for c in calls if c[0] == "tree"], ["tree", "tree"])
 
     def test_installed_nextest_runs_and_preserves_failure_with_forced_color(self):

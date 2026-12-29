@@ -16,7 +16,7 @@ thiserror.workspace = true
 tracing.workspace = true   # the cause of a refused (corrupt) segment, logged where it is mapped to `Unavailable`
 
 [dev-dependencies]
-kaban-store-sqlite.workspace = true  # the projector and purge unit tests drive a real store (a dev-only cycle: the store owns this adapter since OWN-M)
+kaban-storage-engine.workspace = true  # no current test uses it (a dev-only cycle: the store owns this adapter since OWN-M)
 rusqlite.workspace = true            # reads the fixture database beside the store in the purge test
 
 [lints]

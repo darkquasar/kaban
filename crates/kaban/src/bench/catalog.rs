@@ -108,7 +108,7 @@ mod writers {
     use anyhow::{Context, Result, bail};
     use kaban_core::config::{CatalogCfg, SealOps};
     use kaban_core::{Actor, MemoryStore, NewNode, RememberOutcome, WorkspaceId, WriteCtx};
-    use kaban_store_sqlite::{SqliteStore, WorkKind, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, WorkKind, catalog_testing};
     use serde_json::{Value, json};
 
     use super::Args;
@@ -364,7 +364,7 @@ mod memory {
     use anyhow::{Context, Result};
     use kaban_core::query_budget::QueryBudget;
     use kaban_index_graph::{Base, Layer, PreparedSediment, Records, View, build_base, fold, seal};
-    use kaban_store_sqlite::{SqliteStore, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, catalog_testing};
     use serde_json::json;
 
     use super::Op;

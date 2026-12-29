@@ -9,7 +9,7 @@ use kaban_ingest::{
     document_id, gate_path,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 

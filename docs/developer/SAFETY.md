@@ -463,7 +463,7 @@ unwinds out of an init-array entry and the process never reaches `main` unbudget
 payload is leaked, not dropped.
 
 **Linking.** rustc links a dependency only when the binary names it. The CLI named nothing from
-`kaban-vtab` (`kaban-store-sqlite` depends on it but does not use it yet), so the constructor was
+`kaban-vtab` (`kaban-storage-engine` depends on it but does not use it yet), so the constructor was
 not in the binary: `nm` found 0 `kaban_vtab` symbols and the CLI test failed. `main` therefore
 calls `kaban_vtab::bootstrap::ensure_linked()` first (a safe no-op that keeps the constructor's
 static alive); with it the constructor is the fourth `.init_array` entry and the CLI test passes.
@@ -584,7 +584,7 @@ holder, so the owner is dropped after the last of them, after the span. The inte
 - `crates/kaban/tests/sql_boundary.rs` lists `crates/kaban-vtab/` among the crates that may carry
   SQL; no other new crate may.
 - `scripts/ci/ci.sh` (`store_boundary_deps`) accepts `kaban-vtab` as a direct parent of `rusqlite`
-  beside `kaban-store-sqlite` and `kaban-codegraph`, and no other.
+  beside `kaban-storage-engine` and `kaban-codegraph`, and no other.
 
 ## Dependencies
 

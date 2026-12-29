@@ -325,13 +325,13 @@ macos() {
   selection="$selection | (binary_id(=kaban-index::cli) & (test(=cli_index_required_without_isolating_tier_is_exit_8) | test(=rust_required_unavailable_never_runs_native_producer_probes) | test(=trust_revalidated_before_each_spawn) | test(=indexer_replaced_after_admission_is_refused) | test(=checkout_replaced_between_revalidation_and_spawn_is_refused)))"
   selection="$selection | (package(kaban-ingest) & (binary(golden_markdown) | binary(chunk) | binary(golden_pdf)))"
   selection="$selection | (package(kaban) & (binary(walkthrough) | binary(recall_determinism) | binary(code_smoke) | binary(mcp_control) | binary(mcp_scrub) | binary(mcp_docs) | binary(hook_hosts) | binary(hooks_roundtrip)))"
-  selection="$selection | binary_id(=kaban-store-sqlite::rollup) | binary_id(=kaban-store-sqlite::declared_label) | binary_id(=kaban-api::ontology_load) | binary_id(=kaban-api::traverse_bounds)"
-  selection="$selection | binary_id(=kaban-store-sqlite::query_surface) | binary_id(=kaban-store-sqlite::query_guard) | binary_id(=kaban-store-sqlite::query_plan) | binary_id(=kaban-store-sqlite::query_s1) | binary_id(=kaban::query_tool)"
-  selection="$selection | binary_id(=kaban-index::code_layers) | binary_id(=kaban::no_cg_db) | binary_id(=kaban::visible_at_commit) | binary_id(=kaban::kbx_rebuild) | binary_id(=kaban-store-sqlite::code_purge)"
+  selection="$selection | binary_id(=kaban-storage-engine::rollup) | binary_id(=kaban-storage-engine::declared_label) | binary_id(=kaban-api::ontology_load) | binary_id(=kaban-api::traverse_bounds)"
+  selection="$selection | binary_id(=kaban-storage-engine::query_surface) | binary_id(=kaban-storage-engine::query_guard) | binary_id(=kaban-storage-engine::query_plan) | binary_id(=kaban-storage-engine::query_s1) | binary_id(=kaban::query_tool)"
+  selection="$selection | binary_id(=kaban-index::code_layers) | binary_id(=kaban::no_cg_db) | binary_id(=kaban::visible_at_commit) | binary_id(=kaban::kbx_rebuild) | binary_id(=kaban-storage-engine::code_purge)"
   selection="$selection | (binary_id(=kaban-core) & test(/^git::/))"
   step rust_runner "${CARGO:-cargo}" nextest run --locked \
     -p kaban-core -p kaban-codegraph -p kaban-index -p kaban-ingest -p kaban \
-    -p kaban-store-sqlite -p kaban-api \
+    -p kaban-storage-engine -p kaban-api \
     --test process --test open --test writer --test runner --test trust --test cli \
     --test golden_markdown --test chunk --test golden_pdf --test walkthrough \
     --test recall_determinism --test code_smoke --test mcp_control --test mcp_scrub --test mcp_docs \
@@ -436,7 +436,7 @@ quality() {
   step "${CARGO:-cargo}" deny check
 
   # store-boundary dependency check (engine-spec EN-E10a hygiene, engine-plan E1.0, SO-5):
-  #   no workspace member other than kaban-store-sqlite, kaban-codegraph and kaban-vtab (spec 11
+  #   no workspace member other than kaban-storage-engine, kaban-codegraph and kaban-vtab (spec 11
   #   QRY-07) declares a normal `rusqlite` dependency, counting optional entries behind any feature
   #   and `[target.'cfg(...)'.dependencies]` entries for any platform (dev-only is fine). The inverse
   #   normal tree of rusqlite under kaban-api is empty (today) or names kaban-codegraph as the only
@@ -447,12 +447,12 @@ quality() {
     # --no-deps lists only workspace members, each with every declared dependency regardless of
     # features or target; `.name` is the package name, so a renamed rusqlite is still caught
     direct=$(printf '%s' "$meta" | jq -r '.packages[]
-      | select(.name as $n | ["kaban-store-sqlite", "kaban-codegraph", "kaban-vtab"] | index($n) | not)
+      | select(.name as $n | ["kaban-storage-engine", "kaban-codegraph", "kaban-vtab"] | index($n) | not)
       | .name as $pkg | .dependencies[]
       | select(.name == "rusqlite" and .kind == null)
       | "\($pkg) -> rusqlite (normal\(if .optional then ", optional" else "" end)\(if .target then ", target \(.target)" else "" end))"') || return 1
     if [ -n "$direct" ]; then
-      echo "FAILED: normal rusqlite dependency outside kaban-store-sqlite, kaban-codegraph, kaban-vtab:" >&2
+      echo "FAILED: normal rusqlite dependency outside kaban-storage-engine, kaban-codegraph, kaban-vtab:" >&2
       echo "$direct" >&2
       return 1
     fi
@@ -481,13 +481,13 @@ quality() {
       return 1
     }
     all_parents=$(printf '%s\n' "$tree" | awk '/^1[^0-9]/ { sub(/^1/, ""); print $1 }' | sort -u)
-    unexpected=$(printf '%s\n' "$all_parents" | grep -vxE 'kaban-store-sqlite|kaban-codegraph|kaban-vtab' || true)
+    unexpected=$(printf '%s\n' "$all_parents" | grep -vxE 'kaban-storage-engine|kaban-codegraph|kaban-vtab' || true)
     if [ -n "$unexpected" ]; then
-      echo "FAILED: rusqlite has a direct parent outside kaban-store-sqlite, kaban-codegraph, kaban-vtab:" >&2
+      echo "FAILED: rusqlite has a direct parent outside kaban-storage-engine, kaban-codegraph, kaban-vtab:" >&2
       echo "$unexpected" >&2
       return 1
     fi
-    echo "store boundary: no normal rusqlite outside kaban-store-sqlite, kaban-codegraph, kaban-vtab; kaban-api inverse tree parents: ${parents:-none}; workspace rusqlite parents: $(printf '%s' "$all_parents" | tr '\n' ' ')"
+    echo "store boundary: no normal rusqlite outside kaban-storage-engine, kaban-codegraph, kaban-vtab; kaban-api inverse tree parents: ${parents:-none}; workspace rusqlite parents: $(printf '%s' "$all_parents" | tr '\n' ' ')"
   }
   if command -v jq >/dev/null 2>&1; then
     step store_boundary_deps

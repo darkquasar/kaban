@@ -395,7 +395,7 @@ fn a_fresh_outbox_in_production_code_is_reported_whatever_the_file() {
     let tree = [
         ("crates/kaban-core/src/store.rs", ALIAS_BLOCK),
         ("crates/kaban-core/src/lib.rs", REEXPORT),
-        ("crates/kaban-store-sqlite/src/sync.rs", fresh),
+        ("crates/kaban-storage-engine/src/sync.rs", fresh),
     ];
 
     // Act
@@ -404,7 +404,7 @@ fn a_fresh_outbox_in_production_code_is_reported_whatever_the_file() {
     // Assert: the one fresh line, nothing else
     assert_eq!(
         problems,
-        ["crates/kaban-store-sqlite/src/sync.rs:1: pub struct Outbox { pub rows: u64 }"]
+        ["crates/kaban-storage-engine/src/sync.rs:1: pub struct Outbox { pub rows: u64 }"]
     );
     // Negative pair: the same alias in the alias file itself gains nothing from its path
     let in_alias_file = [

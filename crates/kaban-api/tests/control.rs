@@ -13,7 +13,7 @@ use kaban_api::{
 };
 use kaban_core::{Method, NodeId, Producer};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use schemars::{JsonSchema, schema_for};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;

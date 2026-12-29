@@ -19,7 +19,7 @@ use kaban_core::{
 };
 use kaban_index::admit_index;
 use kaban_index::writer::Rows;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 const GO: &str = "scip:scip-go gomod example.com/drivers 730da842221a844e8c2c82891dda9094f6428858 `example.com/drivers/drivers`/";
 const GO_SQLITE: &str = "scip:scip-go gomod example.com/drivers 730da842221a844e8c2c82891dda9094f6428858 `example.com/drivers/sqlite`/";

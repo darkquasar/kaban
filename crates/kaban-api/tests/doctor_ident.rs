@@ -10,7 +10,7 @@ use kaban_core::{
     WorkspaceId, WriteCtx, ident::TEXT_ANALYZER_VERSION,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::{LATEST_SCHEMA_VERSION, SqliteStore};
+use kaban_storage_engine::{LATEST_SCHEMA_VERSION, SqliteStore};
 use std::sync::Arc;
 
 fn context(scratch: &Scratch) -> DoctorContext {

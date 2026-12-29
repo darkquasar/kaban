@@ -53,7 +53,7 @@ fn cli(s: &Scratch, root: &std::path::Path, args: &[&str], body: Option<&Value>)
 }
 fn rows(s: &Scratch) -> Vec<(String, String, String, String)> {
     let conn = rusqlite::Connection::open(s.db()).unwrap();
-    kaban_store_sqlite::register_body_reader(&conn).unwrap();
+    kaban_storage_engine::register_body_reader(&conn).unwrap();
     conn.prepare("SELECT id,kind,kaban_body(text),props FROM node WHERE kind='Fact' ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))

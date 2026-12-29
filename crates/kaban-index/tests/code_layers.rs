@@ -17,7 +17,7 @@ use kaban_core::{
     WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_index::admit_index;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 const REPO: &str = "repo-under-test";
 

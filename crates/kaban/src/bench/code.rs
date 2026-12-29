@@ -112,8 +112,8 @@ pub(super) mod imp {
     use kaban_core::git::GitRunner;
     use kaban_core::process::{EnvAllowlist, Exec, InheritedFds, Spec};
     use kaban_core::{CommitSha, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, ViewName};
-    use kaban_store_sqlite::SqliteStore;
-    use kaban_store_sqlite::catalog_testing::{
+    use kaban_storage_engine::SqliteStore;
+    use kaban_storage_engine::catalog_testing::{
         CODE_META, CODE_NODE, code_expand, code_expand_keys, code_nodes, code_occurrences,
         code_snippets,
     };

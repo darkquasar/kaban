@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 kaban-core.workspace = true
-kaban-store-sqlite.workspace = true # `index --db`: the commit imports through `apply_batch` (spec 11 T16)
+kaban-storage-engine.workspace = true # `index --db`: the commit imports through `apply_batch` (spec 11 T16)
 kaban-codegraph.workspace = true
 kaban-policy.workspace = true
 scip.workspace = true           # Apache-2.0 (stage1-plan §3, OWN-4): the pinned `index.scip` schema

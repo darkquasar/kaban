@@ -89,7 +89,7 @@ mod campaign {
         NewNode, NodeId, RecallQuery, RememberOutcome, TraverseQuery, ViewName, WorkspaceId,
         WriteBatch, WriteCtx,
     };
-    use kaban_store_sqlite::{CompactBudget, SqliteStore, catalog_testing};
+    use kaban_storage_engine::{CompactBudget, SqliteStore, catalog_testing};
     use serde_json::json;
 
     use super::{Args, Phase};

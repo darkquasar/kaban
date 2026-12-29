@@ -86,10 +86,10 @@ mod tests {
     #[test]
     fn the_key_is_the_store_allocation_and_the_workspace() {
         let store: Arc<dyn GraphStore> =
-            Arc::new(kaban_store_sqlite::SqliteStore::open_memory().unwrap());
+            Arc::new(kaban_storage_engine::SqliteStore::open_memory().unwrap());
         let same = Arc::clone(&store);
         let other: Arc<dyn GraphStore> =
-            Arc::new(kaban_store_sqlite::SqliteStore::open_memory().unwrap());
+            Arc::new(kaban_storage_engine::SqliteStore::open_memory().unwrap());
         let ws = WorkspaceId::new("w");
         assert_eq!(LockKey::new(&store, &ws), LockKey::new(&same, &ws));
         assert_ne!(LockKey::new(&store, &ws), LockKey::new(&other, &ws));
@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn a_lock_is_shared_while_held_and_replaced_once_dropped() {
         let store: Arc<dyn GraphStore> =
-            Arc::new(kaban_store_sqlite::SqliteStore::open_memory().unwrap());
+            Arc::new(kaban_storage_engine::SqliteStore::open_memory().unwrap());
         let ws = WorkspaceId::new("w");
         let first = run_lock(&store, &ws);
         let again = run_lock(&store, &ws);

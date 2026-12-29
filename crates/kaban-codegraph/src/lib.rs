@@ -5,7 +5,7 @@
 //! re-exported here under the reader's names.
 //!
 //! This crate spawns nothing (G1-S3) and reads through `kaban-core`'s `GraphStore`; it never
-//! depends on `kaban-policy`, `kaban-store-sqlite` or `kaban-api` (G1-E3, cg-join-v1 §2).
+//! depends on `kaban-policy`, `kaban-storage-engine` or `kaban-api` (G1-E3, cg-join-v1 §2).
 //!
 //! ```text
 //!   symbol.rs (grammar) <== ref.rs (discriminated parse)      error.rs (closed classes)

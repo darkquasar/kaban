@@ -66,7 +66,7 @@ use kaban_index::tools::{self, TOOLCHAIN_ROOT_REFUSED, Toolchain};
 use kaban_index::trust::{self, TRUST_TEXT, TrustError};
 use kaban_index::writer::{self, Commit, Meta, Provenance, Rows};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::Serialize;
 use serde_json::Value;
 

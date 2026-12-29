@@ -4,7 +4,7 @@ mod common;
 
 use common::Scratch;
 use kaban_core::{Actor, MemoryStore, NewNode, WorkspaceId, WriteCtx};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::process::Command;
 
 /// The first writer of a `(src, dst, rel)` triple keeps the row (owner decision 2026-11-14):

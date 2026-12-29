@@ -73,8 +73,8 @@ fn visit<'a>(
 }
 
 /// Contract §2 (SO-3): `kaban-codegraph` depends on `kaban-core` and utility crates only, never
-/// on `kaban-policy`, `kaban-store-sqlite` or `kaban-api`; `kaban-core` has no edge of any kind
-/// to `kaban-codegraph`; `kaban-store-sqlite -> kaban-codegraph` is a dev edge only;
+/// on `kaban-policy`, `kaban-storage-engine` or `kaban-api`; `kaban-core` has no edge of any kind
+/// to `kaban-codegraph`; `kaban-storage-engine -> kaban-codegraph` is a dev edge only;
 /// `kaban-api -> kaban-codegraph` is normal; the normal graph over the members is acyclic.
 #[test]
 fn crate_graph_acyclic() {
@@ -116,7 +116,7 @@ fn crate_graph_acyclic() {
         assert!(
             !matches!(
                 name.as_str(),
-                "kaban-policy" | "kaban-store-sqlite" | "kaban-api"
+                "kaban-policy" | "kaban-storage-engine" | "kaban-api"
             ),
             "forbidden edge kaban-codegraph -> {name} ({kind})"
         );
@@ -128,10 +128,10 @@ fn crate_graph_acyclic() {
         "kaban-core must not depend on kaban-codegraph in any way"
     );
     assert!(
-        !edges["kaban-store-sqlite"]
+        !edges["kaban-storage-engine"]
             .iter()
             .any(|(name, _)| name == "kaban-codegraph"),
-        "kaban-store-sqlite must not depend on kaban-codegraph in any way (spec 11 T16)"
+        "kaban-storage-engine must not depend on kaban-codegraph in any way (spec 11 T16)"
     );
     assert!(
         edges["kaban-api"]

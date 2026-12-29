@@ -125,7 +125,7 @@ mod imp {
     use kaban_index_graph::{
         Caps, Direction, GraphError, LocalId, RelSelection, expand, weighted_shortest_path,
     };
-    use kaban_store_sqlite::{SqliteStore, catalog_testing};
+    use kaban_storage_engine::{SqliteStore, catalog_testing};
     use serde_json::{Value, json};
 
     use super::{Args, Case, Corpus};

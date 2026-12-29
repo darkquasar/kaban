@@ -10,7 +10,7 @@
 use kaban_api::{ApiConfig, KabanApi, RememberRequest};
 use kaban_core::WorkspaceId;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -68,7 +68,7 @@ impl HookScratch {
     /// decodes a body column (every body is a tagged `BLOB`, spec 05 OWN-M).
     pub(crate) fn raw(&self) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(self.db()).unwrap();
-        kaban_store_sqlite::register_body_reader(&conn).unwrap();
+        kaban_storage_engine::register_body_reader(&conn).unwrap();
         conn
     }
 

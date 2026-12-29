@@ -38,7 +38,7 @@ use kaban_core::{Actor, CodeLayerInput, IngestStore, WorkspaceId, WriteBatch, Wr
 use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate, snippets};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use mcp_client::{Finished, McpClient, Spawn, snapshot_dir, write_codegraph_key};
 use serde_json::{Value, json};
 

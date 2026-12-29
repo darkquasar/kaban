@@ -4,7 +4,7 @@
 //! [`Sink`] seam over the `ChangeLog`, id/time helpers and the store error type.
 //!
 //! Everything above this crate (policy, service layer, adapters) speaks in nodes, typed edges,
-//! labels and traversals, never SQL. `kaban-store-sqlite` is the first implementation; a
+//! labels and traversals, never SQL. `kaban-storage-engine` is the first implementation; a
 //! Cypher-capable engine would implement the same trait.
 
 // Modules are private; the supported surface is the flat re-export list below

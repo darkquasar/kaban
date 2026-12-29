@@ -27,7 +27,7 @@ use kaban_ingest::{
     documents_resource, gate_path, index_history, index_status,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 
 const REPO: &str = "fixture-repo";
 const DB_ENV: &str = "KABAN_GIT_HISTORY_DB";

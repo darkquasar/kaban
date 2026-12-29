@@ -56,7 +56,7 @@ text-splitter = { workspace = true, optional = true }   # `md-splitter` (opt-in)
 pdf_oxide = { workspace = true, optional = true }       # `pdf` (DI2.1; the one PDF backend, OWN-68 SC-07)
 
 [dev-dependencies]
-kaban-store-sqlite.workspace = true
+kaban-storage-engine.workspace = true
 kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # the query allocator before the first SQLite call (the code view reads of `git_history`)
 tracing-subscriber.workspace = true
 insta.workspace = true        # snapshots of `Extracted` over the Markdown fixtures (DI1.2)

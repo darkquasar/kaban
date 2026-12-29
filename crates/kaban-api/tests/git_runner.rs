@@ -19,7 +19,7 @@ use kaban_core::{
     Actor, CodeLayerInput, CommitSha, IngestStore, StoreError, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_index::identity_cli;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};

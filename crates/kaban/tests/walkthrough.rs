@@ -18,7 +18,7 @@ use kaban_core::{
     Actor, ChangeLogStore, IngestStore, NewNode, NodeId, Op, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use mcp_client::{McpClient, Spawn};
 use serde_json::{Value, json};
 use std::collections::HashMap;

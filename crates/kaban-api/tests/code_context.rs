@@ -28,7 +28,7 @@ use kaban_core::{
 use kaban_index::writer::{Commit, Meta, Provenance, Rows};
 use kaban_index::{admit_index, decode_and_gate};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::Value;
 
 /// `<repo-id>` of the fixture snapshot.

@@ -10,7 +10,7 @@ use common::Scratch;
 use kaban_api::{KabanApi, RememberRequest};
 use kaban_core::ActorId;
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

@@ -85,7 +85,7 @@ enum Cmd {
         chunks: usize,
         /// Schema version the corpus is built at (default: the latest, the only one this kaban
         /// serves; any other value is refused, there is no migration)
-        #[arg(long, default_value_t = kaban_store_sqlite::LATEST_SCHEMA_VERSION)]
+        #[arg(long, default_value_t = kaban_storage_engine::LATEST_SCHEMA_VERSION)]
         schema_version: u32,
         /// One of the named benches (spec 11, `bench recall`, `bench edges`)
         #[command(subcommand)]
@@ -349,8 +349,8 @@ fn open_api(
     let engine = load_engine()?;
     // the store owns its text index (spec 11 T7): a class of its catalog, searchable at commit
     let open = match mode {
-        OpenMode::Service => kaban_store_sqlite::SqliteStore::open_as,
-        OpenMode::Inspect => kaban_store_sqlite::SqliteStore::open_for_stats,
+        OpenMode::Service => kaban_storage_engine::SqliteStore::open_as,
+        OpenMode::Inspect => kaban_storage_engine::SqliteStore::open_for_stats,
     };
     let store = open(&cli.db, &keys_dir, &cli.actor_id, engine.catalog.clone())
         .map_err(OpenError::Store)?
@@ -399,7 +399,7 @@ fn open_error(e: kaban_api::ApiError) -> OpenError {
 fn assemble_api(
     cli: Cli,
     policy: kaban_policy::Policy,
-    store: kaban_store_sqlite::SqliteStore,
+    store: kaban_storage_engine::SqliteStore,
 ) -> Result<kaban_api::KabanApi, OpenError> {
     let engine = load_engine()?;
     assemble_api_with(cli, policy, Arc::new(store), engine)
@@ -417,7 +417,7 @@ fn load_engine() -> Result<kaban_core::config::EngineConfig, OpenError> {
 fn assemble_api_with(
     cli: Cli,
     policy: kaban_policy::Policy,
-    store: Arc<kaban_store_sqlite::SqliteStore>,
+    store: Arc<kaban_storage_engine::SqliteStore>,
     engine: kaban_core::config::EngineConfig,
 ) -> Result<kaban_api::KabanApi, OpenError> {
     let migration = store.migration();

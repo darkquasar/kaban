@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use common::Scratch;
 use kaban_core::{CodeKind, IngestStore};
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use mcp_client::{McpClient, Spawn};
 use serde_json::{Value, json};
 

@@ -4,7 +4,7 @@
 use kaban_api::{BudgetSource, RunFlags, budgets};
 use kaban_core::config::EngineConfig;
 use kaban_core::{Actor, ActorId, MemoryStore, NewNode, Producer, WorkspaceId, WriteCtx};
-use kaban_store_sqlite::{ProducerRunOutcome, SqliteStore};
+use kaban_storage_engine::{ProducerRunOutcome, SqliteStore};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::process::{Command, Stdio};

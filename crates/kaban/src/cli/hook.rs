@@ -186,7 +186,7 @@ fn handle(cli: Cli, event: EventArg, host: HostArg) -> HookOutcome {
         );
     }
     let store =
-        match kaban_store_sqlite::SqliteStore::open_for_hook(&cli.db, &keys_dir, &cli.actor_id) {
+        match kaban_storage_engine::SqliteStore::open_for_hook(&cli.db, &keys_dir, &cli.actor_id) {
             Ok(store) => store,
             Err(e) => {
                 // the store error's own message names a class, never content (RM-1)

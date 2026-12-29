@@ -4,7 +4,7 @@
 
 use kaban_api::{ApiError, KabanApi, RememberRequest};
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 

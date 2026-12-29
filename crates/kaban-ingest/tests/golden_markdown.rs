@@ -18,7 +18,7 @@ use kaban_ingest::{
     build_batch, gate_path, prepare_document, resolve_links,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;

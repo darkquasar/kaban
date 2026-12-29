@@ -11,7 +11,7 @@ use kaban_core::{
     ActorId, ForgetMode, GraphStore, Location, NodeId, RecallQuery, TraverseQuery, WorkspaceId,
 };
 use kaban_policy::Policy;
-use kaban_store_sqlite::{LATEST_SCHEMA_VERSION, SqliteStore};
+use kaban_storage_engine::{LATEST_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;

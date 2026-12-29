@@ -17,7 +17,7 @@ use kaban_core::{
     Actor, ForgetMode, IngestStore, MemoryStore, NewNode, NodeId, RememberOutcome, WorkspaceId,
     WriteCtx,
 };
-use kaban_store_sqlite::SqliteStore;
+use kaban_storage_engine::SqliteStore;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -285,7 +285,7 @@ fn a_healthy_database_passes_and_a_corrupted_fts_shadow_table_fails_deterministi
     // a fresh database stands at the version every open reaches: nothing is pending
     assert_eq!(
         check(&healthy, "schema_version")["detail"],
-        kaban_store_sqlite::LATEST_SCHEMA_VERSION.to_string()
+        kaban_storage_engine::LATEST_SCHEMA_VERSION.to_string()
     );
     assert_eq!(check(&healthy, "text_index")["detail"], "catalog");
 }
@@ -297,7 +297,7 @@ fn a_healthy_database_passes_and_a_corrupted_fts_shadow_table_fails_deterministi
 fn doctor_on_a_database_at_another_schema_version_reports_the_refusal_and_exits_0() {
     let s = Scratch::new("kaban-doctor", "other-schema");
     seed(&s, &["a note of the last ladder release"]);
-    let older = kaban_store_sqlite::LATEST_SCHEMA_VERSION - 1;
+    let older = kaban_storage_engine::LATEST_SCHEMA_VERSION - 1;
     rusqlite::Connection::open(s.db())
         .unwrap()
         .execute(
@@ -314,7 +314,7 @@ fn doctor_on_a_database_at_another_schema_version_reports_the_refusal_and_exits_
     let detail = row["detail"].as_str().unwrap();
     assert!(
         detail.contains(&format!("schema version {older}"))
-            && detail.contains(&kaban_store_sqlite::LATEST_SCHEMA_VERSION.to_string())
+            && detail.contains(&kaban_storage_engine::LATEST_SCHEMA_VERSION.to_string())
             && detail.contains("no upgrade path exists; create a fresh project and re-ingest")
             && !detail.contains("retired"),
         "the refusal names both versions and the way out: {detail}"
