@@ -1284,33 +1284,34 @@ impl MemoryStore for SqliteStore {
         anchors::coderefs_by_symbol(&self.lock(), p, key)
     }
     fn stats(&self, workspace_id: Option<&str>) -> Result<Value> {
-        let guard = self.lock();
-        // one read transaction: the counts, the file size and the schema version read one state
-        // of the database while another handle commits (review T18 end)
-        let conn = guard.unchecked_transaction().sql()?;
-        // nodes inside the workspace, edges with both endpoints inside (review R1-5); the file
-        // size is global and labelled as such
-        let (by_kind, by_rel) = crate::query::memory::stats_counts(&conn, workspace_id)?;
+        // one read through the catalog: the counts, the file size and the schema version read
+        // one state of the database while another handle commits (review T18 end)
+        let (by_kind, by_rel, page, schema_version) = self.catalog.read(&self.lock(), |conn| {
+            // nodes inside the workspace, edges with both endpoints inside (review R1-5); the
+            // file size is global and labelled as such
+            let (by_kind, by_rel) = crate::query::memory::stats_counts(conn, workspace_id)?;
+            let page: i64 = conn
+                .query_row(
+                    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                    [],
+                    |r| r.get(0),
+                )
+                .sql()?;
+            // v3 superset (M3-26): the engine and the migrated schema version, database-wide
+            let schema_version: i64 = conn
+                .query_row(
+                    "SELECT value FROM index_meta WHERE key = ?",
+                    [IndexMeta::SCHEMA_VERSION],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .sql()?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            Ok((by_kind, by_rel, page, schema_version))
+        })?;
         let nodes: i64 = by_kind.values().sum();
         let edges: i64 = by_rel.values().sum();
-        let page: i64 = conn
-            .query_row(
-                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-                [],
-                |r| r.get(0),
-            )
-            .sql()?;
-        // v3 superset (M3-26): the engine and the migrated schema version, database-wide
-        let schema_version: i64 = conn
-            .query_row(
-                "SELECT value FROM index_meta WHERE key = ?",
-                [IndexMeta::SCHEMA_VERSION],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .sql()?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
         let mut stats = json!({
             "nodes": nodes, "edges": edges, "by_kind": by_kind, "by_rel": by_rel, "db_bytes": page,
             "engine": "sqlite", "schema_version": schema_version,
