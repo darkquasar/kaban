@@ -2,7 +2,8 @@
 //! One project holds notes and a link, an ingested document and one commit imported by the real
 //! `kaban-index index --db`; `kaban reindex graph` and a compaction put its code base, graph
 //! base and layer and text tier into `kaban.kbx`.
-//! The query set (search, expansion, row reads and `code_definition` at the commit) is recorded,
+//! The query set (search, expansion by `traverse` and by `expand` at `main`, row reads and
+//! `code_definition` at the commit) is recorded,
 //! every reader closes and the container is deleted. A plain reopen answers the non-code set
 //! identically with no `kaban reindex`; the dropped code view is named by `kaban doctor` as
 //! `code@<sha>`, and re-importing the commit answers the code set identically. The cold half
@@ -108,9 +109,18 @@ fn rows(reader: &mut McpClient, id: &str) -> Value {
     })
 }
 
+/// The edges `expand` meets one hop both ways from `id` at `main`: read from the graph index,
+/// not the edge rows `traverse` and `edges` read.
+fn graph(reader: &mut McpClient, id: &str) -> Value {
+    let sql =
+        "SELECT from_id, rel, id FROM expand(?1, 'RELATES_TO', 1, 10, 'both') WHERE kind = 'edge'";
+    reader.call("query", &json!({"sql": sql, "params": [id]}))["rows"].clone()
+}
+
 /// The non-code query set: search, expansion and rows of the note, its neighbour and the chunk.
 fn memory_answers(reader: &mut McpClient, notes: &[&str; 2], chunk: &str) -> Value {
     json!({
+        "graph": [graph(reader, notes[0]), graph(reader, notes[1])],
         "kestrel": search(reader, "Kestrel ledger", &[]),
         "heron": search(reader, "Heron archive", &[]),
         "chunk": search(reader, "quarterly failover drill", &["Chunk"]),
@@ -197,6 +207,8 @@ fn a_lost_container_rebuilds_on_reopen_and_a_reimport_restores_the_code_view() {
         json!([[kestrel, "RELATES_TO", heron]]),
         "{memory}"
     );
+    let edge = json!([[kestrel, "RELATES_TO", heron]]);
+    assert_eq!(memory["graph"], json!([edge, edge]), "{memory}");
     assert_eq!(
         memory["expand"][0],
         json!({
