@@ -12,8 +12,10 @@
 //! ```
 //!
 //! Mapping, fixed here (GRA-03): a node's local id is its `rid` (PC-1); it is present while
-//! its row exists and is not `purged`, whatever its lifecycle or workspace (read eligibility is
-//! the rows', not the graph's). A relation's id is its rank among the declared relations in
+//! its row is `active` or `archived`, whatever its workspace: the nodes the `nodes` view shows,
+//! so an edge is read exactly when the `edges` view shows it (both ends present). A tombstoned
+//! node leaves the graph as a purged one does (its edges go with it), and a reactivated one
+//! comes back with every edge its row holds. A relation's id is its rank among the declared relations in
 //! declaration order (`read::Rels`). An edge carries `Attr::weight = round(coalesce(
 //! confidence, 1.0) * 1e6)`, never negative (amendment 3.1), and `Attr::ts = created_at` as
 //! epoch milliseconds (RFC 3339); a value that maps to neither refuses the write by name.
@@ -58,6 +60,15 @@ const SEDIMENT: ExtentClass = ExtentClass::GraphLayer;
 /// The lifecycle of a purged node's ghost row: absent from the graph.
 const PURGED: &str = "purged";
 
+/// Whether a node row of `lifecycle` is present in the graph: the lifecycles the `nodes` and
+/// `edges` views show.
+fn visible(lifecycle: &str) -> bool {
+    matches!(lifecycle, "active" | "archived")
+}
+
+/// The SQL form of [`visible`] over a `main.node` row.
+const VISIBLE: &str = "lifecycle IN ('active', 'archived')";
+
 /// What the graph engine holds in memory per record a fold, a purge or a base build handles
 /// (a node's presence, an edge, a fact): its maps, section vectors and output buffer. Wave 3
 /// amendment 3.2 measured about 300 B per edge for a fold; a node or a fact is charged the same,
@@ -83,8 +94,8 @@ impl GraphClass {
     }
 
     /// Rebuild `main`'s graph from the rows (INV-4, KER-08), in one commit on the writer
-    /// connection `conn`: a base built from node truth (every row not `purged`, isolated ones
-    /// included) and every edge row of that snapshot replaces the graph's extents and pending
+    /// connection `conn`: a base built from node truth (every present row, isolated ones
+    /// included) and every edge row of that snapshot between present rows replaces the graph's extents and pending
     /// sediment. The build's working set is reserved on the maintenance budget before any row
     /// is read ([`ENGINE_BYTES_PER_RECORD`] per node and edge). An old extent whose bytes are still intact in the container retires (and is
     /// reclaimed later); one whose bytes are gone (a deleted `kaban.kbx`) loses its rows, so no
@@ -118,9 +129,11 @@ impl GraphClass {
         let rows = txn.conn();
         let records: i64 = rows
             .query_row(
-                "SELECT (SELECT count(*) FROM main.node WHERE lifecycle <> ?1)
-                          + (SELECT count(*) FROM main.edge)",
-                [PURGED],
+                &format!(
+                    "SELECT (SELECT count(*) FROM main.node WHERE {VISIBLE})
+                          + (SELECT count(*) FROM main.edge)"
+                ),
+                [],
                 |r| r.get(0),
             )
             .sql()?;
@@ -129,9 +142,11 @@ impl GraphClass {
         let mut records = Records::default();
         {
             let mut stmt = rows
-                .prepare("SELECT rid FROM main.node WHERE lifecycle <> ?1 ORDER BY rid")
+                .prepare(&format!(
+                    "SELECT rid FROM main.node WHERE {VISIBLE} ORDER BY rid"
+                ))
                 .sql()?;
-            let rids = stmt.query_map([PURGED], |r| r.get::<_, i64>(0)).sql()?;
+            let rids = stmt.query_map([], |r| r.get::<_, i64>(0)).sql()?;
             for rid in rids {
                 catalog.budget_window(BudgetWindow::GraphLoading, budget);
                 budget.check()?;
@@ -141,7 +156,11 @@ impl GraphClass {
                 });
             }
             let mut stmt = rows
-                .prepare("SELECT src, dst, rel, confidence, created_at FROM main.edge")
+                .prepare(&format!(
+                    "SELECT e.src, e.dst, e.rel, e.confidence, e.created_at FROM main.edge e
+                     WHERE e.src IN (SELECT rid FROM main.node WHERE {VISIBLE})
+                       AND e.dst IN (SELECT rid FROM main.node WHERE {VISIBLE})"
+                ))
                 .sql()?;
             let mut edges = stmt.query([]).sql()?;
             while let Some(r) = edges.next().sql()? {
@@ -177,27 +196,33 @@ impl IndexClass for GraphClass {
     }
 
     /// One sediment row of this commit's graph records, in capture order: a node that comes
-    /// into presence (inserted, not `purged`) is a node add, one that leaves it (deleted or
-    /// purged) a node removal; an inserted or updated edge is an edge add with its row's
-    /// attributes (an edge gone again by the end of the commit adds nothing), a deleted one an
-    /// edge removal. Losing an edge never removes a node. Nothing for a commit without any.
-    /// Every commit also drops this process's idle cached graphs ([`read::sweep`]).
+    /// into presence (inserted or reactivated, `active` or `archived`) is a node add, one that
+    /// leaves it (deleted, tombstoned or purged) a node removal; an inserted or updated edge is
+    /// an edge add with its row's attributes (an edge gone again by the end of the commit adds
+    /// nothing), a deleted one an edge removal. A node's removal takes its edges out of the
+    /// graph, so a reactivated node's rows add every edge it holds again. Losing an edge never
+    /// removes a node. Nothing for a commit without any. Every commit also drops this
+    /// process's idle cached graphs ([`read::sweep`]).
     fn stage(&self, txn: &mut Stage<'_>, changes: &BatchChanges) -> Result<()> {
         read::sweep();
         let mut records = Records::default();
+        let mut revived = Vec::new();
         for n in changes.nodes() {
-            let present = |i: &Option<NodeImage>| i.as_ref().is_some_and(|i| i.lifecycle != PURGED);
+            let present = |i: &Option<NodeImage>| i.as_ref().is_some_and(|i| visible(&i.lifecycle));
             let kind = match (present(&n.before), present(&n.after)) {
                 (false, true) => OpKind::Add,
                 (true, false) => OpKind::Remove,
                 _ => continue,
             };
+            if kind == OpKind::Add && n.before.is_some() {
+                revived.push(n.rid);
+            }
             records.nodes.push(NodeOp {
                 node: local_id(n.rid)?,
                 kind,
             });
         }
-        if !changes.edges().is_empty() {
+        if !changes.edges().is_empty() || !revived.is_empty() {
             let reader = txn.reader();
             let rels = {
                 let mut stmt = reader.prepare(read::REL_SQL)?;
@@ -229,6 +254,24 @@ impl IndexClass for GraphClass {
                     kind,
                     attr,
                 });
+            }
+            let mut held = reader.prepare(
+                "SELECT src, dst, rel, confidence, created_at FROM main.edge WHERE src = ?1 OR dst = ?1",
+            )?;
+            for rid in revived {
+                let edges: Vec<(i64, i64, String, Option<f64>, String)> = held
+                    .query_map([rid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?;
+                for (src, dst, rel, confidence, created_at) in edges {
+                    records.edges.push(EdgeOp {
+                        src: local_id(src)?,
+                        rel: rels.id(&rel)?,
+                        dst: local_id(dst)?,
+                        kind: OpKind::Add,
+                        attr: attr(confidence, &created_at)?,
+                    });
+                }
             }
         }
         if records.nodes.is_empty() && records.edges.is_empty() {

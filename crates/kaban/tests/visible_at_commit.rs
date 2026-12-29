@@ -81,6 +81,10 @@ fn read(reader: &mut McpClient, sql: &str, id: &str) -> Value {
 
 const NODE: &str = "SELECT n.id, n.label FROM nodes n WHERE n.id = ?1";
 const OUT_EDGES: &str = "SELECT e.src, e.rel, e.dst FROM edges e WHERE e.src = ?1";
+/// The edges `expand` meets one hop both ways at `main`: read from the graph index, not the
+/// edge rows `traverse` and `edges` read.
+const EXPANDED: &str =
+    "SELECT from_id, rel, id FROM expand(?1, 'RELATES_TO', 1, 10, 'both') WHERE kind = 'edge'";
 
 fn triple(from: &str, rel: &str, to: &str) -> (String, String, String) {
     (from.to_owned(), rel.to_owned(), to.to_owned())
@@ -137,6 +141,14 @@ fn api_put_link_and_delete_are_seen_by_a_long_lived_reader_at_return() {
     let (_, from_heron) = expand(&mut reader, &heron);
     assert_eq!(from_heron, [triple(&kestrel, "RELATES_TO", &heron)]);
     assert_eq!(
+        read(&mut reader, EXPANDED, &kestrel),
+        json!([[kestrel, "RELATES_TO", heron]])
+    );
+    assert_eq!(
+        read(&mut reader, EXPANDED, &heron),
+        json!([[kestrel, "RELATES_TO", heron]])
+    );
+    assert_eq!(
         read(&mut reader, OUT_EDGES, &kestrel),
         json!([[kestrel, "RELATES_TO", heron]])
     );
@@ -158,6 +170,7 @@ fn api_put_link_and_delete_are_seen_by_a_long_lived_reader_at_return() {
     assert!(edges.is_empty(), "{edges:?}");
     assert_eq!(read(&mut reader, NODE, &kestrel), json!([]));
     assert_eq!(read(&mut reader, OUT_EDGES, &kestrel), json!([]));
+    assert_eq!(read(&mut reader, EXPANDED, &heron), json!([]));
     assert!(reader.finish().status.success());
 }
 

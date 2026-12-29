@@ -11,8 +11,8 @@ mod common;
 
 use common::{Scratch, created, ctx, nid};
 use kaban_core::{
-    ForgetMode, InvalidTransition, Lifecycle, MemoryStore, NodeId, RecallQuery, SchemaStore,
-    TraverseQuery, TraverseResult,
+    ForgetMode, InvalidTransition, Lifecycle, MemoryStore, NodeId, QueryLimits, RecallQuery,
+    SchemaStore, SqlValue, Statement, TraverseQuery, TraverseResult, ViewName,
 };
 use kaban_storage_engine::SqliteStore;
 
@@ -358,6 +358,55 @@ fn traverse_does_not_expand_through_an_archived_or_tombstoned_bridge() {
         );
         assert!(t.edges.is_empty(), "{mode:?}: {:?}", t.edges);
     }
+}
+
+/// What `expand` at `main` reaches from `id` two hops both ways along the bridge's relation,
+/// read from the graph index: `(kind, from_id, id)` per row (`from_id` empty for a node).
+fn expanded(store: &SqliteStore, id: &str) -> Vec<(String, String, String)> {
+    let statement = Statement {
+        view: ViewName::Main,
+        sql: "SELECT kind, from_id, id FROM expand(?1, 'DERIVED_FROM', 2, 50, 'both')".into(),
+        params: vec![SqlValue::Text(id.to_owned())],
+    };
+    let text = |v: &SqlValue| match v {
+        SqlValue::Text(t) => t.clone(),
+        SqlValue::Null => String::new(),
+        other => panic!("{other:?}"),
+    };
+    let mut rows: Vec<_> = store
+        .query(&statement, &QueryLimits::default())
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (text(&r[0]), text(&r[1]), text(&r[2])))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// `expand` reads the graph index as the `edges` view reads the rows: a tombstoned `B` is
+/// neither reached nor crossed from either end, and no edge touching it is listed; an
+/// archived `B` stays reachable, as the views show it.
+#[test]
+fn expand_neither_reaches_nor_crosses_a_tombstoned_bridge() {
+    let s = Scratch::new("kaban-lifecycle", "expand-tombstoned");
+    let store = SqliteStore::open(&s.db(), &s.keys()).unwrap();
+    let (a, _, c) = bridge(&store, ForgetMode::Tombstone);
+    assert_eq!(expanded(&store, &a), []);
+    assert_eq!(expanded(&store, &c), []);
+
+    let s = Scratch::new("kaban-lifecycle", "expand-archived");
+    let store = SqliteStore::open(&s.db(), &s.keys()).unwrap();
+    let (a, b, c) = bridge(&store, ForgetMode::Archive);
+    let row = |kind: &str, from: &str, id: &str| (kind.to_owned(), from.to_owned(), id.to_owned());
+    let mut want = vec![
+        row("edge", &a, &b),
+        row("edge", &b, &c),
+        row("node", "", &b),
+        row("node", "", &c),
+    ];
+    want.sort();
+    assert_eq!(expanded(&store, &a), want);
 }
 
 /// R2-4 (core-spec §4, F6: traversal defaults to active nodes): an archived start id is as

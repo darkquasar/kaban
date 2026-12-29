@@ -8,8 +8,8 @@ mod common;
 
 use kaban_core::ActorId;
 use kaban_core::{
-    Actor, ChangeLogStore, EdgeDiff, IngestStore, MemoryStore, NewNode, NodeId, Op, StoreError,
-    StoreScope, WorkspaceId, WriteBatch, WriteCtx,
+    Actor, ChangeLogStore, EdgeDiff, IngestStore, MemoryStore, NewNode, NodeId, Op, QueryLimits,
+    SqlValue, Statement, StoreError, StoreScope, ViewName, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_storage_engine::SqliteStore;
 
@@ -1103,6 +1103,67 @@ fn reactivate_restores_an_ingest_owned_tombstoned_chunk() {
         .apply_batch(batch(vec![reactivate(&chunk)]), &ctx())
         .unwrap_err();
     assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+}
+
+/// The edges `expand` at `main` meets one hop both ways from `id` along `TAGGED`, read from
+/// the graph index: `[from_id, id]` per edge.
+fn expanded_edges(store: &SqliteStore, id: &NodeId) -> Vec<Vec<SqlValue>> {
+    let statement = Statement {
+        view: ViewName::Main,
+        sql: "SELECT from_id, id FROM expand(?1, 'TAGGED', 1, 10, 'both') WHERE kind = 'edge'"
+            .into(),
+        params: vec![SqlValue::Text(id.as_str().to_owned())],
+    };
+    store
+        .query(&statement, &QueryLimits::default())
+        .unwrap()
+        .rows
+}
+
+/// A tombstoned chunk leaves `expand` with its edge, and its reactivation brings the edge back:
+/// the graph index shows what the `edges` view shows at every step.
+#[test]
+fn a_reactivated_chunk_is_expanded_with_its_edges_again() {
+    let s = common::Scratch::new("kaban-batch", "reactivated-expand");
+    let store = SqliteStore::open(&s.db(), &s.keys()).unwrap();
+    let (chunk, tag) = (NodeId::new(), NodeId::new());
+    store
+        .apply_batch(
+            batch(vec![
+                upsert(&tag, "Tag", "shared"),
+                Op::UpsertNode {
+                    id: chunk.clone(),
+                    node: owned_node("Chunk", "c", kaban_core::INGEST_OWNER),
+                },
+                edge(&chunk, &tag, "TAGGED"),
+            ]),
+            &ctx(),
+        )
+        .unwrap();
+    let pair = vec![vec![
+        SqlValue::Text(chunk.as_str().to_owned()),
+        SqlValue::Text(tag.as_str().to_owned()),
+    ]];
+    assert_eq!(expanded_edges(&store, &tag), pair, "linked");
+    store
+        .apply_batch(
+            batch(vec![Op::Tombstone {
+                id: chunk.clone(),
+                reason: "gone".into(),
+            }]),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(
+        expanded_edges(&store, &tag),
+        Vec::<Vec<SqlValue>>::new(),
+        "tombstoned"
+    );
+    let report = store
+        .apply_batch(batch(vec![reactivate(&chunk)]), &ctx())
+        .unwrap();
+    assert_eq!(report.reactivated, 1, "{report:?}");
+    assert_eq!(expanded_edges(&store, &tag), pair, "reactivated");
 }
 
 /// RD2-5: every other `Tombstoned -> Active` attempt is refused with a fixed class (core F5):
