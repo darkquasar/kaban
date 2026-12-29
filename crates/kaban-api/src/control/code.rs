@@ -6,7 +6,7 @@ use crate::code::{
     CodeContextRequest, CodeContextResponse, CodeDefinitionRequest, CodeDefinitionResponse,
     CodeImplementersRequest, CodeIndexResponse, CodeListResponse, CodeMembersRequest,
     CodeNeighboursRequest, CodeNeighboursResponse, CodeReferencesRequest, CodeReferencesResponse,
-    CodeTestsForRequest, CodeTestsForResponse,
+    CodeTestsForRequest, CodeTestsForResponse, HistoryRequest, HistoryResponse,
 };
 use kaban_codegraph::SCIP_KIND_NAMES;
 
@@ -396,7 +396,29 @@ pub(super) const ROWS: &[ControlEntry] = &[
         "last_change.commit",
         SNAPSHOT_COMMIT,
     ),
+    // spec 11 T19 `intro` and `blame`: the selector's `label` on the way in, the snapshot
+    // enums on the way out (the commits stay content: a new `commit` row needs the RU3-8
+    // allowance)
+    entry(
+        "intro",
+        Direction::Request,
+        "target.label",
+        Shape::Enum(LABEL_VALUES),
+    ),
+    entry(
+        "blame",
+        Direction::Request,
+        "target.label",
+        Shape::Enum(LABEL_VALUES),
+    ),
+    HISTORY_SNAPSHOT_INTRO[1],
+    HISTORY_SNAPSHOT_INTRO[2],
+    HISTORY_SNAPSHOT_BLAME[1],
+    HISTORY_SNAPSHOT_BLAME[2],
 ];
+
+const HISTORY_SNAPSHOT_INTRO: [ControlEntry; 3] = snapshot_rows("intro");
+const HISTORY_SNAPSHOT_BLAME: [ControlEntry; 3] = snapshot_rows("blame");
 
 /// The code-graph tools' entries of [`super::tool_schemas`].
 pub(super) fn schemas() -> Vec<ToolSchemas> {
@@ -414,5 +436,8 @@ pub(super) fn schemas() -> Vec<ToolSchemas> {
         super::schemas::<Empty, CodeIndexResponse>("code_index"),
         // code graph CG9.1
         super::schemas::<CodeContextRequest, CodeContextResponse>("code_context"),
+        // spec 11 T19
+        super::schemas::<HistoryRequest, HistoryResponse>("intro"),
+        super::schemas::<HistoryRequest, HistoryResponse>("blame"),
     ]
 }

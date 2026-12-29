@@ -9,6 +9,278 @@ expression: tools
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": true,
+      "title": "Blame"
+    },
+    "description": "Why a symbol or line changed, from the indexed git history (kaban git-index): intro's commits (earliest first), each paired with the document chunks that mention the symbol and that a hunk of the same commit (distance 0) or of a parent or child commit (distance 1) touched, a commit's chunks by distance, then MENTIONS score descending, then id (mentions are ranked, not trusted); a commit no chunk explains is one row without a chunk; the target is exactly one of symbol, ref, {label, name} (several matches are ambiguous_symbol) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line, not the symbol defined there); code the indexing host cannot see answers no rows; a row is one commit and chunk pair (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
+    "inputSchema": {
+      "$defs": {
+        "SymbolSelector": {
+          "additionalProperties": false,
+          "description": "The target of a `code_*` tool (stage1-spec §6, G1-F12, RS-12): exactly one of `symbol`,\n`ref`, `{label, name}` (with an optional `path` keeping one file), `{path, line}` or `path`\n(where the tool allows it); anything else is `selector_invalid`. Name lookups are exact and\ncase-sensitive; a name matching several nodes is `ambiguous_symbol` with the candidates\n(Q-2), never a merged answer; a wrong label corrects to the one other kind of that name\n(`target_note.label_corrected`) or suggests `did_you_mean`; an external placeholder\n(a dependency's trait) answers by name whatever label it lacks (`target_note.external`).",
+          "properties": {
+            "label": {
+              "description": "A SCIP kind name or `File`, together with `name` (control: closed enum).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "A 0-based line in `path`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The exact display name, together with `label` (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "A repository-relative path: with `line` the nodes defined at that line, with `{label,\nname}` the file the named node must be defined in, alone the file node (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The exact row identity in this snapshot: `scip:<scip>`, `local:<path>:<scip>` or\n`file:<path>` (content; the discriminated parse runs after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "symbol": {
+              "description": "The normalised cross-commit SCIP key (content; grammar-checked after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "commit": {
+          "description": "Resolve the target at this commit's code view instead of the current head's (the\nhistory itself is every indexed commit's); as the other code tools' `commit` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`\nsays more existed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/SymbolSelector",
+          "description": "The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or\n{path, line}; {path, line} names the innermost symbols whose enclosing range holds the\n0-based line, not the symbol defined there. Nothing matching answers no rows (code the\nindexing host cannot see has no history); several matches are `ambiguous_symbol`."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "blame",
+    "outputSchema": {
+      "$defs": {
+        "HistoryChunk": {
+          "description": "The explaining chunk of a `blame` row.",
+          "properties": {
+            "distance": {
+              "description": "0: touched by the same commit; 1: by a parent or child commit.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "description": "The chunk's node id (read it with `explain`).",
+              "type": "string"
+            },
+            "score": {
+              "description": "The `MENTIONS` score (ranked, not trusted: GIT-05).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "distance",
+            "score"
+          ],
+          "type": "object"
+        },
+        "HistoryRow": {
+          "description": "One commit of an `intro` or `blame` answer.",
+          "properties": {
+            "chunk": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryChunk"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`blame` only: a document chunk that mentions the symbol and that a hunk of this commit\n(`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none."
+            },
+            "commit": {
+              "description": "The commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "committed_at": {
+              "description": "The committer time, seconds since the epoch.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "subject": {
+              "description": "The subject line (empty when the policy dropped it).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "committed_at",
+            "subject"
+          ],
+          "type": "object"
+        },
+        "SnapshotRefWire": {
+          "description": "The resolved snapshot every `code_*` response reports (stage1-spec G1-F8, §6\n`SnapshotRef`; cg-join-v1 §4): the wire form of [`kaban_codegraph::SnapshotRef`].",
+          "properties": {
+            "commit": {
+              "description": "The snapshot's commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "exact": {
+              "description": "Whether it is the snapshot of the current `HEAD` (else the nearest ancestor's).",
+              "type": "boolean"
+            },
+            "isolation": {
+              "description": "The isolation tier the indexer ran under: `namespaces | container | none`.",
+              "type": "string"
+            },
+            "policy": {
+              "description": "`current` when the snapshot was built under the live denylist policy, `off` when the\ncontent scan was disabled at index time (nothing was gated), else `stale`.",
+              "type": "string"
+            },
+            "schema_version": {
+              "description": "The snapshot's schema major.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commit",
+            "exact",
+            "schema_version",
+            "policy",
+            "isolation"
+          ],
+          "type": "object"
+        },
+        "TargetNote": {
+          "description": "How the name selector reached its node when not by an exact `(label, name)` match (Q-2,\nbacklog 21; R-3 consumer request 2): the one node of another label that carries the\nname (`label_corrected` names the label that answered), or the external placeholder matched\nby name (`external`). A response carries it only in those two cases.",
+          "properties": {
+            "external": {
+              "description": "The node is an external placeholder (defined outside the repository, label unknown).",
+              "type": "boolean"
+            },
+            "label_corrected": {
+              "description": "The label that answered when the request named another one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The node that answered (pass it back as `target.ref`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref",
+            "external"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "count": {
+          "description": "Rows returned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "results": {
+          "description": "`intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,\ncommits earliest first, a commit's chunks by distance, score descending, then id.",
+          "items": {
+            "$ref": "#/$defs/HistoryRow"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotRefWire",
+          "description": "The snapshot the target was resolved at."
+        },
+        "symbols": {
+          "description": "The refs of the symbols the target resolved to (none: no history).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetNote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the name selector did beyond an exact match (Q-2); absent when the target matched\nas asked."
+        },
+        "truncated": {
+          "description": "Rows beyond the limit existed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "snapshot",
+        "symbols",
+        "count",
+        "results",
+        "truncated"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
       "title": "Code context"
     },
     "description": "Everything about one node of the code-graph snapshot in one call: the target is exactly one of symbol, ref, {label, name}, {path, line} or path (several matches are ambiguous_symbol with the candidates, select by ref; {label, name} takes an optional path); the answer carries the definition card (signature, doc, snippet), up to 3 callers and 3 callees over REFERENCES edges (approximate: true until a call graph is derived), up to 3 TESTED_BY test links and last_change (the commit, author date and subject of the last commit touching the defining file; null when git is slow or the file is unknown, never an error); commit (optional) reads exactly that commit's snapshot instead of the current head's (commit_unknown when git cannot resolve it, commit_not_indexed when it has none).",
@@ -6648,6 +6920,278 @@ expression: tools
         "updated",
         "unchanged",
         "edges"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Intro"
+    },
+    "description": "The commits that introduced and changed a symbol, from the indexed git history (kaban git-index): every commit whose diff hunks touch the symbol, earliest first (the first is the first touch within the indexed history, not necessarily the symbol's birth); the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches are ambiguous_symbol with the candidates) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line); code the indexing host cannot see (cfg-gated or feature-gated code, nested crates) has no symbol and answers no rows; rows are {commit, committed_at, subject} (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
+    "inputSchema": {
+      "$defs": {
+        "SymbolSelector": {
+          "additionalProperties": false,
+          "description": "The target of a `code_*` tool (stage1-spec §6, G1-F12, RS-12): exactly one of `symbol`,\n`ref`, `{label, name}` (with an optional `path` keeping one file), `{path, line}` or `path`\n(where the tool allows it); anything else is `selector_invalid`. Name lookups are exact and\ncase-sensitive; a name matching several nodes is `ambiguous_symbol` with the candidates\n(Q-2), never a merged answer; a wrong label corrects to the one other kind of that name\n(`target_note.label_corrected`) or suggests `did_you_mean`; an external placeholder\n(a dependency's trait) answers by name whatever label it lacks (`target_note.external`).",
+          "properties": {
+            "label": {
+              "description": "A SCIP kind name or `File`, together with `name` (control: closed enum).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "A 0-based line in `path`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The exact display name, together with `label` (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "A repository-relative path: with `line` the nodes defined at that line, with `{label,\nname}` the file the named node must be defined in, alone the file node (content).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The exact row identity in this snapshot: `scip:<scip>`, `local:<path>:<scip>` or\n`file:<path>` (content; the discriminated parse runs after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "symbol": {
+              "description": "The normalised cross-commit SCIP key (content; grammar-checked after the scan).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "commit": {
+          "description": "Resolve the target at this commit's code view instead of the current head's (the\nhistory itself is every indexed commit's); as the other code tools' `commit` (content).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`\nsays more existed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/SymbolSelector",
+          "description": "The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or\n{path, line}; {path, line} names the innermost symbols whose enclosing range holds the\n0-based line, not the symbol defined there. Nothing matching answers no rows (code the\nindexing host cannot see has no history); several matches are `ambiguous_symbol`."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "intro",
+    "outputSchema": {
+      "$defs": {
+        "HistoryChunk": {
+          "description": "The explaining chunk of a `blame` row.",
+          "properties": {
+            "distance": {
+              "description": "0: touched by the same commit; 1: by a parent or child commit.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "description": "The chunk's node id (read it with `explain`).",
+              "type": "string"
+            },
+            "score": {
+              "description": "The `MENTIONS` score (ranked, not trusted: GIT-05).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "distance",
+            "score"
+          ],
+          "type": "object"
+        },
+        "HistoryRow": {
+          "description": "One commit of an `intro` or `blame` answer.",
+          "properties": {
+            "chunk": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HistoryChunk"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`blame` only: a document chunk that mentions the symbol and that a hunk of this commit\n(`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none."
+            },
+            "commit": {
+              "description": "The commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "committed_at": {
+              "description": "The committer time, seconds since the epoch.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "subject": {
+              "description": "The subject line (empty when the policy dropped it).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "committed_at",
+            "subject"
+          ],
+          "type": "object"
+        },
+        "SnapshotRefWire": {
+          "description": "The resolved snapshot every `code_*` response reports (stage1-spec G1-F8, §6\n`SnapshotRef`; cg-join-v1 §4): the wire form of [`kaban_codegraph::SnapshotRef`].",
+          "properties": {
+            "commit": {
+              "description": "The snapshot's commit, 40 lowercase hex.",
+              "type": "string"
+            },
+            "exact": {
+              "description": "Whether it is the snapshot of the current `HEAD` (else the nearest ancestor's).",
+              "type": "boolean"
+            },
+            "isolation": {
+              "description": "The isolation tier the indexer ran under: `namespaces | container | none`.",
+              "type": "string"
+            },
+            "policy": {
+              "description": "`current` when the snapshot was built under the live denylist policy, `off` when the\ncontent scan was disabled at index time (nothing was gated), else `stale`.",
+              "type": "string"
+            },
+            "schema_version": {
+              "description": "The snapshot's schema major.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "commit",
+            "exact",
+            "schema_version",
+            "policy",
+            "isolation"
+          ],
+          "type": "object"
+        },
+        "TargetNote": {
+          "description": "How the name selector reached its node when not by an exact `(label, name)` match (Q-2,\nbacklog 21; R-3 consumer request 2): the one node of another label that carries the\nname (`label_corrected` names the label that answered), or the external placeholder matched\nby name (`external`). A response carries it only in those two cases.",
+          "properties": {
+            "external": {
+              "description": "The node is an external placeholder (defined outside the repository, label unknown).",
+              "type": "boolean"
+            },
+            "label_corrected": {
+              "description": "The label that answered when the request named another one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ref": {
+              "description": "The node that answered (pass it back as `target.ref`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ref",
+            "external"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "count": {
+          "description": "Rows returned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "results": {
+          "description": "`intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,\ncommits earliest first, a commit's chunks by distance, score descending, then id.",
+          "items": {
+            "$ref": "#/$defs/HistoryRow"
+          },
+          "type": "array"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/SnapshotRefWire",
+          "description": "The snapshot the target was resolved at."
+        },
+        "symbols": {
+          "description": "The refs of the symbols the target resolved to (none: no history).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_note": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetNote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the name selector did beyond an exact match (Q-2); absent when the target matched\nas asked."
+        },
+        "truncated": {
+          "description": "Rows beyond the limit existed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "snapshot",
+        "symbols",
+        "count",
+        "results",
+        "truncated"
       ],
       "type": "object"
     }

@@ -223,9 +223,11 @@ impl KabanApi {
             };
             match SqliteCodeReader::at(Arc::clone(&self.store), ViewName::Code(sha)) {
                 Ok(reader) => {
+                    let reader = Arc::new(reader);
                     return Ok(Resolved {
                         r#ref: reader.snapshot_ref(i == 0),
-                        snapshot: Arc::new(reader),
+                        snapshot: reader.clone(),
+                        reader,
                     });
                 }
                 Err(ReadError::Unavailable) => {}
@@ -271,10 +273,14 @@ impl KabanApi {
         self.check_code_binding(root, CodeError::CommitNotIndexed)?;
         let sha = CommitSha::parse(&sha).ok_or(CodeError::CommitUnknown)?;
         match SqliteCodeReader::at(Arc::clone(&self.store), ViewName::Code(sha)) {
-            Ok(reader) => Ok(Resolved {
-                r#ref: reader.snapshot_ref(true),
-                snapshot: Arc::new(reader),
-            }),
+            Ok(reader) => {
+                let reader = Arc::new(reader);
+                Ok(Resolved {
+                    r#ref: reader.snapshot_ref(true),
+                    snapshot: reader.clone(),
+                    reader,
+                })
+            }
             Err(ReadError::Unavailable) => Err(CodeError::CommitNotIndexed),
             Err(ReadError::TooNew) => Err(CodeError::SnapshotTooNew),
             Err(e) => Err(e.into()),

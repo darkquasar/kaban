@@ -9,7 +9,8 @@ use kaban_api::{
     ApiError, CodeContextRequest, CodeContextResponse, CodeDefinitionRequest,
     CodeDefinitionResponse, CodeError, CodeImplementersRequest, CodeListResponse,
     CodeMembersRequest, CodeNeighboursRequest, CodeNeighboursResponse, CodeReferencesRequest,
-    CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse,
+    CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse, HistoryRequest,
+    HistoryResponse,
 };
 use std::time::Instant;
 
@@ -190,5 +191,35 @@ impl KabanServer {
     async fn code_context(&self, Parameters(p): Parameters<CodeContextRequest>) -> CallToolResult {
         self.tool_call("code_context", move |api| api.code_context(p))
             .await
+    }
+
+    #[tool(
+        description = "The commits that introduced and changed a symbol, from the indexed git history (kaban git-index): every commit whose diff hunks touch the symbol, earliest first (the first is the first touch within the indexed history, not necessarily the symbol's birth); the target is exactly one of symbol, ref, {label, name} (exact, case-sensitive; add path to keep one file; several matches are ambiguous_symbol with the candidates) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line); code the indexing host cannot see (cfg-gated or feature-gated code, nested crates) has no symbol and answers no rows; rows are {commit, committed_at, subject} (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
+        output_schema = output_schema::<HistoryResponse>(),
+        annotations(
+            title = "Intro",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn intro(&self, Parameters(p): Parameters<HistoryRequest>) -> CallToolResult {
+        self.tool_call("intro", move |api| api.intro(p)).await
+    }
+
+    #[tool(
+        description = "Why a symbol or line changed, from the indexed git history (kaban git-index): intro's commits (earliest first), each paired with the document chunks that mention the symbol and that a hunk of the same commit (distance 0) or of a parent or child commit (distance 1) touched, a commit's chunks by distance, then MENTIONS score descending, then id (mentions are ranked, not trusted); a commit no chunk explains is one row without a chunk; the target is exactly one of symbol, ref, {label, name} (several matches are ambiguous_symbol) or {path, line} (the innermost symbols whose enclosing range holds the 0-based line, not the symbol defined there); code the indexing host cannot see answers no rows; a row is one commit and chunk pair (default 50, max 1500, above it refused naming limit, truncated flag); commit (optional) resolves the target at that commit's snapshot instead of the current head's.",
+        output_schema = output_schema::<HistoryResponse>(),
+        annotations(
+            title = "Blame",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn blame(&self, Parameters(p): Parameters<HistoryRequest>) -> CallToolResult {
+        self.tool_call("blame", move |api| api.blame(p)).await
     }
 }

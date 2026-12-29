@@ -32,8 +32,9 @@ pub use code::{
     CodeError, CodeImplementersRequest, CodeIndexResponse, CodeListResponse, CodeMembersRequest,
     CodeNeighboursRequest, CodeNeighboursResponse, CodeNode, CodeRange, CodeReferencesRequest,
     CodeReferencesResponse, CodeTestsForRequest, CodeTestsForResponse, CoverageIndex,
-    CoverageSummary, CrateCoverage, Edge, Hint, LastChange, ReferenceGroup, ReferenceSite,
-    SnapshotRefWire, SymbolCandidate, SymbolSelector, TargetNote, TestLink, TestTier,
+    CoverageSummary, CrateCoverage, Edge, Hint, HistoryChunk, HistoryRequest, HistoryResponse,
+    HistoryRow, LastChange, ReferenceGroup, ReferenceSite, SnapshotRefWire, SymbolCandidate,
+    SymbolSelector, TargetNote, TestLink, TestTier,
 };
 pub use coderef::coderefs_from_serena;
 pub use enrich::{EnrichBudget, Enricher, Enrichment, FollowUp, FollowUpTool, NoopEnricher};

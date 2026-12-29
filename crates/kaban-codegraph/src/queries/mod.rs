@@ -110,6 +110,7 @@ macro_rules! label_fact {
 }
 
 pub mod edges;
+pub mod history;
 pub mod neighbours;
 pub mod nodes;
 pub mod references;
@@ -249,6 +250,16 @@ impl SqliteCodeReader {
     /// One statement at the view, at most [`PAGE_ROWS`] rows, under what is left of the
     /// request's deadline and memory allowance (none left: the store's own budget refusal).
     fn run(&self, sql: &str, params: Vec<SqlValue>) -> Result<RowSet, ReadError> {
+        self.run_at(&self.view, sql, params)
+    }
+
+    /// [`Self::run`] at `view` (`main` for the history statements): the same request.
+    fn run_at(
+        &self,
+        view: &ViewName,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<RowSet, ReadError> {
         let limits = QueryLimits {
             rows: PAGE_ROWS,
             time: self.deadline.saturating_duration_since(Instant::now()),
@@ -257,7 +268,7 @@ impl SqliteCodeReader {
                 .saturating_sub(self.retained.load(Ordering::Relaxed)),
             ..QueryLimits::default()
         };
-        query(self.store.as_ref(), sql, params, self.view.clone(), limits)
+        query(self.store.as_ref(), sql, params, view.clone(), limits)
     }
 
     /// Whether the request's deadline is still ahead, for Rust-side work after its statements:
@@ -294,6 +305,17 @@ impl SqliteCodeReader {
         args: &[SqlValue],
         read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
     ) -> Result<(Vec<T>, bool), ReadError> {
+        self.page_at(&self.view, sql, args, read)
+    }
+
+    /// [`Self::page`] at `view`: the pages are charged and checked as the request's own.
+    fn page_at<T>(
+        &self,
+        view: &ViewName,
+        sql: &str,
+        args: &[SqlValue],
+        read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
+    ) -> Result<(Vec<T>, bool), ReadError> {
         let mut out = Vec::new();
         let mut pages = 0_usize;
         loop {
@@ -301,7 +323,7 @@ impl SqliteCodeReader {
             let offset = i64::try_from(out.len()).unwrap_or(i64::MAX);
             let mut params = vec![SqlValue::Integer(offset)];
             params.extend_from_slice(args);
-            let page = self.run(sql, params)?;
+            let page = self.run_at(view, sql, params)?;
             let last = !page.truncated || page.rows.len() < PAGE_ROWS as usize;
             let bytes: usize = page.rows.iter().flatten().map(cell_bytes).sum();
             self.retained

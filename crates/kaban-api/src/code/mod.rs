@@ -34,6 +34,7 @@ mod context;
 mod coverage;
 mod definition;
 mod head;
+mod history;
 mod implementers;
 mod index;
 mod members;
@@ -620,6 +621,70 @@ pub struct CodeContextResponse {
     pub last_change: Option<LastChange>,
     /// Suggested next calls (none are synthesised in 3.0.0, OWN-68 SC-09).
     pub follow_ups: Vec<FollowUp>,
+}
+
+/// `intro` and `blame` input (spec 11 T19, GIT-02): the symbol whose history is wanted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryRequest {
+    /// The symbol: exactly one of symbol, ref, {label, name} (with an optional path) or
+    /// {path, line}; {path, line} names the innermost symbols whose enclosing range holds the
+    /// 0-based line, not the symbol defined there. Nothing matching answers no rows (code the
+    /// indexing host cannot see has no history); several matches are `ambiguous_symbol`.
+    pub target: SymbolSelector,
+    /// Max rows (default 50, max 1500; above it is refused naming `limit`); `truncated: true`
+    /// says more existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Resolve the target at this commit's code view instead of the current head's (the
+    /// history itself is every indexed commit's); as the other code tools' `commit` (content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// One commit of an `intro` or `blame` answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryRow {
+    /// The commit, 40 lowercase hex.
+    pub commit: String,
+    /// The committer time, seconds since the epoch.
+    pub committed_at: i64,
+    /// The subject line (empty when the policy dropped it).
+    pub subject: String,
+    /// `blame` only: a document chunk that mentions the symbol and that a hunk of this commit
+    /// (`distance` 0) or of a parent or child commit (`distance` 1) touched; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<HistoryChunk>,
+}
+
+/// The explaining chunk of a `blame` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryChunk {
+    /// The chunk's node id (read it with `explain`).
+    pub id: String,
+    /// 0: touched by the same commit; 1: by a parent or child commit.
+    pub distance: u8,
+    /// The `MENTIONS` score (ranked, not trusted: GIT-05).
+    pub score: Option<f64>,
+}
+
+/// `intro` and `blame` result.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryResponse {
+    /// The snapshot the target was resolved at.
+    pub snapshot: SnapshotRefWire,
+    /// What the name selector did beyond an exact match (Q-2); absent when the target matched
+    /// as asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_note: Option<TargetNote>,
+    /// The refs of the symbols the target resolved to (none: no history).
+    pub symbols: Vec<String>,
+    /// Rows returned.
+    pub count: usize,
+    /// `intro`: one row per commit, earliest first. `blame`: one row per commit and chunk,
+    /// commits earliest first, a commit's chunks by distance, score descending, then id.
+    pub results: Vec<HistoryRow>,
+    /// Rows beyond the limit existed.
+    pub truncated: bool,
 }
 
 /// The `ranking` value when the complete candidate set was ordered before the cut.

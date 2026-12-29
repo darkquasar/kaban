@@ -211,6 +211,8 @@ graph is derived), linked tests and the file's last change. Each call reads the
 imported code view in the project database directly; there is no snapshot to open
 or warm up.
 
+`intro` and `blame` read the history `kaban git-index <REV_RANGE>` stored: the commits whose hunks touch a symbol (`{path, line}` names the innermost symbol whose enclosing range holds the line), `blame` pairing each with the document chunks that explain it; code the indexing host cannot see (cfg-gated or feature-gated code, nested crates) has no symbol, so it answers no rows.
+
 ## Check which snapshot answered
 
 Every answer carries `snapshot`: the `commit`, `exact`, `policy`, `isolation` and

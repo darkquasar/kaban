@@ -451,6 +451,9 @@ pub struct HeadInput {
 pub struct Resolved {
     /// The resolved code graph.
     pub snapshot: Arc<dyn CodeGraphReader + Send + Sync>,
+    /// The same reader, concrete: a request's history reads at `main` run under its deadline,
+    /// memory allowance and change-head check (spec 11 T19).
+    pub reader: Arc<crate::SqliteCodeReader>,
     /// The resolved commit and the `meta` fields the responses project.
     pub r#ref: SnapshotRef,
 }
