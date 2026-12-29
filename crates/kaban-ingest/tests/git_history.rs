@@ -159,6 +159,17 @@ fn try_index(
     repo_id: &str,
     range: &str,
 ) -> Result<HistoryReport, IngestError> {
+    index_in(store, repo, repo_id, range, &ctx())
+}
+
+/// [`try_index`] writing under `ctx`.
+fn index_in(
+    store: &Arc<SqliteStore>,
+    repo: &Path,
+    repo_id: &str,
+    range: &str,
+    ctx: &WriteCtx,
+) -> Result<HistoryReport, IngestError> {
     let git = git();
     let admit = move || Some(Exec::Path(git.clone()));
     let repo = HistoryRepo {
@@ -171,7 +182,7 @@ fn try_index(
     };
     let signer = store.signer();
     let store: Arc<dyn GraphStore> = store.clone();
-    index_history(&store, &policy(), signer.as_ref(), &repo, range, &ctx())
+    index_history(&store, &policy(), signer.as_ref(), &repo, range, ctx)
 }
 
 /// `git <args>` in `repo` with the fixture's identity and no user or system configuration.
@@ -778,6 +789,62 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
     let report = rig.store.apply_batch(late, &ctx()).unwrap();
     assert_eq!(report.stale_source, 1, "{report:?}");
     assert!(rig.store.get(&version, true).unwrap().is_none());
+    // the last upsert of a version decides its path (review CF-Md4)
+    let (commit, version) = (NodeId::new(), NodeId::new());
+    let document = |path: &str| Op::UpsertNode {
+        id: version.clone(),
+        node: NewNode {
+            kind: "Document".into(),
+            text: path.into(),
+            props: Some(serde_json::json!({ "path": path })),
+            ..NewNode::default()
+        },
+    };
+    let commit_node = |id: &NodeId| Op::UpsertNode {
+        id: id.clone(),
+        node: NewNode {
+            kind: "git:Commit".into(),
+            text: "late".into(),
+            ..NewNode::default()
+        },
+    };
+    let renamed = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            commit_node(&commit),
+            document("docs/other.md"),
+            document("docs/notes.md"),
+            Op::UpsertEdge {
+                src: commit,
+                dst: version.clone(),
+                rel: "git:CHANGES".into(),
+                props: Some(serde_json::json!({"producer": "git_history"})),
+            },
+        ],
+    );
+    let last_path = rig.store.apply_batch(renamed, &ctx()).unwrap().stale_source;
+    // an authored CHANGES is no history version: not refused (review CF-Md3)
+    let commit = NodeId::new();
+    let authored = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            commit_node(&commit),
+            document("docs/notes.md"),
+            Op::UpsertEdge {
+                src: commit,
+                dst: version.clone(),
+                rel: "git:CHANGES".into(),
+                props: None,
+            },
+        ],
+    );
+    let authored = rig.store.apply_batch(authored, &ctx()).unwrap().stale_source;
+    assert_eq!(
+        (last_path, authored),
+        (1, 0),
+        "(refused for its last path, refused as authored)"
+    );
+    assert!(rig.store.get(&version, false).unwrap().is_some());
     assert_eq!(
         other_row(),
         other_before,
@@ -827,6 +894,203 @@ fn a_history_only_forget_returns_a_forgotten_document_and_repeats() {
         (again.document_id, again.tombstoned),
         (root.to_string(), 0),
         "a repeat forgets nothing new"
+    );
+}
+
+/// A path forgotten while only its live Document was stored stays forgotten for history after
+/// the file is ingested again (review CF-M1): the live Document comes back, and a first history
+/// run writes no version of the path.
+#[test]
+fn a_live_reingest_after_a_forget_lets_no_history_version_back() {
+    let rig = common::real::rig_on_disk("kaban-git-history", "reingest", Policy::empty());
+    let (repo, _) = fixture(&rig.root);
+    let mut cfg = WalkConfig::new(repo.clone());
+    cfg.roots = vec![repo.join("docs")];
+    rig.run_with(&cfg);
+    kaban_ingest::forget_document(
+        rig.store.as_ref(),
+        &Policy::empty(),
+        &ctx(),
+        "docs/notes.md",
+    )
+    .unwrap();
+    // a changed file, named back in: the live Document is written again without its mark
+    std::fs::write(repo.join("docs/notes.md"), "# Notes\n\nwritten again\n").unwrap();
+    cfg.include_forgotten = true;
+    rig.run_with(&cfg);
+    let live = document_id(&SourceId::new(
+        &WorkspaceId::default(),
+        &gate_path(&Policy::empty(), "docs/notes.md").unwrap(),
+    ));
+    let back = rig.store.get(&live, false).unwrap();
+    assert!(
+        back.is_some_and(|n| n.lifecycle == Lifecycle::Active),
+        "the live document is ingested again"
+    );
+
+    let report = index(&rig.store, &repo, "HEAD");
+
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(
+        ids(&rig.store, "SELECT DISTINCT dst FROM \"git:CHANGES\""),
+        Vec::<String>::new(),
+        "no history version of the forgotten path"
+    );
+}
+
+/// A forget built from a Document read before a re-ingest changed it writes nothing (review
+/// R-M2): the store refuses it as stale in its transaction, the live Document stays active and
+/// unmarked, and `forget_document` reads it again and forgets the current version.
+#[test]
+fn a_forget_of_a_document_changed_since_it_was_read_is_refused_and_retried() {
+    let rig = common::real::rig_on_disk("kaban-git-history", "stale-forget", Policy::empty());
+    let (repo, _) = fixture(&rig.root);
+    let mut cfg = WalkConfig::new(repo.clone());
+    cfg.roots = vec![repo.join("docs")];
+    rig.run_with(&cfg);
+    let live = document_id(&SourceId::new(
+        &WorkspaceId::default(),
+        &gate_path(&Policy::empty(), "docs/notes.md").unwrap(),
+    ));
+    let read = rig.store.get(&live, false).unwrap().unwrap();
+    let stale = kaban_ingest::forget_document_batch(
+        &kaban_ingest::ExistingDocument::from_node(&read),
+        &read,
+        &WorkspaceId::default(),
+    );
+    std::fs::write(repo.join("docs/notes.md"), "# Notes\n\nchanged meanwhile\n").unwrap();
+    rig.run_with(&cfg);
+
+    let (report, _) = rig.store.forget_path(stale, "docs/notes.md", &ctx()).unwrap();
+
+    let now = rig.store.get(&live, false).unwrap();
+    assert_eq!(
+        (
+            report.stale_source,
+            now.as_ref().map(|n| n.lifecycle),
+            now.as_ref().map(|n| n.props.get("forgotten").is_some()),
+        ),
+        (1, Some(Lifecycle::Active), Some(false)),
+        "(stale, live lifecycle, marked)"
+    );
+    kaban_ingest::forget_document(rig.store.as_ref(), &Policy::empty(), &ctx(), "docs/notes.md")
+        .unwrap();
+    assert!(rig.store.get(&live, false).unwrap().is_none());
+}
+
+/// Path membership outlives the edges (review R-M1): with a history Section purged in one
+/// repository and every commit of another repository's version purged, that version is not
+/// listed as a live document, and forgetting the path leaves no chunk of it readable.
+#[test]
+fn a_purged_section_or_commit_neither_hides_a_version_from_forget_nor_lists_it_live() {
+    let s = Scratch::new("kaban-git-history", "forget-purged");
+    let (repo, _) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    index(&store, &repo, "HEAD");
+    let first = ids(&store, "SELECT DISTINCT dst FROM \"git:CHANGES\"");
+    try_index(&store, &repo, "second-repo", "HEAD").unwrap();
+    let both = ids(&store, "SELECT DISTINCT dst FROM \"git:CHANGES\"");
+    let second: Vec<_> = both.iter().filter(|d| !first.contains(d)).collect();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    let purge = |id: &str| {
+        let id = NodeId::parse(id).unwrap();
+        store.forget(&id, ForgetMode::Purge, &ctx()).unwrap();
+    };
+    purge(&parts(&store, &first[0])[0]);
+    let commits = ids(
+        &store,
+        &format!(
+            "SELECT src FROM \"git:CHANGES\" WHERE dst = '{}'",
+            second[0]
+        ),
+    );
+    commits.iter().for_each(|c| purge(c));
+    let ws = WorkspaceId::default();
+    let listed = store
+        .list_nodes("Document", ws.as_str(), 0, 500)
+        .unwrap()
+        .iter()
+        .any(|d| d.id == *second[0]);
+
+    kaban_ingest::forget_document(store.as_ref(), &Policy::empty(), &ctx(), "docs/notes.md")
+        .unwrap();
+
+    let chunks = store
+        .list_nodes("Chunk", ws.as_str(), 0, 500)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.props["path"] == "docs/notes.md")
+        .count();
+    assert_eq!(
+        (listed, chunks),
+        (false, 0),
+        "(a version no commit changes listed live, chunks of the path readable after the forget)"
+    );
+}
+
+/// A history Document is no pending structured-ingest job (review R-M3): its path need not be
+/// in the checkout, so it would fail every claim it led.
+#[test]
+fn history_documents_are_no_pending_jobs() {
+    let s = Scratch::new("kaban-git-history", "pending");
+    let (repo, _) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    index(&store, &repo, "HEAD");
+
+    let pending = store
+        .jobs_pending(&WorkspaceId::default(), "script", None, 10)
+        .unwrap();
+
+    assert_eq!(pending.len(), 0, "{pending:?}");
+}
+
+/// A code view imported by another workspace is no view (review R-M6): every commit is
+/// indexed without symbol `TOUCHES` or `MENTIONS`, and the range is not aborted.
+#[test]
+fn a_view_imported_by_another_workspace_is_no_view() {
+    let s = Scratch::new("kaban-git-history", "foreign-workspace");
+    let (repo, shas) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    import_view(&store, &shas[0], 0, 6);
+    import_view(&store, &shas[1], 0, 6);
+    import_view(&store, &shas[2], 1, 5);
+    let other = WriteCtx::new(WorkspaceId::new("other"), Actor::Agent);
+
+    let report = index_in(&store, &repo, REPO, "HEAD", &other).unwrap();
+
+    assert_eq!(report.without_view, shas, "counted, every commit");
+    assert_eq!(report.commits, shas);
+}
+
+/// An archived or purged history Document of the repository gets no chunk of a later version,
+/// and a rerun over it does not abort the range (review CF-M2).
+#[test]
+fn an_archived_or_purged_history_document_takes_no_version_and_the_range_goes_on() {
+    let s = Scratch::new("kaban-git-history", "archived-version");
+    let (repo, shas) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    index(&store, &repo, &shas[1]);
+    let root = ids(&store, "SELECT DISTINCT dst FROM \"git:CHANGES\"");
+    let root = NodeId::parse(&root[0]).unwrap();
+    let chunks = || {
+        let ws = WorkspaceId::default();
+        let rows = store.list_nodes("Chunk", ws.as_str(), 0, 500).unwrap();
+        rows.iter()
+            .filter(|c| c.props["path"] == "docs/notes.md")
+            .count()
+    };
+    let before = chunks();
+    store.forget(&root, ForgetMode::Archive, &ctx()).unwrap();
+
+    let report = index(&store, &repo, "HEAD");
+
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(chunks(), before, "no chunk added under the archived document");
+    store.forget(&root, ForgetMode::Purge, &ctx()).unwrap();
+    let rerun = try_index(&store, &repo, REPO, "HEAD");
+    assert!(
+        rerun.as_ref().is_ok_and(|r| r.failed.is_empty()),
+        "a purged document aborts nothing: {rerun:?}"
     );
 }
 
