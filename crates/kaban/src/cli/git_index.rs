@@ -7,7 +7,8 @@
 //! ```text
 //!   identity_cli::resolve(repo) => repo_id_gated(policy, key, common dir)
 //!   workspace: --workspace, else the repository root's name (kaban-index's rule)
-//!   index_history(store, policy, {root, repo_id, admit: trusted_git, Refuse, code_bound}, range)
+//!   index_history(store, policy, signer, {root, repo_id, admit: trusted_git, Refuse,
+//!                 code_bound}, range, ctx)
 //!     => apply_batch per commit  =>  report on stdout (exit 1 when a commit failed)
 //! ```
 

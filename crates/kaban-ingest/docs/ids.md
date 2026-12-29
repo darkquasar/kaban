@@ -52,6 +52,7 @@ store's ordering for documents is path order (N4, N5), never id order.
 | Function | Purpose tag | Fields (in order) | Notes |
 |---|---|---|---|
 | `SourceId::new(workspace, gated_path)` | `source` | workspace id, relative path | blake3 hex (not a `NodeId`); only constructible from a `GatedPath` |
+| `history_source_id(workspace, repo, gated_path)` | `history-source` | workspace id, repository id, relative path | blake3 hex (not a `NodeId`); the one source of every git history version of a path (spec 11 T19), never a live document's |
 | `document_id(source)` | `document` | source id hex | the current `Document` node; stable across edits |
 | `document_version_id(source, content_hash)` | `document-version` | source id hex, content hash hex | `--history` snapshot; never equals `document_id` |
 | `section_id(source, heading_path, ordinal, pipeline_version)` | `section` | source id hex, path count, path elements, ordinal `u32` LE, pipeline version `u32` LE | ordinal = position among sections with the same heading path |

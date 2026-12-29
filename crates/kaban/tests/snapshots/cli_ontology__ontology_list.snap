@@ -29,6 +29,14 @@ expression: list
       "version": 1
     },
     {
+      "builtin": true,
+      "hash": "[hash]",
+      "kinds": 2,
+      "ns": "git",
+      "rels": 4,
+      "version": 1
+    },
+    {
       "builtin": false,
       "hash": "[hash]",
       "kinds": 1,
