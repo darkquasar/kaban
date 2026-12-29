@@ -71,17 +71,22 @@ pub enum IdentityCliError {
     GitUntrusted,
 }
 
-/// The class of a failed strict query: a refusal before the spawn keeps its cause, output that
-/// is not text (or past the cap) is malformed, every other failure (a non-zero exit, the
-/// deadline) means not a repository or no `HEAD`.
+/// The class of a failed strict query: a refusal before the spawn keeps its cause, every other
+/// failure (a non-zero exit, the deadline, the output cap, an unreaped status) means not a
+/// repository or no `HEAD` (`trust_refused` on the CLI, `not_a_repository` in doctor). Output
+/// that is not text is [`IdentityCliError::GitOutput`], decided by [`text`].
 impl From<GitError> for IdentityCliError {
     fn from(e: GitError) -> Self {
         match e {
             GitError::Spawn(cause) => Self::Git(cause),
-            GitError::Output => Self::GitOutput,
-            GitError::Timeout(_) | GitError::Status(_) => Self::NotARepository,
+            GitError::Timeout(_) | GitError::Status(_) | GitError::Output => Self::NotARepository,
         }
     }
+}
+
+/// A strict query's stdout as text: [`IdentityCliError::GitOutput`] when it is not UTF-8.
+fn text(stdout: Vec<u8>) -> Result<String, IdentityCliError> {
+    String::from_utf8(stdout).map_err(|_| IdentityCliError::GitOutput)
 }
 
 /// The cause of a git refusal in plain words: the inherited descriptor is this process's
@@ -178,19 +183,19 @@ pub fn resolve_with(
 ) -> Result<Resolved, IdentityCliError> {
     let canonical_repo = std::fs::canonicalize(repo).map_err(IdentityError::from)?;
     let repo_handle = identity::walk(&canonical_repo)?;
-    let common_out = git_runner::query(
+    let common_out = text(git_runner::query(
         trusted_git()?,
         inherited_fds,
         &canonical_repo,
         &["rev-parse", "--git-common-dir"],
-    )?;
+    )?)?;
     let (handle, canonical_common) = identity::resolve_common_dir(&canonical_repo, &common_out)?;
-    let roots_out = git_runner::query(
+    let roots_out = text(git_runner::query(
         trusted_git()?,
         inherited_fds,
         &canonical_repo,
         &["rev-list", "--max-parents=0", "HEAD"],
-    )?;
+    )?)?;
     let root_commits = identity::root_commits(&roots_out)?;
     identity::worktree_reciprocal(&canonical_repo, &handle)?;
     let fs = identity::fs_identity(&handle)?;

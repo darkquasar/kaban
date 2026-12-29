@@ -182,8 +182,8 @@ mod imp {
         Ok(ExitCode::SUCCESS)
     }
 
-    /// The child processes of one run: `git` through the git runner and `kaban-index` under the
-    /// run's `KABAN_HOME`.
+    /// The child processes of one run: `git` through the git runner's bench form (launcher
+    /// descriptors closed, local transport only) and `kaban-index` under the run's `KABAN_HOME`.
     struct Children<'a> {
         git: GitRunner,
         tool: &'a Path,
@@ -302,9 +302,9 @@ mod imp {
         let checkout = children.checkout.to_string_lossy();
         children
             .git
-            .run(dir, &["clone", "-q", "--", &repo, &checkout])?;
+            .bench(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let n = args.commits.to_string();
-        let listed = children.git.run(
+        let listed = children.git.bench(
             &children.checkout,
             &["rev-list", "--first-parent", "--max-count", &n, "HEAD"],
         )?;
@@ -328,7 +328,7 @@ mod imp {
         let alone = |k: usize| dir.join(format!("alone-{k}"));
         let mut imports = Vec::new();
         for (k, commit) in commits.iter().enumerate() {
-            children.git.run(
+            children.git.bench(
                 &children.checkout,
                 &["checkout", "-q", "--detach", commit.as_str()],
             )?;
@@ -444,10 +444,10 @@ mod imp {
         let checkout = children.checkout.to_string_lossy();
         children
             .git
-            .run(dir, &["clone", "-q", "--", &repo, &checkout])?;
+            .bench(dir, &["clone", "-q", "--", &repo, &checkout])?;
         let head: CommitSha = children
             .git
-            .run(&children.checkout, &["rev-parse", "HEAD"])?
+            .bench(&children.checkout, &["rev-parse", "HEAD"])?
             .trim()
             .parse()?;
         children.kaban_index(&[

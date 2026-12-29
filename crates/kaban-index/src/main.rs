@@ -1423,7 +1423,8 @@ fn load_config(ctx: &Ctx, path: &Path) -> Result<EngineConfig, Box<Failure>> {
 /// descriptor policy, or `None` on any failure (the callers name their own refusal).
 fn trusted_query(repo: &Path, args: &[&str]) -> Option<String> {
     let git = identity_cli::trusted_git().ok()?;
-    kaban_core::git::query(git, InheritedFds::Refuse, repo, args).ok()
+    let stdout = kaban_core::git::query(git, InheritedFds::Refuse, repo, args).ok()?;
+    String::from_utf8(stdout).ok()
 }
 
 /// `git rev-parse --verify <spec>^{commit}` in `repo`, or `None`.
