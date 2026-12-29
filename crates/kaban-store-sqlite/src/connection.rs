@@ -450,14 +450,14 @@ pub(crate) fn owner_lock_path(path: &Path) -> PathBuf {
 /// The admission of one store's open of the database file `ident` at `path` (spec 05 SS-23,
 /// the capability's second consumer), the one routine every writable open consults
 /// ([`prepare_database_files`] and [`open_existing_as_is`]: the ordinary, hook, diagnostic
-/// and pack-source opens), decided under the registry lock before anything is opened. A file
+/// and stats opens), decided under the registry lock before anything is opened. A file
 /// a store of this process already holds is this process's own: the first opener's admission
 /// stands and its ownership sits in the registry entry. Otherwise `capabilities` decide
 /// ([`StoreCapabilities::admit_shared_open`]): a sharing store is admitted owning nothing, its
 /// presence marked for SS-12's [`exclusive_hold`] (refused, never admitted unmarked, while
 /// another process's hold keeps it from marking); a non-sharing store takes the sole ownership
-/// or is refused. Returns what to register with the open. Read-only opens ([`CgRead`], a
-/// pack's immutable snapshot) are not admitted here: they join no writer set.
+/// or is refused. Returns what to register with the open. Read-only opens (the query
+/// connection, the version probe) are not admitted here: they join no writer set.
 ///
 /// # Errors
 /// `StoreError::SharedOpenUnsupported` when another process owns the file and the store cannot
