@@ -10,7 +10,7 @@ use super::{
     AnchorKind, Block, CHECK_EVERY_BYTES, Extracted, Extractor, LinkDraft, SectionDraft, decode,
 };
 use crate::cancel::{ExtractCtx, ExtractError};
-use crate::model::{Format, SectionKind};
+use crate::model::SectionKind;
 use pulldown_cmark::{
     CodeBlockKind, Event, HeadingLevel, MetadataBlockKind, Options, Parser, Tag, TagEnd,
 };
@@ -26,10 +26,6 @@ impl super::private::Sealed for MarkdownExtractor {}
 impl Extractor for MarkdownExtractor {
     fn id(&self) -> &'static str {
         "pulldown-cmark@0.13.6"
-    }
-
-    fn formats(&self) -> &'static [Format] {
-        &[Format::Markdown]
     }
 
     fn extract(&self, bytes: &[u8], ctx: &ExtractCtx) -> Result<Extracted, ExtractError> {
