@@ -686,7 +686,7 @@ impl LoadedView<'_> {
         self.rels.get(rel)
     }
 
-    /// The public id of the present node `n`, `None` when no present node has it.
+    /// The public id of the non-purged row with local id `n`, if any.
     ///
     /// # Errors
     /// SQLite errors; a stored id that is not a node id.
@@ -708,7 +708,7 @@ impl LoadedView<'_> {
         .transpose()
     }
 
-    /// The local id of the present node `id`, `None` when no present node has it.
+    /// The local id of a non-purged row. Graph operators check membership in their view.
     ///
     /// # Errors
     /// SQLite errors; a `rid` outside the local id range.

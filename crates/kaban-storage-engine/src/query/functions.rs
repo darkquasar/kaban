@@ -901,7 +901,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             "expand" | "closure" | "reverse_closure" | "time_window_expand" => {
                 let src = match a.arguments.iter().find(|(argument, _)| *argument == "src") {
                     Some((_, Value::Null)) => Vec::new(),
-                    _ => self.nodes(graph, a.text("src")?, "src", budget)?,
+                    _ => self.nodes(graph, v, a.text("src")?, "src", budget)?,
                 };
                 let reached = match name {
                     "expand" => g::expand(v, &src, rels, a.dir, caps, budget),
@@ -963,7 +963,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 )?
             }
             "code_edges" => {
-                let Some(n) = self.node(graph, a.text("n")?, "n", budget)? else {
+                let Some(n) = self.node(graph, v, a.text("n")?, "n", budget)? else {
                     return Ok(Data::Empty);
                 };
                 let (rows, _lease) = super::code_functions::incident(v, n, rels, budget)?;
@@ -971,8 +971,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             }
             "reachable" | "shortest_path" | "weighted_shortest_path" => {
                 let (Some(src), Some(dst)) = (
-                    self.node(graph, a.text("src")?, "src", budget)?,
-                    self.node(graph, a.text("dst")?, "dst", budget)?,
+                    self.node(graph, v, a.text("src")?, "src", budget)?,
+                    self.node(graph, v, a.text("dst")?, "dst", budget)?,
                 ) else {
                     return Ok(Data::Empty);
                 };
@@ -1017,8 +1017,8 @@ impl<'a, 'conn> Payload<'a, 'conn> {
             }
             "meet" | "common_neighbours" | "jaccard" | "adamic_adar" => {
                 let (Some(x), Some(y)) = (
-                    self.node(graph, a.text("a")?, "a", budget)?,
-                    self.node(graph, a.text("b")?, "b", budget)?,
+                    self.node(graph, v, a.text("a")?, "a", budget)?,
+                    self.node(graph, v, a.text("b")?, "b", budget)?,
                 ) else {
                     return Ok(Data::Empty);
                 };
@@ -1040,7 +1040,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 }
             }
             "degree" | "clustering" => {
-                let Some(n) = self.node(graph, a.text("n")?, "n", budget)? else {
+                let Some(n) = self.node(graph, v, a.text("n")?, "n", budget)? else {
                     return Ok(Data::Empty);
                 };
                 let cell = if name == "degree" {
@@ -1051,7 +1051,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 Table::new(1, [[cell]].into_iter(), None, names, budget)?
             }
             "topo_order" => {
-                let nodes = self.nodes(graph, a.text("nodes")?, "nodes", budget)?;
+                let nodes = self.nodes(graph, v, a.text("nodes")?, "nodes", budget)?;
                 let (order, hold) = g::topo_order(v, &nodes, rels, caps, budget)
                     .map_err(fail)?
                     .into_parts();
@@ -1070,7 +1070,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 let order = self.guard.catalog(|| graph.stable_order(budget))?;
                 let p = g::RankParams::default();
                 let ranked = if name == "ppr" {
-                    let seeds = self.nodes(graph, a.text("seeds")?, "seeds", budget)?;
+                    let seeds = self.nodes(graph, v, a.text("seeds")?, "seeds", budget)?;
                     g::ppr(v, &seeds, rels, p, &*order, cap, budget)
                 } else {
                     g::pagerank(v, rels, p, &*order, cap, budget)
@@ -1139,7 +1139,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
                 self.internal(|| super::code_functions::file_rid(self.tx, self.view, path, viewed))
             },
             &view,
-            |id| self.node(graph, id, "n", budget),
+            |id| self.node(graph, &view, id, "n", budget),
             |n| {
                 self.guard
                     .id_lookup(|| super::code_functions::is_local(self.tx, n))
@@ -1179,6 +1179,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
     fn nodes(
         &self,
         graph: &graph_class::LoadedView<'_>,
+        view: &g::View<'_>,
         ids: &str,
         argument: &str,
         budget: &QueryBudget,
@@ -1192,7 +1193,9 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         let mut out = Vec::new();
         for id in ids.split(',') {
             let id = NodeId::parse(id.trim()).map_err(|_| refused(argument, "invalid NodeId"))?;
-            if let Some(n) = self.guard.id_lookup(|| graph.node_id_to_rid(&id))? {
+            if let Some(n) = self.guard.id_lookup(|| graph.node_id_to_rid(&id))?
+                && view.contains(n)
+            {
                 out.push(n);
             }
         }
@@ -1202,6 +1205,7 @@ impl<'a, 'conn> Payload<'a, 'conn> {
     fn node(
         &self,
         graph: &graph_class::LoadedView<'_>,
+        view: &g::View<'_>,
         id: &str,
         argument: &str,
         budget: &QueryBudget,
@@ -1209,7 +1213,10 @@ impl<'a, 'conn> Payload<'a, 'conn> {
         if id.contains(',') {
             return Err(refused(argument, "takes one NodeId"));
         }
-        Ok(self.nodes(graph, id, argument, budget)?.first().copied())
+        Ok(self
+            .nodes(graph, view, id, argument, budget)?
+            .first()
+            .copied())
     }
     /// A graph refusal named by the argument or function it concerns; a local id never leaves.
     fn graph_refusal(&self, function: &str, e: GraphError) -> StoreError {

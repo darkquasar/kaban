@@ -158,6 +158,53 @@ fn ordinary_reopen_restores_mixed_classes_without_a_rebuild_helper() {
 }
 
 #[test]
+fn lost_container_recovery_fits_the_budget_for_the_visible_graph() {
+    let s = Scratch::new("kaban-recovery", "hidden-edges");
+    let store = open(&s);
+    batch(
+        &store,
+        (0..240)
+            .map(|i| Op::UpsertNode {
+                id: NodeId::new(),
+                node: NewNode {
+                    kind: "Fact".into(),
+                    text: format!("node {i}"),
+                    ..Default::default()
+                },
+            })
+            .collect(),
+    );
+    drop(store);
+
+    // Seed the recovery snapshot in bulk. Its 57,360 edges exceed the 16 MiB
+    // maintenance ceiling if charged, but only one node survives at main.
+    let rows = rusqlite::Connection::open(s.db()).unwrap();
+    let actor = kaban_core::ActorId::default();
+    SqliteStore::bind_writer(&rows, &actor).unwrap();
+    rows.execute_batch(
+        "INSERT INTO edge(id, src, dst, rel, created_at)
+         SELECT printf('018abcde-f012-7abc-8def-%06x%06x', s.rid, d.rid),
+                s.rid, d.rid, 'RELATES_TO', s.created_at
+         FROM node s JOIN node d ON s.rid <> d.rid;
+         UPDATE node SET lifecycle = 'tombstoned' WHERE rid <> (SELECT min(rid) FROM node)",
+    )
+    .unwrap();
+    drop(rows);
+    std::fs::remove_file(s.db().with_file_name("kaban.kbx")).unwrap();
+
+    SqliteStore::open_as(
+        &s.db(),
+        &s.keys(),
+        &actor,
+        CatalogCfg {
+            maintenance_memory_mib: 16,
+            ..CatalogCfg::default()
+        },
+    )
+    .expect("recover the visible graph within 16 MiB");
+}
+
+#[test]
 fn a_fold_whose_engine_estimate_exceeds_its_ceiling_is_refused_by_its_budget() {
     // Arrange: a base of 2000 edges among 200 nodes and one sealed layer over it; a store of
     // the same database that folds at depth 1
@@ -346,7 +393,7 @@ fn compact(store: &SqliteStore) -> Vec<WorkKind> {
         .collect()
 }
 
-/// The rows' truth: present local ids, purged ones, and every edge.
+/// The rows' truth: visible local ids, purged ones, and edges between visible nodes.
 struct Truth {
     nodes: BTreeSet<u32>,
     purged: Vec<u32>,
@@ -363,13 +410,15 @@ fn truth(db: &Path) -> Truth {
             .map(Result::unwrap)
             .collect()
     };
-    let nodes = rids("SELECT rid FROM node WHERE lifecycle <> 'purged'")
+    let nodes = rids("SELECT rid FROM node WHERE lifecycle IN ('active', 'archived')")
         .into_iter()
         .collect();
     let purged = rids("SELECT rid FROM node WHERE lifecycle = 'purged'");
     let mut stmt = conn
         .prepare(
-            "SELECT src, dst, CAST(round(coalesce(confidence, 1.0) * 1000000) AS INTEGER) FROM edge",
+            "SELECT e.src, e.dst, CAST(round(coalesce(e.confidence, 1.0) * 1000000) AS INTEGER)
+             FROM edge e JOIN node s ON s.rid = e.src JOIN node d ON d.rid = e.dst
+             WHERE s.lifecycle IN ('active', 'archived') AND d.lifecycle IN ('active', 'archived')",
         )
         .unwrap();
     let rows: Vec<(u32, u32, i64)> = stmt
@@ -634,6 +683,10 @@ fn the_graph_equals_the_rows_at_every_stage_and_a_rebuild_after_losing_the_conta
     }
     store.forget(&ids[10], ForgetMode::Archive, &ctx()).unwrap();
     store.forget(&ids[11], ForgetMode::Archive, &ctx()).unwrap();
+    // Both incoming and outgoing stored edges survive this tombstone.
+    store
+        .forget(&ids[12], ForgetMode::Tombstone, &ctx())
+        .unwrap();
     catalog_testing::corrupt(
         &store,
         &format!(

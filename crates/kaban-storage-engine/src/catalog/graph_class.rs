@@ -127,11 +127,15 @@ impl GraphClass {
         append: impl FnOnce(ExtentClass, &[u8]) -> Result<kbx::Unpublished>,
     ) -> Result<()> {
         let rows = txn.conn();
+        let visible_edges = format!(
+            "FROM main.edge e WHERE e.src IN (SELECT rid FROM main.node WHERE {VISIBLE})
+                                AND e.dst IN (SELECT rid FROM main.node WHERE {VISIBLE})"
+        );
         let records: i64 = rows
             .query_row(
                 &format!(
                     "SELECT (SELECT count(*) FROM main.node WHERE {VISIBLE})
-                          + (SELECT count(*) FROM main.edge)"
+                          + (SELECT count(*) {visible_edges})"
                 ),
                 [],
                 |r| r.get(0),
@@ -157,9 +161,7 @@ impl GraphClass {
             }
             let mut stmt = rows
                 .prepare(&format!(
-                    "SELECT e.src, e.dst, e.rel, e.confidence, e.created_at FROM main.edge e
-                     WHERE e.src IN (SELECT rid FROM main.node WHERE {VISIBLE})
-                       AND e.dst IN (SELECT rid FROM main.node WHERE {VISIBLE})"
+                    "SELECT e.src, e.dst, e.rel, e.confidence, e.created_at {visible_edges}"
                 ))
                 .sql()?;
             let mut edges = stmt.query([]).sql()?;

@@ -7,8 +7,8 @@ mod common;
 
 use common::{Scratch, created, ctx, nid};
 use kaban_core::{
-    IngestStore, MemoryStore, NewNode, NodeId, Op, QueryLimits, SchemaStore, SqlValue, Statement,
-    ViewName, WorkspaceId, WriteBatch,
+    ForgetMode, IngestStore, MemoryStore, NewNode, NodeId, Op, QueryLimits, SchemaStore, SqlValue,
+    Statement, ViewName, WorkspaceId, WriteBatch,
 };
 use kaban_storage_engine::SqliteStore;
 use kaban_storage_engine::catalog_testing::{self, Window};
@@ -872,6 +872,7 @@ fn expand_reports_a_cycle_back_edge_at_a_code_view() {
         )
         .unwrap();
     }
+    store.forget(&a, ForgetMode::Tombstone, &ctx()).unwrap();
     let statement = Statement {
         view,
         sql: "SELECT kind, from_id, id, rel, depth FROM expand(?1,'RELATES_TO',2,10)".into(),
@@ -912,6 +913,33 @@ fn expand_reports_a_cycle_back_edge_at_a_code_view() {
             ],
         ])
     );
+}
+
+#[test]
+fn scalar_graph_functions_treat_a_tombstone_as_an_unknown_node_at_main() {
+    let scratch = Scratch::new("kaban-query", "graph-tombstone");
+    let store = SqliteStore::open(&scratch.db(), &scratch.keys()).unwrap();
+    let src = nid(&created(&store, "Fact", "source").id);
+    let dst = nid(&created(&store, "Fact", "destination").id);
+    store
+        .link(&src, &dst, "RELATES_TO", None, None, &ctx())
+        .unwrap();
+    store.forget(&src, ForgetMode::Tombstone, &ctx()).unwrap();
+
+    let unknown = NodeId::new();
+    for sql in [
+        "SELECT degree FROM degree(?1, 'RELATES_TO', 'out')",
+        "SELECT score FROM clustering(?1, 'RELATES_TO')",
+    ] {
+        let rows = |id: &NodeId| {
+            main_query(&store, sql, vec![SqlValue::Text(id.to_string())])
+                .unwrap()
+                .rows
+        };
+        let absent = rows(&unknown);
+        assert!(absent.is_empty(), "{sql}");
+        assert_eq!(rows(&src), absent, "{sql}");
+    }
 }
 
 /// GRA-01, REC-02, GRA-07: every graph function is a table function taking and returning
