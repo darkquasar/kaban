@@ -134,15 +134,19 @@ pub(crate) fn fake_scip_go(dir: &Path, repo: &Path) -> PathBuf {
     script
 }
 
+/// `bin` started through `/bin/bash` with every descriptor above stderr closed first: the
+/// binaries admitting git refuse inherited descriptors.
+pub(crate) fn without_inherited_fds(bin: &Path) -> Command {
+    let close = "for fd in /dev/fd/*; do n=${fd##*/}; [ \"$n\" -gt 2 ] && eval \"exec $n>&-\"; done 2>/dev/null; exec \"$0\" \"$@\"";
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("-c").arg(close).arg(bin);
+    cmd
+}
+
 pub(crate) fn kaban_index(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let bin = Path::new(env!("CARGO_BIN_EXE_kaban")).with_file_name("kaban-index");
     assert!(bin.is_file(), "build kaban-index first: {}", bin.display());
-    // the binary refuses inherited descriptors: close every one above stderr first
-    let close = "for fd in /dev/fd/*; do n=${fd##*/}; [ \"$n\" -gt 2 ] && eval \"exec $n>&-\"; done 2>/dev/null; exec \"$0\" \"$@\"";
-    Command::new("/bin/bash")
-        .arg("-c")
-        .arg(close)
-        .arg(bin)
+    without_inherited_fds(&bin)
         .args(args)
         .env("KABAN_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

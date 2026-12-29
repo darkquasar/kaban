@@ -1,12 +1,18 @@
-//! KER-01 visible at commit, memory producers (spec 11 T20 Step 1a): one long-lived `kaban serve`
-//! reader is started before the first write and kept open; every write runs in its own process
-//! (an API `kaban serve` that exits, `kaban ingest`, `kaban hook`), and every read begins after
-//! that process returned, with no wait or retry. Each producer's write is seen by search
-//! (`recall`), expansion (`traverse`) and a row read (`query`), and a delete stops all three
-//! from seeing the node, also from a surviving neighbour.
+//! KER-01 visible at commit (spec 11 T20 Steps 1a and 1b): one long-lived `kaban serve` reader
+//! is started before the first write and kept open; every write runs in its own process (an API
+//! `kaban serve` that exits, `kaban ingest`, `kaban hook`, `kaban-index index --db`, `kaban
+//! git-index`), and every read begins after that process returned, with no wait or retry. Each
+//! memory producer's write is seen by search (`recall`), expansion (`traverse`) and a row read
+//! (`query`), and a delete stops all three from seeing the node, also from a surviving
+//! neighbour. The code producers run on the go-drivers fixture: a SCIP import is seen by an
+//! exact-key `code_definition`, `code_neighbours` and a `query` at `code@<head>`; a history
+//! index by `recall` of a subject, `traverse` of the commit, `intro` and the hunk's edge rows.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code: failures are the assertion
 
+#[cfg(feature = "code-graph")]
+#[path = "common/go_drivers.rs"]
+mod go_drivers;
 mod hook_common;
 #[path = "common/mcp_client.rs"]
 mod mcp_client;
@@ -242,6 +248,228 @@ fn hook_writes_are_seen_by_a_long_lived_reader_at_return() {
     assert_eq!(
         read(&mut reader, NODE, &improvement),
         json!([[improvement, "Improvement"]])
+    );
+    assert!(reader.finish().status.success());
+}
+
+/// A `kaban serve` in the go-drivers repository: its bound workspace is the repository's
+/// directory name, which the import and `git-index` write to as well.
+#[cfg(feature = "code-graph")]
+fn serve_go(fx: &go_drivers::Fixture) -> McpClient {
+    McpClient::start(&Spawn {
+        home: &fx.home,
+        db: &fx.db,
+        cwd: &fx.repo,
+        policy: None,
+        workspace: "go-drivers",
+    })
+}
+
+/// The commit `rev` names in the go-drivers repository.
+#[cfg(feature = "code-graph")]
+fn rev(fx: &go_drivers::Fixture, rev: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", rev])
+        .current_dir(&fx.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The go-drivers symbol `name` (`Type#member().`) as the SCIP of `commit` names it.
+#[cfg(feature = "code-graph")]
+fn raw(commit: &str, name: &str) -> String {
+    format!("scip-go gomod example.com/drivers {commit} `example.com/drivers/drivers`/{name}")
+}
+
+#[cfg(feature = "code-graph")]
+#[test]
+fn a_scip_import_is_seen_by_a_long_lived_reader_at_return() {
+    // Arrange: the reader exists before the import and sees no code view yet
+    let fx = go_drivers::Fixture::new();
+    let mut reader = serve_go(&fx);
+    let open = json!({"target": {"symbol": go_drivers::OPEN_KEY}});
+    let before = reader.call_raw("code_definition", &open);
+    assert_eq!(before["result"]["isError"], json!(true), "{before}");
+
+    // Act: `kaban-index index --db` of the head in its own process
+    fx.index_ok(&[]);
+
+    // Assert: search by the exact key finds `PostgresDriver.Open` at the head
+    let head = rev(&fx, "HEAD");
+    let scip = |name: &str| format!("scip:{}", raw(&head, name));
+    let found = reader.call("code_definition", &open);
+    let definition = &found["definition"];
+    assert_eq!(found["snapshot"]["commit"], head, "{found}");
+    assert_eq!(definition["ref"], scip("PostgresDriver#Open()."), "{found}");
+    assert_eq!(definition["path"], "drivers/postgres.go", "{found}");
+    assert_eq!(definition["label"], "Method", "{found}");
+
+    // expand: every edge at `Open` one hop out, as the fixture's goldens list them
+    let around = reader.call("code_neighbours", &open);
+    let at = scip("PostgresDriver#Open().");
+    let mut edges: Vec<(String, String, String)> = around["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let field = |k: &str| e[k].as_str().unwrap().to_owned();
+            (field("from"), field("type"), field("to"))
+        })
+        .filter(|(from, _, to)| *from == at || *to == at)
+        .collect();
+    edges.sort();
+    let mut expected = vec![
+        triple(&scip("PostgresDriver#"), "CONTAINS", &at),
+        triple(&at, "DEFINED_IN", "file:drivers/postgres.go"),
+        triple(&at, "IMPLEMENTS_MEMBER", &scip("DatabaseDriver#Open.")),
+        triple(&at, "REFERENCES", &scip("Conn#")),
+        triple(&at, "REFERENCES", &scip("PostgresDriver#")),
+        triple(&at, "REFERENCES", &scip("pgConn#")),
+        triple(&at, "TESTED_BY", &scip("TestPostgresOpen().")),
+        triple(&scip("TestPostgresOpen()."), "REFERENCES", &at),
+    ];
+    expected.sort();
+    assert_eq!(edges, expected, "{around}");
+
+    // read: the innermost symbol enclosing `_ = marker` in the head's view is `Open`
+    let rows = reader.call(
+        "query",
+        &json!({
+            "sql": "SELECT enc_start_line, enc_end_line, raw FROM code_nodes_enclosing(?1, 12, 12)",
+            "params": ["drivers/postgres.go"],
+            "view": format!("code@{head}"),
+        }),
+    )["rows"]
+        .clone();
+    assert_eq!(
+        rows,
+        json!([[10, 15, raw(&head, "PostgresDriver#Open().")]])
+    );
+    assert!(reader.finish().status.success());
+}
+
+#[cfg(all(feature = "ingest", feature = "code-graph"))]
+#[test]
+fn a_git_history_index_is_seen_by_a_long_lived_reader_at_return() {
+    // Arrange: the reader exists first; the head's code view is imported so the head's hunks
+    // resolve to the symbols they touch
+    let fx = go_drivers::Fixture::new();
+    let mut reader = serve_go(&fx);
+    fx.index_ok(&[]);
+    let open = json!({"target": {"symbol": go_drivers::OPEN_KEY}});
+    let before = reader.call("intro", &open);
+    assert_eq!(before["results"], json!([]), "{before}");
+    let (first, head) = (rev(&fx, "HEAD~1"), rev(&fx, "HEAD"));
+
+    // Act: `kaban git-index HEAD` in its own process
+    let db = fx.db.to_str().unwrap();
+    let out = go_drivers::without_inherited_fds(std::path::Path::new(env!("CARGO_BIN_EXE_kaban")))
+        .args([
+            "--json",
+            "--db",
+            db,
+            "git-index",
+            "--repo",
+            fx.repo_arg(),
+            "HEAD",
+        ])
+        .current_dir(&fx.repo)
+        .env("KABAN_HOME", &fx.home)
+        .env_remove("KABAN_WORKSPACE")
+        .env_remove("KABAN_DB")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["commits"], json!([first, head]), "{report}");
+    assert_eq!(report["without_view"], json!([first]), "{report}");
+    assert_eq!(report["failed"], json!([]), "{report}");
+
+    // Assert: search finds each commit by its subject
+    let commits = search(&mut reader, "rename mem.go", &["git:Commit"]);
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert_eq!(commits[0]["props"]["sha"], head, "{commits:?}");
+    let commit = commits[0]["id"].as_str().unwrap().to_owned();
+    let parents = search(&mut reader, "drivers fixture", &["git:Commit"]);
+    assert_eq!(parents.len(), 1, "{parents:?}");
+    assert_eq!(parents[0]["props"]["sha"], first, "{parents:?}");
+    let parent = parents[0]["id"].as_str().unwrap().to_owned();
+
+    // expand: the head reaches its parent and its hunks, one per changed file
+    let (nodes, edges) = expand(&mut reader, &commit);
+    let mut hunks: Vec<(String, String)> = nodes
+        .iter()
+        .filter(|n| n["kind"] == "git:Hunk")
+        .map(|n| {
+            let field = |k: &str| n[k].as_str().unwrap().to_owned();
+            (field("text"), field("id"))
+        })
+        .collect();
+    hunks.sort();
+    let paths: Vec<&str> = hunks.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["drivers/mem.go", "drivers/memory.go", "drivers/postgres.go"],
+        "{nodes:?}"
+    );
+    let mut expected: Vec<_> = hunks
+        .iter()
+        .map(|(_, id)| triple(id, "git:IN_COMMIT", &commit))
+        .collect();
+    expected.push(triple(&commit, "git:PARENT", &parent));
+    expected.sort();
+    let mut edges = edges;
+    edges.sort();
+    assert_eq!(edges, expected);
+
+    // intro: the head's hunk in `Open` makes it the one commit touching `Open` (the first
+    // commit has no view, so its hunks touch no symbol)
+    let intro = reader.call("intro", &open);
+    let rows: Vec<(&Value, &Value)> = intro["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (&r["commit"], &r["subject"]))
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            &json!(head),
+            &json!("C2: rename mem.go, extend PostgresDriver.Open")
+        )],
+        "{intro}"
+    );
+
+    // read: the postgres hunk's rows are its commit and the symbol it touches, `Open` at the head
+    let postgres = &hunks[2].1;
+    let out_edges = "SELECT e.src, e.rel, e.dst FROM edges e WHERE e.src = ?1 ORDER BY e.rel";
+    let rows = read(&mut reader, out_edges, postgres);
+    let touched = rows[1][2].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        rows,
+        json!([
+            [postgres, "git:IN_COMMIT", commit],
+            [postgres, "git:TOUCHES", touched]
+        ])
+    );
+    let symbol = reader.call(
+        "query",
+        &json!({
+            "sql": "SELECT present, raw FROM code_node(?1)",
+            "params": [touched],
+            "view": format!("code@{head}"),
+        }),
+    )["rows"]
+        .clone();
+    assert_eq!(symbol, json!([[1, raw(&head, "PostgresDriver#Open().")]]));
+    assert_eq!(
+        read(&mut reader, NODE, &commit),
+        json!([[commit, "git:Commit"]])
     );
     assert!(reader.finish().status.success());
 }
