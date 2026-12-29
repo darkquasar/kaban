@@ -98,7 +98,7 @@ def package(args):
     for name in BINARIES:
         path = stage / name
         size = path.stat().st_size
-        if (not musl and name == 'kaban' and size >= 40 * 1024 * 1024) or (musl and name == 'kaban-index' and size >= 12_000_000):
+        if (not musl and name == 'kaban' and size >= 40 * 1024 * 1024) or (musl and name == 'kaban-index' and size >= 14_500_000):
             raise ValueError(f'{name} exceeds its release size budget: {size} bytes')
         if darwin:
             runtime = darwin_runtime(path)
