@@ -27,7 +27,7 @@ use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
     Actor, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore, IngestStore,
-    WorkspaceId, WriteBatch, WriteCtx,
+    StoreError, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_ingest::{HistoryRepo, index_history};
 use kaban_policy::Policy;
@@ -369,9 +369,13 @@ fn history_rows_are_cut_at_the_limit_and_a_limit_above_1500_is_refused() {
     assert_eq!((intro_one.count, intro_one.truncated), (1, true));
     let ceiling = api.blame(with(Some(1500))).unwrap();
     assert_eq!(ceiling.results, omitted.results);
+    // the typed limit refusal, not its text (end review Md10)
     for refused in [api.intro(with(Some(1501))), api.blame(with(Some(1501)))] {
         match refused {
-            Err(ApiError::Invalid(text)) => assert!(text.contains("limit"), "{text}"),
+            Err(ApiError::Store(StoreError::QueryLimit {
+                limit: "limit",
+                value: 1501,
+            })) => {}
             other => panic!("1501 is refused naming limit: {other:?}"),
         }
     }

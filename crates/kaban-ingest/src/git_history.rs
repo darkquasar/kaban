@@ -82,11 +82,11 @@ pub struct HistoryReport {
     /// Commits with no live `code@<commit>` view of this repository: their hunks carry no
     /// symbol `TOUCHES`.
     pub without_view: Vec<String>,
-    /// Commits whose metadata or diff git could not produce (over the output cap among them),
-    /// with the failure class; their rows are not written.
+    /// Commits whose metadata, diff or changed Markdown blob git could not produce (over the
+    /// output cap among them), with the failure class; nothing of them is written.
     pub failed: Vec<(String, String)>,
-    /// Markdown versions with no chunks: git could not produce the blob, or the document
-    /// pipeline blocked or failed it. Their commit and hunks are indexed.
+    /// Markdown versions with no chunks: the document pipeline blocked or failed them. Their
+    /// commit and hunks are indexed.
     pub documents_skipped: usize,
 }
 
@@ -242,7 +242,8 @@ struct Run<'a> {
 impl Run<'_> {
     /// Write `commit` and the hunks of its `diff` in one batch: its row, its hunks with
     /// `IN_COMMIT` and `TOUCHES`, `PARENT` to every stored parent and from every stored child,
-    /// and each changed Markdown path's version ([`Self::document`]).
+    /// and each changed Markdown path's version ([`Self::document`]). A blob git cannot
+    /// produce fails the commit by name and drops its batch: no partial commit is written.
     fn commit(&mut self, commit: &Commit, diff: &[u8]) -> Result<(), IngestError> {
         let sha = commit.sha.as_str();
         let repo_id = self.repo.repo_id;
@@ -290,6 +291,7 @@ impl Run<'_> {
         }
         // the Markdown hunks of each path still on the new side, for its document version
         let mut documents: BTreeMap<String, Vec<(NodeId, Hunk)>> = BTreeMap::new();
+        let mut hunks = 0;
         for hunk in parse_hunks(diff, self.policy, &mut self.report) {
             let hunk_id = hunk_id(&id, &hunk.path, hunk.ranges);
             let [old_start, old_len, new_start, new_len] = hunk.ranges;
@@ -312,7 +314,7 @@ impl Run<'_> {
             for symbol in touched(reader.as_ref(), &hunk)? {
                 edges.push(edge(&hunk_id, &symbol, "git:TOUCHES"));
             }
-            self.report.hunks += 1;
+            hunks += 1;
             if hunk.in_new && is_markdown(hunk.path.relative_path()) {
                 let path = hunk.path.relative_path().to_owned();
                 documents.entry(path).or_default().push((hunk_id, hunk));
@@ -323,20 +325,18 @@ impl Run<'_> {
             Some(reader) if !documents.is_empty() => view_dictionary(self.policy, reader)?,
             _ => None,
         };
-        for hunks in documents.values() {
-            self.document(
-                commit,
-                &id,
-                hunks,
-                dictionary.as_ref(),
-                &mut ops,
-                &mut edges,
-            )?;
+        for version in documents.values() {
+            let dictionary = dictionary.as_ref();
+            if let Err(e) = self.document(commit, &id, version, dictionary, &mut ops, &mut edges)? {
+                self.report.failed.push((sha.to_owned(), e.to_string()));
+                return Ok(());
+            }
         }
         ops.append(&mut edges);
         // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
         self.store
             .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
+        self.report.hunks += hunks;
         self.report.commits.push(sha.to_owned());
         Ok(())
     }
@@ -345,8 +345,9 @@ impl Run<'_> {
     /// prepared under the path's history source, the rows not yet stored added to `nodes`,
     /// and to `edges` `CHANGES` from the commit (`commit_id`), each hunk's `TOUCHES`
     /// to the chunks its new-side lines fall in, and with the view's `dictionary` `MENTIONS`
-    /// from each chunk to the symbols it names. A blob git cannot produce, or a version the
-    /// pipeline blocks or fails, is counted in [`HistoryReport::documents_skipped`].
+    /// from each chunk to the symbols it names. A version the pipeline blocks or fails is
+    /// counted in [`HistoryReport::documents_skipped`]; a blob git cannot produce is the
+    /// inner `Err`, for the caller to fail the commit with.
     fn document(
         &mut self,
         commit: &Commit,
@@ -355,14 +356,14 @@ impl Run<'_> {
         dictionary: Option<&Dictionary>,
         nodes: &mut Vec<Op>,
         edges: &mut Vec<Op>,
-    ) -> Result<(), IngestError> {
+    ) -> Result<Result<(), git::GitError>, IngestError> {
         let Some((_, first)) = hunks.first() else {
-            return Ok(());
+            return Ok(Ok(()));
         };
         let path = &first.path;
-        let Ok(bytes) = self.repo.blob(commit.sha.as_str(), path)? else {
-            self.report.documents_skipped += 1;
-            return Ok(());
+        let bytes = match self.repo.blob(commit.sha.as_str(), path)? {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(Err(e)),
         };
         let ws = &self.ctx.workspace_id;
         let source = history_source_id(ws, self.repo.repo_id, path);
@@ -382,7 +383,7 @@ impl Run<'_> {
         let prepared = prepare_document(self.policy, self.signer, &extract, &request, &chunking);
         let Ok(PreparedDocument::Ready { graph }) = prepared else {
             self.report.documents_skipped += 1;
-            return Ok(());
+            return Ok(Ok(()));
         };
         for op in build_batch(&graph, &[], None, &[], &cfg, ws).ops {
             match op {
@@ -418,7 +419,7 @@ impl Run<'_> {
             }
         }
         let Some(dictionary) = dictionary else {
-            return Ok(());
+            return Ok(Ok(()));
         };
         for chunk in &chunks {
             let mentions = find_mentions(dictionary, &chunk.id, &chunk.props.text);
@@ -428,7 +429,7 @@ impl Run<'_> {
                 source.as_str(),
             ));
         }
-        Ok(())
+        Ok(Ok(()))
     }
 }
 

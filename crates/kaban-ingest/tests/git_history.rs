@@ -726,6 +726,52 @@ fn odd_paths_and_an_over_cap_commit_are_named_never_silent() {
     );
 }
 
+/// A small edit to a Markdown file over git's output cap: the diff fits, the blob does not.
+/// That commit fails by name with its class and writes nothing (no partial commit); the range
+/// goes on to the next commit (end review M2).
+#[test]
+fn an_over_cap_blob_fails_its_commit_and_the_range_continues() {
+    let s = Scratch::new("kaban-git-history", "blob-cap");
+    let (repo, mut shas) = fixture(&s);
+    let commit = |message: &str| {
+        git_in(&repo, &["add", "-A"]);
+        let args = ["-c", "commit.gpgsign=false", "commit", "-qm", message];
+        git_in(&repo, &args);
+        head(&repo)
+    };
+    let big = repo.join("docs/big.md");
+    let lines = "alpha_fn line\n".repeat(80_000);
+    std::fs::write(&big, format!("# Big\n\n{lines}")).unwrap();
+    // its whole-file diff is over the cap too: that commit fails at the diff
+    let added = commit("Add a big document");
+    std::fs::write(&big, format!("# Big\n\nchanged\n{lines}")).unwrap();
+    let edited = commit("Edit the big document");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn alpha_fn() -> u32 {\n    11\n}\n",
+    )
+    .unwrap();
+    shas.push(commit("Return eleven"));
+    let store = open(&s.path().join("kaban.db"));
+
+    let report = index(&store, &repo, "HEAD");
+    let failed: Vec<_> = report.failed.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(failed, [added.as_str(), edited.as_str()], "{report:?}");
+    assert!(
+        report.failed.iter().all(|f| f.1 == "git output unusable"),
+        "the failure class: {report:?}"
+    );
+    assert_eq!(
+        report.commits, shas,
+        "the range continues past the failed commit"
+    );
+    let stored = facts(store.as_ref()).commits;
+    assert!(
+        stored.iter().all(|(sha, _)| *sha != edited),
+        "nothing of the failed commit is written: {stored:?}"
+    );
+}
+
 /// A shallow clone's boundary commit lists no parent: indexing it would store false root
 /// ancestry, so the repository is refused before anything is written (review M5).
 #[test]

@@ -5,19 +5,22 @@
 //!
 //! ```text
 //!   HistoryRequest
-//!     | gate the selector and `commit`; a limit above 1500 is refused naming `limit`
+//!     | a limit above 1500 is refused (`QueryLimit` naming `limit`); gate selector, `commit`
 //!     v
 //!   resolve_at(commit) ==> Resolved { SqliteCodeReader }
 //!     | {path, line}: the innermost symbols whose enclosing range holds the line (GIT-04)
 //!     | any other form: the selector (nothing matching: no rows; several: ambiguous_symbol)
 //!     v
-//!   reader.history(symbol, blame)  (queries/history.rs, at main)  ==> rows, each pair once
+//!   reader.history(symbol, blame, limit + 1)  (queries/history.rs, at main)  ==> rows
 //!     v
-//!   cut to the limit, `truncated` on any cut
+//!   union over the symbols: each (commit, chunk) once at its best rank, a chunkless row only
+//!   for a commit no chunk explains; cut to the limit, `truncated` on any cut
 //! ```
 
+use std::collections::BTreeSet;
+
 use kaban_codegraph::queries::history::HistoryRow as Read;
-use kaban_codegraph::{CodeGraphReader, Limits, NodeRow, check_repo_relative_path};
+use kaban_codegraph::{CodeGraphReader, Limits, NodeRow, ReadError, check_repo_relative_path};
 use kaban_core::StoreError;
 
 use crate::api::KabanApi;
@@ -43,9 +46,11 @@ impl KabanApi {
     /// symbol and that a hunk of that commit or of a parent or child commit touched.
     ///
     /// # Errors
-    /// `Rejected` (a content string hits the denylist); `Invalid` for a limit above 1500
-    /// (`QueryLimit` naming `limit`, before any lookup) or with a fixed `CodeError` class (an
-    /// ambiguous or malformed selector, no code view, a read failure).
+    /// `Rejected` (a content string hits the denylist); `Store` with the typed refusal: a
+    /// limit above 1500 (`QueryLimit` naming `limit`, before any lookup) or the history read's
+    /// own (`QueryLimit` for its budget, `QueryRefused` for a code view that changed under it);
+    /// `Invalid` with a fixed `CodeError` class (an ambiguous or malformed selector, no code
+    /// view, another read failure).
     #[allow(clippy::needless_pass_by_value)] // core-plan §6 interface: requests are taken by value
     pub fn blame(&self, req: HistoryRequest) -> Result<HistoryResponse, ApiError> {
         self.history("blame", &req, true)
@@ -60,11 +65,10 @@ impl KabanApi {
         // QRY-09: a limit above the ceiling is refused naming it, before any lookup
         let max = Limits::DEFAULT.max;
         if let Some(n) = req.limit.filter(|&n| n > max) {
-            let e = StoreError::QueryLimit {
+            return Err(ApiError::Store(StoreError::QueryLimit {
                 limit: "limit",
                 value: u64::try_from(n).unwrap_or(u64::MAX),
-            };
-            return Err(ApiError::Invalid(format!("{e}: limit is 1 to {max}")));
+            }));
         }
         let mut red = Vec::new();
         let target = self.gate_selector(tool, &req.target, &mut red)?;
@@ -80,27 +84,20 @@ impl KabanApi {
                 Err(e) => return Err(self.code_error(tool, e)),
             },
         };
-        let mut rows: Vec<Read> = Vec::new();
-        for symbol in &symbols {
-            rows.extend(
-                reader
-                    .history(&symbol.id, chunks)
-                    .map_err(CodeError::from)?,
-            );
-        }
-        if symbols.len() > 1 {
-            // the union over several innermost symbols: one order, every pair once
-            rows.sort_by(|a, b| {
-                (a.committed_at, &a.commit)
-                    .cmp(&(b.committed_at, &b.commit))
-                    .then_with(|| rank(a).cmp(&rank(b)))
-            });
-            rows.dedup_by(|a, b| {
-                a.commit == b.commit
-                    && a.chunk.as_ref().map(|c| &c.id) == b.chunk.as_ref().map(|c| &c.id)
-            });
-        }
         let limit = ranking::effective_limit(req.limit);
+        // each symbol's first `limit + 1` rows hold the union's first `limit + 1`: a row the
+        // union drops (a pair again, a chunkless row) gives way to one it keeps
+        let mut reads = Vec::new();
+        for symbol in &symbols {
+            let symbol_rows = reader.history(&symbol.id, chunks, limit + 1);
+            reads.push(symbol_rows.map_err(|e| match e {
+                ReadError::Store(
+                    e @ (StoreError::QueryLimit { .. } | StoreError::QueryRefused { .. }),
+                ) => ApiError::Store(e),
+                e => ApiError::from(CodeError::from(e)),
+            })?);
+        }
+        let mut rows = union(reads);
         let truncated = rows.len() > limit;
         rows.truncate(limit);
         let results: Vec<HistoryRow> = rows
@@ -125,6 +122,31 @@ impl KabanApi {
             truncated,
         })
     }
+}
+
+/// The rows of each symbol's read as one answer: a single read as it is; the union over several
+/// innermost symbols in one order, each `(commit, chunk)` once at its best rank, and a row
+/// without a chunk only for a commit no symbol's chunk explains.
+fn union(mut reads: Vec<Vec<Read>>) -> Vec<Read> {
+    if reads.len() <= 1 {
+        return reads.pop().unwrap_or_default();
+    }
+    let mut rows: Vec<Read> = reads.into_iter().flatten().collect();
+    rows.sort_by(|a, b| {
+        (a.committed_at, &a.commit)
+            .cmp(&(b.committed_at, &b.commit))
+            .then_with(|| rank(a).cmp(&rank(b)))
+    });
+    // the sort put each pair's best rank first
+    let mut seen = BTreeSet::new();
+    rows.retain(|r| seen.insert((r.commit.clone(), r.chunk.as_ref().map(|c| c.id.clone()))));
+    let explained: BTreeSet<String> = rows
+        .iter()
+        .filter(|r| r.chunk.is_some())
+        .map(|r| r.commit.clone())
+        .collect();
+    rows.retain(|r| r.chunk.is_some() || !explained.contains(&r.commit));
+    rows
 }
 
 /// A chunk row's place among its commit's: no chunk, then distance, score descending, id.
@@ -170,4 +192,44 @@ fn enclosing(
         return Ok(Vec::new());
     };
     Ok(reader.nodes_in_enclosing_ranges(&file.id, &[(line, line)])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaban_codegraph::queries::history::ChunkLink;
+
+    fn row(commit: &str, chunk: Option<(&str, f64)>) -> Read {
+        Read {
+            commit: commit.to_owned(),
+            committed_at: 1,
+            subject: String::new(),
+            chunk: chunk.map(|(id, score)| ChunkLink {
+                id: id.to_owned(),
+                distance: 1,
+                score: Some(score),
+            }),
+        }
+    }
+
+    /// Two symbols name the same commit and chunk with different scores, a third chunk ranking
+    /// between them; one symbol has no explainer for a commit the other explains (review M4).
+    #[test]
+    fn the_union_keeps_each_pair_once_at_its_best_rank_and_no_false_null() {
+        let first = vec![row("c", Some(("k", 0.6))), row("c", Some(("m", 0.5)))];
+        let second = vec![row("c", None), row("c", Some(("k", 0.3)))];
+        let rows = union(vec![first, second]);
+        let pairs: Vec<_> = rows
+            .iter()
+            .map(|r| r.chunk.as_ref().map(|c| (c.id.as_str(), c.score)))
+            .collect();
+        assert_eq!(pairs, [Some(("k", Some(0.6))), Some(("m", Some(0.5)))]);
+    }
+
+    /// A commit no symbol's chunk explains stays one row without a chunk.
+    #[test]
+    fn the_union_keeps_one_null_row_for_an_unexplained_commit() {
+        let rows = union(vec![vec![row("c", None)], vec![row("c", None)]]);
+        assert_eq!(rows, [row("c", None)]);
+    }
 }

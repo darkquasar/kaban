@@ -659,7 +659,7 @@ pub struct HistoryRow {
 /// The explaining chunk of a `blame` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryChunk {
-    /// The chunk's node id (read it with `explain`).
+    /// The chunk's node id (read its text with `query` and `body(id)`).
     pub id: String,
     /// 0: touched by the same commit; 1: by a parent or child commit.
     pub distance: u8,

@@ -305,15 +305,17 @@ impl SqliteCodeReader {
         args: &[SqlValue],
         read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
     ) -> Result<(Vec<T>, bool), ReadError> {
-        self.page_at(&self.view, sql, args, read)
+        self.page_at(&self.view, sql, args, usize::MAX, read)
     }
 
-    /// [`Self::page`] at `view`: the pages are charged and checked as the request's own.
+    /// [`Self::page`] at `view`, no further page read once `max_rows` rows are in: the pages
+    /// are charged and checked as the request's own.
     fn page_at<T>(
         &self,
         view: &ViewName,
         sql: &str,
         args: &[SqlValue],
+        max_rows: usize,
         read: impl Fn(&[SqlValue]) -> Result<T, ReadError>,
     ) -> Result<(Vec<T>, bool), ReadError> {
         let mut out = Vec::new();
@@ -324,13 +326,14 @@ impl SqliteCodeReader {
             let mut params = vec![SqlValue::Integer(offset)];
             params.extend_from_slice(args);
             let page = self.run_at(view, sql, params)?;
-            let last = !page.truncated || page.rows.len() < PAGE_ROWS as usize;
             let bytes: usize = page.rows.iter().flatten().map(cell_bytes).sum();
             self.retained
                 .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
             for row in &page.rows {
                 out.push(read(row)?);
             }
+            let last =
+                !page.truncated || page.rows.len() < PAGE_ROWS as usize || out.len() >= max_rows;
             if !last {
                 #[cfg(any(test, feature = "instrumented"))]
                 testing::page_read();

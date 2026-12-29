@@ -108,7 +108,7 @@ expression: tools
               "type": "integer"
             },
             "id": {
-              "description": "The chunk's node id (read it with `explain`).",
+              "description": "The chunk's node id (read its text with `query` and `body(id)`).",
               "type": "string"
             },
             "score": {
@@ -7029,7 +7029,7 @@ expression: tools
               "type": "integer"
             },
             "id": {
-              "description": "The chunk's node id (read it with `explain`).",
+              "description": "The chunk's node id (read its text with `query` and `body(id)`).",
               "type": "string"
             },
             "score": {

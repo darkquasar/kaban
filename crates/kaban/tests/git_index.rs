@@ -115,6 +115,43 @@ fn git_index_exits_nonzero_when_a_commit_failed() {
     assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
 }
 
+/// A linked worktree whose directory name the policy refuses: the common git directory passes
+/// the gate, but the workspace derived from the checkout's name would carry the refused word
+/// into stored rows. It is refused before the store opens, the diagnostic naming no content
+/// (end review M3).
+#[test]
+fn git_index_refuses_a_derived_workspace_the_policy_refuses() {
+    let s = Scratch::new("kaban-git-index", "workspace");
+    let repo = fixture(&s);
+    let linked = s.0.join("secretword");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&linked)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let policy = s.0.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "words:\n  - {term: secretword, action: reject, id: path-word}\n",
+    )
+    .unwrap();
+    let prelude = format!(
+        "unset KABAN_WORKSPACE\nexport KABAN_POLICY='{}'\n",
+        policy.display()
+    );
+    let out = git_index(&s, &linked, "HEAD", &prelude);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert_eq!(out.stdout, [] as [u8; 0]);
+    assert!(!stderr.contains("secretword"), "content-free:\n{stderr}");
+    assert!(!s.db().exists(), "refused before the store opens");
+}
+
 #[test]
 fn git_index_refuses_a_process_git_admission_refuses() {
     let s = Scratch::new("kaban-git-index", "refused");

@@ -6,7 +6,8 @@
 //!
 //! ```text
 //!   identity_cli::resolve(repo) => repo_id_gated(policy, key, common dir)
-//!   workspace: --workspace, else the repository root's name (kaban-index's rule)
+//!   workspace: --workspace, else the repository root's name (kaban-index's rule), gated
+//!     as the repository path is (a refused name stops the run before the store opens)
 //!   index_history(store, policy, signer, {root, repo_id, admit: trusted_git, Refuse,
 //!                 code_bound}, range, ctx)
 //!     => apply_batch per commit  =>  report on stdout (exit 1 when a commit failed)
@@ -63,6 +64,17 @@ pub(crate) fn run(mut cli: Cli, flags: &Flags, format: Format) -> ExitCode {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty());
+        // a derived name is a path component stored in rows and ids: gated as the repository
+        // path is (`repo_id_gated`), refused before the store opens, its content never named
+        if name.is_some_and(|n| {
+            let verdict = policy.scan(n);
+            verdict.rejected || !verdict.hits.is_empty()
+        }) {
+            output::print_error(
+                "error: git-index: the repository directory name is refused by policy",
+            );
+            return ExitCode::from(EXIT_INVALID);
+        }
         cli.workspace = Some(name.unwrap_or(WorkspaceId::DEFAULT).to_owned());
     }
     let durability = if cli.durable {

@@ -48,13 +48,18 @@ pub const BLAME: &str = "WITH touched AS (SELECT DISTINCT ic.dst AS commit_id \
      LEFT JOIN paired AS pr ON pr.commit_id = tc.commit_id \
      ORDER BY c.committed_at, c.sha, pr.distance, pr.score DESC, pr.chunk LIMIT -1 OFFSET ?1";
 
-/// The symbols after the row id `?1`, one page of them in id order, each with its name and
-/// whether the view defines it in a file (present, not external): the ids are paged before
-/// the join, so a page evaluates `code_node` for its own rows only. The `LIMIT` is
-/// [`PAGE_ROWS`].
+/// The symbols after the row id `?1` whose name can be identifier-like, one page of them in id
+/// order, each with its name and whether the view defines it in a file (present, not
+/// external): the ids are paged before the join, so a page evaluates `code_node` for its own
+/// rows only. The name prefilter is a superset of the producer's exact test (4 or more bytes,
+/// and an `_`, an ASCII capital or a non-ASCII character), which the caller still applies. The
+/// `LIMIT` is [`PAGE_ROWS`].
 pub const SYMBOL_NAMES: &str = "SELECT s.id, s.name, \
      CASE WHEN c.present = 1 AND c.file IS NOT NULL THEN 1 ELSE 0 END \
-     FROM (SELECT id, name FROM \"code:Symbol\" WHERE id > ?1 ORDER BY id LIMIT 1500) AS s \
+     FROM (SELECT id, name FROM \"code:Symbol\" WHERE id > ?1 \
+     AND length(CAST(name AS BLOB)) >= 4 AND (name LIKE '%\\_%' ESCAPE '\\' \
+     OR name <> lower(name) OR length(CAST(name AS BLOB)) > length(name)) \
+     ORDER BY id LIMIT 1500) AS s \
      JOIN code_node(s.id) AS c ORDER BY s.id";
 
 /// The reads `kaban bench git` records after a range (S5's store table and GIT-04), at `main`,
@@ -101,22 +106,30 @@ pub struct ChunkLink {
 
 impl SqliteCodeReader {
     /// The commits whose hunks touch `symbol`, earliest first, each paired with its explaining
-    /// chunks when `chunks` (`blame`), read at `main` under this request: the complete set,
-    /// every pair once.
+    /// chunks when `chunks` (`blame`), read at `main` under this request: the first `max_rows`
+    /// rows of the ordered set (no further page is read), every pair once.
     ///
     /// # Errors
     /// [`ReadError::Store`] for a store refusal (the request's own budget or a changed head
     /// among them); [`ReadError::Malformed`] for a row outside the statement's shape.
-    pub fn history(&self, symbol: &RowId, chunks: bool) -> Result<Vec<HistoryRow>, ReadError> {
+    pub fn history(
+        &self,
+        symbol: &RowId,
+        chunks: bool,
+        max_rows: usize,
+    ) -> Result<Vec<HistoryRow>, ReadError> {
         let sql = if chunks { BLAME } else { INTRO };
-        let (rows, _) = self.page_at(&ViewName::Main, sql, &[text_arg(symbol.as_str())], row)?;
+        let args = [text_arg(symbol.as_str())];
+        let (mut rows, _) = self.page_at(&ViewName::Main, sql, &args, max_rows, row)?;
+        rows.truncate(max_rows);
         Ok(rows)
     }
 }
 
 impl SqliteCodeReader {
-    /// The `(name, id)` of every symbol the view defines in a file, in id order: the names a
-    /// history document's mentions match (spec 11 T19), read once per view in pages of
+    /// The `(name, id)` of every symbol the view defines in a file whose name passes
+    /// [`SYMBOL_NAMES`]' prefilter, in id order: the names a history document's mentions
+    /// match (spec 11 T19), read once per view in pages of
     /// [`PAGE_ROWS`] ids under this request, which refuses a read the view changed under.
     ///
     /// # Errors
