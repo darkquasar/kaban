@@ -447,7 +447,7 @@ pub struct QuestionTemplate {
 
 /// A file-form failure at `path` (dotted, never a value) as the EN-F7 text
 /// `schema_invalid:file:<path>`.
-fn file_error(path: &str) -> OntologyError {
+pub(super) fn file_error(path: &str) -> OntologyError {
     OntologyError::SchemaInvalid {
         rule: format!("file:{path}"),
     }

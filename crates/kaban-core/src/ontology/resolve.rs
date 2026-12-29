@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::OntologyError;
 use super::meta::{
     ColumnWeights, Extract, GroupBy, KindBody, Ns, OnLink, OntologyFile, QuestionTemplate,
-    RankHints, RelBody, Rules, check_ranges,
+    RankHints, RelBody, Rules, check_ranges, file_error,
 };
 use crate::validator::{Schema, ValidatorLimits};
 
@@ -227,12 +227,6 @@ fn conflict(name: &Qualified, detail: &str) -> OntologyError {
     OntologyError::Conflict {
         name: name.clone(),
         detail: detail.to_owned(),
-    }
-}
-
-fn file_error(path: &str) -> OntologyError {
-    OntologyError::SchemaInvalid {
-        rule: format!("file:{path}"),
     }
 }
 
