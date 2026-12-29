@@ -22,8 +22,10 @@
 //! rerun writes nothing new, a partial run never deletes an older fact, and a code view imported
 //! later lets a rerun add the `TOUCHES` and `MENTIONS` edges a first run could not. `PARENT`
 //! joins two stored commits whichever arrives second. A history document lives under its own
-//! source (never the live document's), and a row already stored is not rewritten (the first
-//! writer keeps it): later versions add only the chunks they changed.
+//! source (never the live document's), marked `history` with its path, and a row already
+//! stored is not rewritten (the first writer keeps it, decided again in the store's
+//! transaction): later versions add only the chunks they changed. A forgotten path (the
+//! store's forget key) and an archived, forgotten or purged history Document take no version.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,7 +35,8 @@ use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
 use kaban_core::git;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
-    CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
+    CodeKind, CommitSha, GraphStore, Lifecycle, NewNode, NodeId, Op, Producer, ViewName,
+    WriteBatch, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
 use serde_json::{Value, json};
@@ -42,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::gate::gate_text;
 use crate::hash::gate_path;
-use crate::ids::{commit_id, history_source_id, hunk_id};
+use crate::ids::{commit_id, document_id, history_source_id, hunk_id};
 use crate::mentions::{Dictionary, find_mentions, mention_edges, symbol_dictionary};
 use crate::{
     ChunkConfig, ExtractCtx, Format, GatedPath, IngestConfig, IngestError, PrepareRequest,
@@ -65,8 +68,8 @@ pub struct HistoryRepo<'a> {
     /// The inherited-descriptor policy of each invocation (`Refuse` in production).
     pub inherited_fds: InheritedFds,
     /// The store's code was imported from `repo_id` (the catalog's one-repository binding,
-    /// `code_repository_is`): when not, no view is read and every commit is reported without
-    /// one.
+    /// `code_repository_is`): when not, or when the run's workspace holds no code file, no
+    /// view is read and every commit is reported without one.
     pub code_bound: bool,
 }
 
@@ -125,11 +128,18 @@ pub fn index_history(
         range,
         "--",
     ])?;
+    // a view whose code another workspace imported is no view of this run: its symbols are
+    // not the run's to link (one probe per run: the code of a store is one workspace's)
+    let views = repo.code_bound
+        && !store
+            .list_nodes(CodeKind::File.stored(), ctx.workspace_id.as_str(), 0, 1)?
+            .is_empty();
     let mut run = Run {
         store,
         policy,
         signer,
         repo,
+        views,
         ctx,
         children: stored_children(store.as_ref(), repo.repo_id, ctx)?,
         report: HistoryReport::default(),
@@ -233,6 +243,8 @@ struct Run<'a> {
     /// Keys the document pipeline's hashes.
     signer: &'a dyn AuditSigner,
     repo: &'a HistoryRepo<'a>,
+    /// The repository's code views are read (bound and imported by the run's workspace).
+    views: bool,
     ctx: &'a WriteCtx,
     /// Stored commits by parent sha, read once at the start.
     children: BTreeMap<String, Vec<NodeId>>,
@@ -247,10 +259,11 @@ impl Run<'_> {
     fn commit(&mut self, commit: &Commit, diff: &[u8]) -> Result<(), IngestError> {
         let sha = commit.sha.as_str();
         let repo_id = self.repo.repo_id;
-        let view = if self.repo.code_bound {
+        let view = if self.views {
             SqliteCodeReader::at(self.store.clone(), ViewName::Code(commit.sha.clone()))
         } else {
-            // the store's code is another repository's (or none): no view is this commit's
+            // the store's code is another repository's or workspace's (or none): no view is
+            // this commit's
             Err(ReadError::Unavailable)
         };
         let reader = match view {
@@ -381,6 +394,15 @@ impl Run<'_> {
             return Ok(Ok(()));
         }
         let source = history_source_id(ws, self.repo.repo_id, path);
+        // an archived, forgotten or purged history Document of this repository takes no later
+        // version: its rows stay as they are and the range goes on
+        if self
+            .store
+            .get(&document_id(&source), true)?
+            .is_some_and(|n| n.lifecycle != Lifecycle::Active)
+        {
+            return Ok(Ok(()));
+        }
         let bytes = match self.repo.blob(commit.sha.as_str(), path)? {
             Ok(bytes) => bytes,
             Err(e) => return Ok(Err(e)),
@@ -418,6 +440,10 @@ impl Run<'_> {
                     rel,
                     props: props.or_else(|| Some(stamp())),
                 }),
+                Op::UpsertNode { id, mut node } => {
+                    mark(&mut node, path.relative_path());
+                    nodes.push(Op::UpsertNode { id, node });
+                }
                 op => nodes.push(op),
             }
         }
@@ -677,6 +703,21 @@ fn touched(
         .nodes_in_enclosing_ranges(&file.id, &[hunk.new_lines()])
         .map_err(read)?;
     Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Mark a version's Document, Section or Chunk `history` with its `path`: the store tells
+/// history rows from live ones by the mark (listing, jobs, `forget_path`, first writer), not
+/// by their edges.
+fn mark(node: &mut NewNode, path: &str) {
+    if !matches!(node.kind.as_str(), "Document" | "Section" | "Chunk") {
+        return;
+    }
+    if let Some(Value::Object(props)) = &mut node.props {
+        props.insert("history".to_owned(), Value::Bool(true));
+        props.insert("path".to_owned(), Value::String(path.to_owned()));
+    } else {
+        node.props = Some(json!({"history": true, "path": path}));
+    }
 }
 
 /// The producer stamp every history edge carries (the store moves it to the edge's column).
