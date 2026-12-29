@@ -60,6 +60,10 @@ not valid IDs. `link` and `traverse` are MCP tools, not CLI subcommands.
 {"name":"traverse","arguments":{"start_ids":["FAILURE_ID"],"rels":["FIXED_BY"],"direction":"out","max_depth":1}}
 ```
 
+`traverse` returns at most 50 nodes unless you pass `limit` (up to 1500, depth up to 4);
+`recall` returns 10 cards by default and refuses a `limit` above 1500. A result cut by a
+bound says `truncated: true` (see the limits in the configuration reference).
+
 Relationships are typed: `FIXED_BY` starts at a Failure. Re-linking the same triple
 updates its confidence/properties rather than making an unrelated duplicate.
 For atomic creation, `remember` also accepts inline links to existing IDs.

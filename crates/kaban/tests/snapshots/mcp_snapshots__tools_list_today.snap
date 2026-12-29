@@ -363,7 +363,7 @@ expression: today
       "readOnlyHint": true,
       "title": "Recall"
     },
-    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). Use full_text=true to get bodies and props.",
+    "description": "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). limit counts cards (default 10, ceiling 1500); each expansion statement reaches at most recall.expand_cap distinct nodes (shipped 1500); a cut sets truncated. Use full_text=true to get bodies and props.",
     "inputSchema": {
       "$defs": {
         "CodeRefFilter": {
@@ -453,7 +453,7 @@ expression: today
           "type": "array"
         },
         "limit": {
-          "description": "Max results (default 10, max 100).",
+          "description": "Max results (default 10; above 1500 is refused, and at most 300 ranked candidates are\never materialized).",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -928,11 +928,17 @@ expression: today
             "$ref": "#/$defs/Card"
           },
           "type": "array"
+        },
+        "truncated": {
+          "default": false,
+          "description": "A cut dropped a candidate: `limit`, the 300 ranked candidates or the expansion cap\n(`recall.expand_cap` distinct nodes per expansion statement) (QRY-09).",
+          "type": "boolean"
         }
       },
       "required": [
         "count",
         "results",
+        "truncated",
         "follow_ups"
       ],
       "type": "object"

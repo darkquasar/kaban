@@ -368,7 +368,7 @@ impl KabanServer {
     }
 
     #[tool(
-        description = "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). Use full_text=true to get bodies and props.",
+        description = "Hybrid recall: BM25 full-text search over text/summary/tags plus 1-2 hop graph expansion along typed edges, fused with reciprocal rank fusion and weighted by confidence. Returns compact cards (id, kind, summary, why, score). limit counts cards (default 10, ceiling 1500); each expansion statement reaches at most recall.expand_cap distinct nodes (shipped 1500); a cut sets truncated. Use full_text=true to get bodies and props.",
         output_schema = output_schema::<RecallResponse>(),
         annotations(
             title = "Recall",
