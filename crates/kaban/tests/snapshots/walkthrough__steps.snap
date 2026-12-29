@@ -2227,7 +2227,7 @@ expression: a
           "ok": true
         },
         {
-          "detail": "14",
+          "detail": "15",
           "name": "schema_version",
           "ok": true
         },
