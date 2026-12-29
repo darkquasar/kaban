@@ -865,9 +865,16 @@ fn hint_line(f: &mut std::fmt::Formatter<'_>, key: &str, hint: &Hint) -> std::fm
 
 impl From<CodeError> for ApiError {
     /// Every class is a request-shaped failure for the adapters (`cli/output.rs` matches
-    /// `ApiError` exhaustively: no new variant); `NotFound` echoes and is not used.
+    /// `ApiError` exhaustively: no new variant); `NotFound` echoes and is not used. A code view
+    /// that changed while it was read stays the store's typed, retryable `generation` refusal.
     fn from(e: CodeError) -> Self {
-        Self::Invalid(e.to_string())
+        match e {
+            CodeError::Read { class: GENERATION } => Self::Store(StoreError::QueryRefused {
+                construct: GENERATION.to_owned(),
+                reason: "the code view changed while it was read".to_owned(),
+            }),
+            other => Self::Invalid(other.to_string()),
+        }
     }
 }
 
@@ -935,6 +942,10 @@ impl KabanApi {
     }
 }
 
+/// The refusal class of a code view that changed while it was read (the reader's paging
+/// check): retryable, unlike a backend failure.
+const GENERATION: &str = "generation";
+
 impl From<ReadError> for CodeError {
     /// `Ambiguous` is the `ambiguous_symbol` class (cg-join-v1 §6) and `OutOfRange` keeps the
     /// bound's name; everything else is a read failure named by class: a store refusal by its
@@ -952,6 +963,11 @@ impl From<ReadError> for CodeError {
             ReadError::TooNew => Self::SnapshotTooNew,
             ReadError::Store(StoreError::CodeRefused(class)) => Self::Read { class },
             ReadError::Store(StoreError::QueryLimit { limit, .. }) => Self::Read { class: limit },
+            ReadError::Store(StoreError::QueryRefused { construct, .. })
+                if construct == GENERATION =>
+            {
+                Self::Read { class: GENERATION }
+            }
             ReadError::Store(_) => Self::Read { class: "store" },
             _ => Self::Read { class: "unknown" },
         }

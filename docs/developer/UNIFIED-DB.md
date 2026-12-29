@@ -72,7 +72,9 @@ the commit) and are not exercised by a test.
 
 - PC-2, no per-node fan-out cut. `traverse` is bounded only by `max_depth` and `limit`,
   ordered by depth then row id; a cut sets `truncated: true` and a request above a ceiling is
-  refused naming the limit, not clamped. Recall's graph expansion is capped per statement by
+  refused naming the limit, not clamped. Each hop also stops after 1,500 new nodes, counting
+  those `node_kinds` leaves out, so a walk can return fewer matching nodes than `limit` with
+  `truncated: true`. Recall's graph expansion is capped per statement by
   `recall.expand_cap`.
 - PC-3, code tools take a `commit`. Each `code_*` tool accepts an optional revision. It
   resolves to a full sha and answers from exactly that commit's view (`commit_not_indexed`

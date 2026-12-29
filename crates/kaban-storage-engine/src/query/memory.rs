@@ -24,7 +24,7 @@
 
 use super::{ROW_CEILING, charge, execute, refused};
 use crate::ontology;
-use crate::rows::{NODE_COLS, row_edge, row_node_at};
+use crate::rows::{NODE_BODY, NODE_COLS, decoded_size, row_edge, row_node_at};
 use crate::sql_error::SqlResultExt;
 use crate::sqlite::SqliteStore;
 use kaban_core::query_budget::QueryBudget;
@@ -389,9 +389,15 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
             .sql()?;
         for (rid, _) in &walk.kept {
             request.budget.check()?;
-            let node = st.query_row([rid], |r| row_node_at(r, 0)).sql()?;
-            request.hold(serde_json::to_vec(&node)?.len())?;
-            nodes.push(node);
+            let mut rows = st.query([rid]).sql()?;
+            let row = rows
+                .next()
+                .sql()?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)
+                .sql()?;
+            // charged at its decoded size before the body is decoded
+            request.hold(decoded_size::<Node>(row, Some(NODE_BODY)).sql()?)?;
+            nodes.push(row_node_at(row, 0).sql()?);
         }
     }
     let mut edges = Vec::new();
@@ -405,12 +411,13 @@ pub(crate) fn traverse(store: &SqliteStore, q: &TraverseQuery) -> Result<Travers
             .sql()?;
         for (src, rel, dst) in &walked {
             request.budget.check()?;
-            if ids.contains(src.as_str())
-                && ids.contains(dst.as_str())
-                && let Some(edge) = st.query_row([src, rel, dst], row_edge).optional().sql()?
-            {
-                request.hold(serde_json::to_vec(&edge)?.len())?;
-                edges.push(edge);
+            if !(ids.contains(src.as_str()) && ids.contains(dst.as_str())) {
+                continue;
+            }
+            let mut rows = st.query([src, rel, dst]).sql()?;
+            if let Some(row) = rows.next().sql()? {
+                request.hold(decoded_size::<kaban_core::Edge>(row, None).sql()?)?;
+                edges.push(row_edge(row).sql()?);
             }
         }
     }
@@ -571,13 +578,10 @@ pub(crate) fn duplicates(store: &SqliteStore, ws: &str, dup_key: &str) -> Result
                     return Err(refused("nodes", "unexpected row"));
                 };
                 request.budget.check()?;
-                if let Some(node) = st
-                    .query_row([text(id)?], |r| row_node_at(r, 0))
-                    .optional()
-                    .sql()?
-                {
-                    request.hold(serde_json::to_vec(&node)?.len())?;
-                    nodes.push(node);
+                let mut found = st.query([text(id)?]).sql()?;
+                if let Some(row) = found.next().sql()? {
+                    request.hold(decoded_size::<Node>(row, Some(NODE_BODY)).sql()?)?;
+                    nodes.push(row_node_at(row, 0).sql()?);
                 }
             }
             Ok(())

@@ -232,4 +232,110 @@ mod tests {
         let rows = union(vec![vec![row("c", None)], vec![row("c", None)]]);
         assert_eq!(rows, [row("c", None)]);
     }
+
+    use kaban_codegraph::reader::{NeighbourGraph, ReferenceGroup, TestLink, TestsTarget};
+    use kaban_codegraph::{Depth, EdgeType, Meta, RowId};
+
+    /// A reader whose code view changes under every read (the paging check's refusal).
+    struct Changing;
+
+    fn changed<T>() -> Result<T, ReadError> {
+        Err(ReadError::Store(StoreError::QueryRefused {
+            construct: "generation".to_owned(),
+            reason: "the code view changed while it was read".to_owned(),
+        }))
+    }
+
+    impl CodeGraphReader for Changing {
+        fn meta(&self) -> Result<Meta, ReadError> {
+            changed()
+        }
+        fn node(&self, _: &str) -> Result<Option<NodeRow>, ReadError> {
+            changed()
+        }
+        fn node_by_id(&self, _: &RowId) -> Result<Option<NodeRow>, ReadError> {
+            changed()
+        }
+        fn symbol_unique(&self, _: &str) -> Result<Option<NodeRow>, ReadError> {
+            changed()
+        }
+        fn nodes_in_file(&self, _: &str) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn by_label_name(&self, _: &str, _: &str) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn by_name(&self, _: &str) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn by_path_line(&self, _: &str, _: u32) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn nodes_in_enclosing_ranges(
+            &self,
+            _: &RowId,
+            _: &[(u32, u32)],
+        ) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn implementers(&self, _: &RowId, _: bool) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn members(&self, _: &RowId, _: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn file_members(&self, _: &RowId, _: &[&str]) -> Result<Vec<NodeRow>, ReadError> {
+            changed()
+        }
+        fn references(&self, _: &RowId, _: bool) -> Result<Vec<ReferenceGroup>, ReadError> {
+            changed()
+        }
+        fn tests_for(&self, _: &TestsTarget) -> Result<Vec<TestLink>, ReadError> {
+            changed()
+        }
+        fn tests_via(&self, _: &RowId, _: usize) -> Result<Vec<TestLink>, ReadError> {
+            changed()
+        }
+        fn tests_textual(&self, _: &[&str]) -> Result<Vec<TestLink>, ReadError> {
+            changed()
+        }
+        fn neighbours_with(
+            &self,
+            _: &RowId,
+            _: Depth,
+            _: &[EdgeType],
+            _: bool,
+        ) -> Result<NeighbourGraph, ReadError> {
+            changed()
+        }
+    }
+
+    fn refused_by_generation(e: CodeError) -> bool {
+        matches!(
+            ApiError::from(e),
+            ApiError::Store(StoreError::QueryRefused { construct, .. }) if construct == "generation"
+        )
+    }
+
+    /// A code view that changes while the target resolves is the typed `generation` refusal,
+    /// as when it changes during the history read, never the generic `store` read class.
+    #[test]
+    fn a_view_change_during_target_resolution_keeps_the_generation_refusal() {
+        let by_name = SymbolSelector {
+            label: Some("Function".to_owned()),
+            name: Some("open".to_owned()),
+            ..SymbolSelector::default()
+        };
+        let selected = selector::resolve(&by_name, &Changing).map(|_| ());
+        assert!(
+            matches!(&selected, Err(e) if refused_by_generation(e.clone())),
+            "{selected:?}"
+        );
+
+        let enclosed = enclosing(&Changing, "a.go", 3);
+        assert!(
+            matches!(&enclosed, Err(e) if refused_by_generation(e.clone())),
+            "{enclosed:?}"
+        );
+    }
 }

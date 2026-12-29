@@ -64,10 +64,18 @@ pub(crate) fn run(
     }
     let result = execute(store, path, statement, &limits, &budget);
     budget.check().map_err(exceeded)?;
-    result.map_err(|e| match e {
+    let rows = result.map_err(|e| match e {
         StoreError::BudgetExceeded(e) => exceeded(e),
         other => other,
-    })
+    })?;
+    // A statement at a code view is a use of it (amendment 3.3), recorded on the writer
+    // connection once the read transaction has ended: retention keeps the views read last.
+    if statement.view != kaban_core::ViewName::Main {
+        store
+            .catalog()
+            .touch_views(&store.lock(), std::slice::from_ref(&statement.view));
+    }
+    Ok(rows)
 }
 /// The most `model()` rows [`model`] reads in its one statement.
 const MODEL_ROWS: u32 = 1 << 16;

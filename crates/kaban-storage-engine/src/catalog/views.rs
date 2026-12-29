@@ -35,8 +35,10 @@ impl Catalog {
 
     /// Record now (unix seconds) as the last use of each of `views` (amendment 3.3): one
     /// statement per view on `conn`, outside any transaction. A connection that cannot write
-    /// (a reader's) leaves the rows as they were: the pin itself does not depend on it.
-    pub(super) fn touch_views(&self, conn: &Connection, views: &[ViewName]) {
+    /// (a reader's) leaves the rows as they were: the pin itself does not depend on it. A
+    /// detached pin records its views here; a statement at a code view records its view
+    /// after its read (`query::run`).
+    pub(crate) fn touch_views(&self, conn: &Connection, views: &[ViewName]) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));

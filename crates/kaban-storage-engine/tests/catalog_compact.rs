@@ -715,6 +715,45 @@ fn compaction_retires_the_least_recently_used_views_past_the_retention_but_keeps
 }
 
 #[test]
+fn a_query_at_a_code_view_counts_as_its_use_so_retention_keeps_it() {
+    // Arrange: code views A and B, A last used before B, a retention of one
+    let s = Scratch::new("kaban-t6-compact", "query-use");
+    let store = SqliteStore::open(&s.db(), &s.keys())
+        .unwrap()
+        .with_catalog_config(CatalogCfg {
+            view_retention: 1,
+            ..policy()
+        })
+        .unwrap();
+    let _observed = catalog_testing::install_edge_sediment_class(&store);
+    let (queried, idle) = (code_of('6'), code_of('7'));
+    catalog_testing::append_and_publish_into(&store, &pattern(1, 32), &[&queried]).unwrap();
+    catalog_testing::append_and_publish_into(&store, &pattern(2, 32), &[&idle]).unwrap();
+    catalog_testing::corrupt(
+        &store,
+        &format!(
+            "UPDATE cat_view SET last_used = 100 WHERE name = '{queried}';
+             UPDATE cat_view SET last_used = 200 WHERE name = '{idle}';"
+        ),
+    )
+    .unwrap();
+
+    // Act: a statement at A, the read every code tool makes, then a compaction
+    let statement = kaban_core::Statement {
+        sql: "SELECT 1".into(),
+        params: vec![],
+        view: queried.parse().unwrap(),
+    };
+    store
+        .query(&statement, &kaban_core::QueryLimits::default())
+        .unwrap();
+    let report = catalog_testing::compact(&store, unit(u64::MAX)).unwrap();
+
+    // Assert: the idle view is retired, the queried one kept
+    assert_eq!(report.views_retired, vec![idle], "{report:?}");
+}
+
+#[test]
 fn a_pin_records_when_it_used_its_view_and_a_label_names_a_view() {
     // Arrange
     let s = Scratch::new("kaban-t6-compact", "last-used");

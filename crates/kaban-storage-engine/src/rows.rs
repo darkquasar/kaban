@@ -3,7 +3,11 @@
 //! (`body_codec::read_column`, spec 05 SS-17): plain or encoded, the caller sees the original.
 
 use kaban_core::{Edge, Lifecycle, Node, StoreScope, TypeDef};
+use rusqlite::types::ValueRef;
 use serde_json::Value;
+
+/// The column of [`NODE_COLS`] that holds the body.
+pub(crate) const NODE_BODY: usize = 2;
 
 /// Columns read into a [`Node`], in [`row_node`] order. `status` and `source_session` are frozen
 /// legacy columns (MD-9) and are neither read nor written.
@@ -34,6 +38,27 @@ pub(crate) fn bad_enum(idx: usize, value: &str) -> rusqlite::Error {
         rusqlite::types::Type::Text,
         format!("unexpected state value '{value}'").into(),
     )
+}
+
+/// What decoding the row `r` into one `T` retains, read from the values SQLite holds before any
+/// is decoded or copied: the `T` itself, each text and blob at its length, and the stored body
+/// in column `body` at its decoded length (`body_codec::decoded_len`), so a reader can charge
+/// a row before it allocates the row.
+pub(crate) fn decoded_size<T>(
+    r: &rusqlite::Row<'_>,
+    body: Option<usize>,
+) -> rusqlite::Result<usize> {
+    let mut bytes = size_of::<T>();
+    for idx in 0..r.as_ref().column_count() {
+        let len = match r.get_ref(idx)? {
+            ValueRef::Blob(b) if Some(idx) == body => crate::body_codec::decoded_len(b)
+                .map_or(b.len(), |n| usize::try_from(n).unwrap_or(usize::MAX)),
+            ValueRef::Text(b) | ValueRef::Blob(b) => b.len(),
+            ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+        };
+        bytes = bytes.saturating_add(len);
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn row_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
