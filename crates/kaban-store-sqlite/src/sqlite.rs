@@ -1669,32 +1669,16 @@ impl IngestStore for SqliteStore {
             .sql()?;
         Ok(rows)
     }
-    fn history_document_rows(&self, workspace_id: &str, path: &str) -> Result<Vec<Node>> {
-        // a history Document lists its first version's children only (the first writer keeps
-        // the row): every version's sections and chunks are found by their `PART_OF` edges
-        // (Chunk -> Section -> Document). The path is read from the props, since the body column
-        // holds the encoded text
-        let conn = self.lock();
-        let mut st = conn
-            .prepare_cached(&format!(
-                "WITH version(rid) AS (SELECT n.rid FROM node n WHERE n.kind = 'Document' \
-                 AND {WS_COL} = ?1 AND json_extract(n.props, '$.path') = ?2 \
-                 AND n.lifecycle = 'active' AND NOT {NOT_HISTORY}), \
-                 section(rid) AS (SELECT e.src FROM edge e JOIN version v ON e.dst = v.rid \
-                 WHERE e.rel = 'PART_OF'), \
-                 chunk(rid) AS (SELECT e.src FROM edge e JOIN section s ON e.dst = s.rid \
-                 WHERE e.rel = 'PART_OF') \
-                 SELECT {NODE_COLS} FROM node n WHERE n.rid IN (SELECT rid FROM version \
-                 UNION SELECT rid FROM section UNION SELECT rid FROM chunk) \
-                 AND n.lifecycle = 'active' ORDER BY n.id"
-            ))
-            .sql()?;
-        let rows = st
-            .query_map(params![workspace_id, path], row_node)
-            .sql()?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .sql()?;
-        Ok(rows)
+    fn forget_path(
+        &self,
+        batch: WriteBatch,
+        path: &str,
+        ctx: &WriteCtx,
+    ) -> Result<(BatchReport, Option<String>)> {
+        self.forget_path_impl(batch, path, ctx)
+    }
+    fn path_forgotten(&self, workspace_id: &str, path: &str) -> Result<bool> {
+        batch::path_forgotten(&self.lock(), workspace_id, path)
     }
     fn document_index_summary(
         &self,

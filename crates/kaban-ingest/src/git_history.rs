@@ -33,7 +33,7 @@ use kaban_codegraph::{CodeGraphReader, ReadError, SqliteCodeReader};
 use kaban_core::git;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
-    CommitSha, GraphStore, Lifecycle, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
+    CommitSha, GraphStore, NewNode, NodeId, Op, Producer, ViewName, WriteBatch, WriteCtx,
 };
 use kaban_policy::{AuditSigner, Policy};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::gate::gate_text;
 use crate::hash::gate_path;
-use crate::ids::{commit_id, document_id, history_source_id, hunk_id};
+use crate::ids::{commit_id, history_source_id, hunk_id};
 use crate::mentions::{Dictionary, find_mentions, mention_edges, symbol_dictionary};
 use crate::{
     ChunkConfig, ExtractCtx, Format, GatedPath, IngestConfig, IngestError, PrepareRequest,
@@ -334,8 +334,18 @@ impl Run<'_> {
         }
         ops.append(&mut edges);
         // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
-        self.store
+        let written = self
+            .store
             .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
+        if written.stale_source != 0 {
+            // a path was forgotten after its check above: the store wrote nothing of the commit,
+            // a rerun indexes it without that path
+            self.report.failed.push((
+                sha.to_owned(),
+                "a changed path was forgotten meanwhile".to_owned(),
+            ));
+            return Ok(());
+        }
         self.report.hunks += hunks;
         self.report.commits.push(sha.to_owned());
         Ok(())
@@ -362,16 +372,15 @@ impl Run<'_> {
         };
         let path = &first.path;
         let ws = &self.ctx.workspace_id;
-        let source = history_source_id(ws, self.repo.repo_id, path);
-        // a forgotten path stays forgotten (owner decision 2026-12-29): no version of it, no
-        // rerun's and no newer commit's, is written again
+        // a path forgotten in the workspace stays forgotten (owner decision 2026-12-29): no
+        // version of it is written again, by a rerun, a newer commit or any repository's run
         if self
             .store
-            .get(&document_id(&source), true)?
-            .is_some_and(|d| d.lifecycle != Lifecycle::Active)
+            .path_forgotten(ws.as_str(), path.relative_path())?
         {
             return Ok(Ok(()));
         }
+        let source = history_source_id(ws, self.repo.repo_id, path);
         let bytes = match self.repo.blob(commit.sha.as_str(), path)? {
             Ok(bytes) => bytes,
             Err(e) => return Ok(Err(e)),

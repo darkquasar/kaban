@@ -26,7 +26,8 @@ pub(crate) struct Flags {
     #[arg(long)]
     mode: Option<String>,
     /// Tombstone the ingested document at this workspace-relative path, with its sections
-    /// and chunks (instead of a node id)
+    /// and chunks (instead of a node id). A forgotten path stays forgotten for later history
+    /// runs of every repository in the workspace
     #[cfg(feature = "ingest")]
     #[arg(long, conflicts_with_all = ["id", "mode"])]
     document: Option<String>,

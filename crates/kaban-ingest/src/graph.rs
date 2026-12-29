@@ -631,9 +631,11 @@ pub struct ForgottenDocument {
 /// stored Document and tombstone it with its sections and chunks in one transaction. The
 /// placeholder of a link target and a blocked document are documents too and are forgotten
 /// the same way; the next `ingest` of the file re-creates the ids (same identities). Every
-/// history version of the path (the git history producer's Documents) is forgotten in the
-/// same batch, with all its sections and chunks; their edges stay stored, hidden with their
-/// endpoint, and no later history run writes them again.
+/// history version of the path (the git history producer's Documents, any repository's,
+/// whatever their lifecycle) is forgotten in the same transaction, with all its sections and
+/// chunks; their edges stay stored, hidden with their endpoint, and no later history run of
+/// any repository writes a version of the path again. A purged live row is skipped. Returns
+/// the live Document id when one is stored, else the id of a history Document forgotten.
 ///
 /// # Errors
 /// `Invalid` when the path hits the denylist, `NotFound` when neither a document nor a
@@ -648,39 +650,28 @@ pub fn forget_document(
         .map_err(|_| kaban_api::ApiError::Invalid("path rejected by the denylist".to_owned()))?;
     let ws = &ctx.workspace_id;
     let id = document_id(&SourceId::new(ws, &gated));
-    let live = store.get(&id, true)?;
-    // every history version of the path goes too, whichever repository wrote it (spec 11
-    // T19, owner decision 2026-12-29); a history run never writes a forgotten one again
-    let history = store.history_document_rows(ws.as_str(), gated.relative_path())?;
-    if live.is_none() && history.is_empty() {
-        return Err(kaban_api::ApiError::NotFound(id.to_string()));
-    }
-    let mut ops = live.map_or_else(Vec::new, |node| {
-        forget_document_batch(&ExistingDocument::from_node(&node), &node, ws).ops
+    // a purged row keeps its id, not its content: nothing of it is left to forget
+    let live = store
+        .get(&id, true)?
+        .filter(|n| n.lifecycle != kaban_core::Lifecycle::Purged);
+    let ops = live.as_ref().map_or_else(Vec::new, |node| {
+        forget_document_batch(&ExistingDocument::from_node(node), node, ws).ops
     });
-    let (versions, children): (Vec<&Node>, Vec<&Node>) =
-        history.iter().partition(|n| n.kind == "Document");
-    for version in versions {
-        // its listed children are among `children`, which hold every version's
-        let document = ExistingDocument {
-            section_ids: Vec::new(),
-            chunk_ids: Vec::new(),
-            ..ExistingDocument::from_node(version)
-        };
-        ops.extend(forget_document_batch(&document, version, ws).ops);
-    }
-    ops.extend(
-        children
-            .iter()
-            .filter_map(|n| NodeId::parse(&n.id).ok())
-            .map(|id| Op::Tombstone {
-                id,
-                reason: "forget --document".to_owned(),
-            }),
-    );
-    let report = store.apply_batch(ingest_batch(ws, ops), ctx)?;
+    // every history version of the path goes in the same transaction, whichever repository
+    // wrote it (spec 11 T19, owner decision 2026-12-29); no history run writes one again
+    let forgotten = store.forget_path(ingest_batch(ws, ops), gated.relative_path(), ctx);
+    let (report, version) = match forgotten {
+        Err(kaban_core::StoreError::NotFound(_)) if live.is_none() => {
+            return Err(kaban_api::ApiError::NotFound(id.to_string()));
+        }
+        result => result?,
+    };
     Ok(ForgottenDocument {
-        document_id: id.to_string(),
+        // the live id when stored, else the id of a history Document forgotten
+        document_id: match (&live, version) {
+            (None, Some(version)) => version,
+            _ => id.to_string(),
+        },
         tombstoned: report.tombstoned,
     })
 }

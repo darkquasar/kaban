@@ -17,9 +17,10 @@ use kaban_core::config::Gazetteer;
 use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
-    Actor, ChangeLogStore, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore,
-    IngestStore, MemoryStore, NodeId, QueryLimits, RecallQuery, SqlValue, Statement,
-    TraverseDirection, TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
+    Actor, ChangeLogStore, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, ForgetMode,
+    GraphStore, IngestStore, Lifecycle, MemoryStore, NewNode, NodeId, Op, QueryLimits, RecallQuery,
+    SqlValue, Statement, TraverseDirection, TraverseQuery, ViewName, WorkspaceId, WriteBatch,
+    WriteCtx,
 };
 use kaban_ingest::{
     HistoryRepo, HistoryReport, IngestError, SourceId, WalkConfig, build_dictionary, document_id,
@@ -592,11 +593,38 @@ fn notes_readable(store: &SqliteStore) -> (usize, Vec<String>, usize, usize, usi
     (changed, chunks, mentions(store).len(), touches, recalled)
 }
 
+/// The ids in the first column of `sql`'s rows.
+fn ids(store: &SqliteStore, sql: &str) -> Vec<String> {
+    let statement = Statement {
+        sql: sql.into(),
+        params: Vec::new(),
+        view: ViewName::Main,
+    };
+    let set = store.query(&statement, &QueryLimits::default()).unwrap();
+    set.rows
+        .iter()
+        .map(|r| match &r[0] {
+            SqlValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// The ids of the nodes `PART_OF` `dst`.
+fn parts(store: &SqliteStore, dst: &str) -> Vec<String> {
+    ids(
+        store,
+        &format!("SELECT src FROM edges WHERE rel = 'PART_OF' AND dst = '{dst}'"),
+    )
+}
+
 /// Forgetting a path removes every history version of it with its live Document (owner
-/// decision 2026-12-29): no history document, chunk, chunk `TOUCHES`, `MENTIONS` or recall hit
-/// of the path is readable, and no later history run writes them again, neither over the same
-/// range nor over a range with a newer version of the path. Another path's live Document is
-/// untouched.
+/// decision 2026-12-29), in every repository of the workspace: no history document, chunk
+/// (later versions' and archived ones too), chunk `TOUCHES`, `MENTIONS` or recall hit of the path
+/// is readable, and no later history run writes them again, neither over the same range, nor
+/// over a range with a newer version of the path, nor a first run of another repository. A
+/// history batch that `CHANGES` the forgotten path writes nothing. Another path's live Document
+/// and a node with an authored `PART_OF` to a history Section are untouched.
 #[test]
 fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
     let rig = common::real::rig_on_disk("kaban-git-history", "forget", Policy::empty());
@@ -629,6 +657,52 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
         "the history chunk and the live chunk before the forget"
     );
     assert!(mentions > 0 && touches > 0 && recalled > 0);
+    // a second repository holds both versions, the later one's chunk under new ids
+    let second = try_index(&rig.store, &repo, "second-repo", "HEAD").unwrap();
+    assert!(second.failed.is_empty(), "{:?}", second.failed);
+    let (changed, chunks, ..) = notes_readable(&rig.store);
+    assert_eq!(changed, 2, "one history document per repository");
+    assert_eq!(chunks.len(), 4, "{chunks:?}");
+    let sections: Vec<String> = ids(&rig.store, "SELECT DISTINCT dst FROM \"git:CHANGES\"")
+        .iter()
+        .flat_map(|d| parts(&rig.store, d))
+        .collect();
+    let later = sections
+        .iter()
+        .flat_map(|s| parts(&rig.store, s))
+        .map(|c| NodeId::parse(&c).unwrap())
+        .find(|c| {
+            let text = rig.store.get(c, false).unwrap().unwrap().text;
+            text.contains("BetaFn")
+        })
+        .expect("the later version's history chunk");
+    // an archived history chunk stays readable by id until the forget
+    rig.store
+        .forget(&later, ForgetMode::Archive, &ctx())
+        .unwrap();
+    assert!(rig.store.get(&later, false).unwrap().is_some());
+    // an unrelated node with an authored PART_OF to a history Section
+    let unrelated = NodeId::new();
+    let authored = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            Op::UpsertNode {
+                id: unrelated.clone(),
+                node: NewNode {
+                    kind: "Fact".into(),
+                    text: "an unrelated fact".into(),
+                    ..NewNode::default()
+                },
+            },
+            Op::UpsertEdge {
+                src: unrelated.clone(),
+                dst: NodeId::parse(&sections[0]).unwrap(),
+                rel: "PART_OF".into(),
+                props: None,
+            },
+        ],
+    );
+    rig.store.apply_batch(authored, &ctx()).unwrap();
 
     kaban_ingest::forget_document(
         rig.store.as_ref(),
@@ -637,6 +711,17 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
         "docs/notes.md",
     )
     .unwrap();
+    assert!(
+        rig.store
+            .get(&unrelated, false)
+            .unwrap()
+            .is_some_and(|n| n.lifecycle == Lifecycle::Active),
+        "a node with an authored PART_OF to a history Section is not forgotten"
+    );
+    assert!(
+        rig.store.get(&later, false).unwrap().is_none(),
+        "the archived history chunk is not readable after the forget"
+    );
     let gone = (0, Vec::<String>::new(), 0, 0, 0);
     assert_eq!(
         notes_readable(&rig.store),
@@ -653,10 +738,95 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
         gone,
         "a newer version of the forgotten path is not written"
     );
+    let third = try_index(&rig.store, &repo, "third-repo", "HEAD").unwrap();
+    assert!(third.failed.is_empty(), "{:?}", third.failed);
+    assert_eq!(
+        notes_readable(&rig.store),
+        gone,
+        "a first run of another repository does not restore the forgotten path"
+    );
+    // a history batch checked before the forget and written after it writes nothing
+    let (commit, version) = (NodeId::new(), NodeId::new());
+    let late = WriteBatch::new(
+        WorkspaceId::default(),
+        vec![
+            Op::UpsertNode {
+                id: commit.clone(),
+                node: NewNode {
+                    kind: "git:Commit".into(),
+                    text: "late".into(),
+                    ..NewNode::default()
+                },
+            },
+            Op::UpsertNode {
+                id: version.clone(),
+                node: NewNode {
+                    kind: "Document".into(),
+                    text: "docs/notes.md".into(),
+                    props: Some(serde_json::json!({"path": "docs/notes.md"})),
+                    ..NewNode::default()
+                },
+            },
+            Op::UpsertEdge {
+                src: commit,
+                dst: version.clone(),
+                rel: "git:CHANGES".into(),
+                props: Some(serde_json::json!({"producer": "git_history"})),
+            },
+        ],
+    );
+    let report = rig.store.apply_batch(late, &ctx()).unwrap();
+    assert_eq!(report.stale_source, 1, "{report:?}");
+    assert!(rig.store.get(&version, true).unwrap().is_none());
     assert_eq!(
         other_row(),
         other_before,
         "the other live Document is untouched"
+    );
+}
+
+/// A path with history versions only (no live Document): its forget returns the id of a
+/// history Document it forgot, also when that Document was tombstoned by id first (its
+/// children are found all the same), and a repeat forgets nothing new and is no `NotFound`.
+#[test]
+fn a_history_only_forget_returns_a_forgotten_document_and_repeats() {
+    let s = Scratch::new("kaban-git-history", "forget-history-only");
+    let (repo, _) = fixture(&s);
+    let store = open(&s.path().join("kaban.db"));
+    index(&store, &repo, "HEAD");
+    let root = ids(&store, "SELECT DISTINCT dst FROM \"git:CHANGES\"");
+    assert_eq!(root.len(), 1);
+    let root = NodeId::parse(&root[0]).unwrap();
+    store.forget(&root, ForgetMode::Tombstone, &ctx()).unwrap();
+    let chunks = || {
+        store
+            .list_nodes("Chunk", WorkspaceId::default().as_str(), 0, 500)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.props["path"] == "docs/notes.md")
+            .count()
+    };
+    assert_eq!(
+        chunks(),
+        2,
+        "the children of the tombstoned history Document"
+    );
+
+    let forget =
+        || kaban_ingest::forget_document(store.as_ref(), &Policy::empty(), &ctx(), "docs/notes.md");
+    let first = forget().unwrap();
+    assert_eq!(
+        first.document_id,
+        root.to_string(),
+        "a forgotten Document's id"
+    );
+    assert_eq!(chunks(), 0, "no chunk of the path is readable");
+    assert!(first.tombstoned > 0);
+    let again = forget().unwrap();
+    assert_eq!(
+        (again.document_id, again.tombstoned),
+        (root.to_string(), 0),
+        "a repeat forgets nothing new"
     );
 }
 

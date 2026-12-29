@@ -1304,7 +1304,8 @@ pub enum OutcomeKind {
 /// What a [`WriteBatch`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BatchReport {
-    /// Sources skipped because the producer's expected revision is no longer current.
+    /// Sources skipped because the producer's expected revision is no longer current, or
+    /// history versions of a forgotten path (spec 11 T19): the batch wrote nothing.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stale_source: u32,
     /// Nodes created.

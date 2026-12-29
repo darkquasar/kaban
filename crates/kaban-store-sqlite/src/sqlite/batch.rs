@@ -8,7 +8,8 @@ use crate::rows::bad_enum;
 use crate::sql_error::SqlResultExt;
 use kaban_core::Result;
 use kaban_core::{
-    BatchReport, EdgeDiff, Lifecycle, Op, OutcomeKind, StoreError, WriteBatch, WriteCtx, now_iso,
+    BatchReport, EdgeDiff, Lifecycle, NodeId, Op, OutcomeKind, StoreError, WriteBatch, WriteCtx,
+    now_iso,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
@@ -249,6 +250,89 @@ impl SqliteStore {
         })
     }
 
+    /// The body of [`kaban_core::IngestStore::forget_path`]: the history versions are listed
+    /// inside the write transaction, so a history commit lands wholly before the forget (and is
+    /// forgotten) or after it (and finds the path forgotten).
+    pub(super) fn forget_path_impl(
+        &self,
+        mut batch: WriteBatch,
+        path: &str,
+        ctx: &WriteCtx,
+    ) -> Result<(BatchReport, Option<String>)> {
+        const PAGE: i64 = 500;
+        if ctx.workspace_id != batch.workspace_id {
+            return Err(StoreError::WorkspaceMismatch {
+                ctx: ctx.workspace_id.to_string(),
+                batch: batch.workspace_id.to_string(),
+            });
+        }
+        let ws = ctx.workspace_id.as_str();
+        let tombstones = |ids: &[String]| -> Vec<Op> {
+            ids.iter()
+                .filter_map(|id| NodeId::parse(id).ok())
+                .map(|id| Op::Tombstone {
+                    id,
+                    reason: "forget --document".to_owned(),
+                })
+                .collect()
+        };
+        let mut conn = self.lock();
+        self.catalog.commit(&mut conn, ctx.durability, |txn| {
+            let tx = txn.conn();
+            let roots: Vec<String> = {
+                let mut st = tx
+                    .prepare_cached(&format!(
+                        "SELECT n.id FROM node n WHERE {HISTORY_ROOT} ORDER BY n.id"
+                    ))
+                    .sql()?;
+                let rows = st.query_map(params![ws, path], |r| r.get(0)).sql()?;
+                rows.collect::<rusqlite::Result<_>>().sql()?
+            };
+            if batch.ops.is_empty() && roots.is_empty() {
+                return Err(StoreError::NotFound(path.to_owned()));
+            }
+            let workspace = batch.workspace_id.clone();
+            batch.ops.extend(tombstones(&roots));
+            let mut report = self.apply_batch_body(tx, ws, batch)?;
+            // the versions' sections and chunks by id, a page at a time: a tombstoned page
+            // leaves the listing
+            let parts = format!(
+                "WITH root(rid) AS (SELECT n.rid FROM node n WHERE {HISTORY_ROOT}), \
+                 section(rid) AS (SELECT e.src FROM edge e JOIN root r ON e.dst = r.rid \
+                 JOIN node s ON s.rid = e.src WHERE e.rel = 'PART_OF' \
+                 AND e.producer = 'git_history' AND s.kind = 'Section' AND s.workspace_id = ?1), \
+                 chunk(rid) AS (SELECT e.src FROM edge e JOIN section p ON e.dst = p.rid \
+                 JOIN node c ON c.rid = e.src WHERE e.rel = 'PART_OF' \
+                 AND e.producer = 'git_history' AND c.kind = 'Chunk' AND c.workspace_id = ?1) \
+                 SELECT n.id FROM node n WHERE n.rid IN (SELECT rid FROM section \
+                 UNION SELECT rid FROM chunk) AND n.lifecycle IN ('active', 'archived') LIMIT ?3"
+            );
+            loop {
+                let page: Vec<String> = {
+                    let mut st = tx.prepare_cached(&parts).sql()?;
+                    let rows = st.query_map(params![ws, path, PAGE], |r| r.get(0)).sql()?;
+                    rows.collect::<rusqlite::Result<_>>().sql()?
+                };
+                if page.is_empty() {
+                    break;
+                }
+                let part = self.apply_batch_body(
+                    tx,
+                    ws,
+                    WriteBatch::new(workspace.clone(), tombstones(&page)),
+                )?;
+                if part.tombstoned == 0 {
+                    break;
+                }
+                report.tombstoned += part.tombstoned;
+                report.outbox_first_seq = report.outbox_first_seq.or(part.outbox_first_seq);
+                report.outbox_last_seq = part.outbox_last_seq.or(report.outbox_last_seq);
+            }
+            crate::changelog::record_terminal(tx, ctx)?;
+            Ok((report, roots.into_iter().next()))
+        })
+    }
+
     /// Shared transaction body: callers retain lock/transaction ownership. `ws` is the batch's
     /// workspace, borrowed from the caller's checked context (a workspace id is never copied).
     pub(crate) fn apply_batch_body(
@@ -258,7 +342,8 @@ impl SqliteStore {
         mut batch: WriteBatch,
     ) -> Result<BatchReport> {
         let batch_producer = batch.edge_diff.producer();
-        let stale_source = super::artifacts::stale_sources(tx, &batch)?;
+        let stale_source =
+            super::artifacts::stale_sources(tx, &batch)? + forgotten_versions(tx, ws, &batch)?;
         if stale_source != 0 {
             return Ok(BatchReport {
                 stale_source,
@@ -474,4 +559,70 @@ impl Scored {
             len: int("len"),
         }
     }
+}
+
+/// A history version of the path `?2` in the workspace `?1` (spec 11 T19), whatever its
+/// lifecycle short of purged: a Document of the path that a `git_history` `CHANGES` edge from a
+/// Commit of the workspace targets. The path is read from the props (the body is encoded).
+const HISTORY_ROOT: &str = "n.kind = 'Document' AND n.workspace_id = ?1 \
+     AND json_extract(n.props, '$.path') = ?2 AND n.lifecycle != 'purged' AND EXISTS (\
+     SELECT 1 FROM edge h JOIN node c ON c.rid = h.src WHERE h.dst = n.rid \
+     AND h.rel = 'git:CHANGES' AND h.producer = 'git_history' AND c.kind = 'git:Commit' \
+     AND c.workspace_id = ?1)";
+
+/// [`kaban_core::IngestStore::path_forgotten`]: a hidden Document of the path that a
+/// `git_history` `CHANGES` edge targets or that carries the `forgotten` mark of the document
+/// pipeline's `forget --document`.
+pub(super) fn path_forgotten(conn: &Connection, ws: &str, path: &str) -> Result<bool> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM node n WHERE n.kind = 'Document' \
+             AND n.workspace_id = ?1 AND json_extract(n.props, '$.path') = ?2 \
+             AND n.lifecycle IN ('tombstoned', 'purged') \
+             AND (json_extract(n.props, '$.forgotten') = 1 OR EXISTS (SELECT 1 FROM edge h \
+             WHERE h.dst = n.rid AND h.rel = 'git:CHANGES' AND h.producer = 'git_history')))",
+        )
+        .sql()?;
+    st.query_row(params![ws, path], |r| r.get(0)).sql()
+}
+
+/// How many `git:CHANGES` edges of `batch` target a version of a forgotten path, checked inside
+/// the batch's transaction (spec 11 T19): the target's path comes from the batch's upsert of it,
+/// else from its stored row.
+fn forgotten_versions(tx: &Connection, ws: &str, batch: &WriteBatch) -> Result<u32> {
+    let mut forgotten = 0;
+    for op in &batch.ops {
+        let Op::UpsertEdge { dst, rel, .. } = op else {
+            continue;
+        };
+        if rel != "git:CHANGES" {
+            continue;
+        }
+        let upserted = batch.ops.iter().find_map(|op| match op {
+            Op::UpsertNode { id, node } if id == dst => node
+                .props
+                .as_ref()
+                .and_then(|p| p["path"].as_str())
+                .map(str::to_owned),
+            _ => None,
+        });
+        let path = match upserted {
+            Some(path) => Some(path),
+            None => tx
+                .query_row(
+                    "SELECT json_extract(props, '$.path') FROM node WHERE id = ?1 AND workspace_id = ?2",
+                    params![dst.as_str(), ws],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .sql()?
+                .flatten(),
+        };
+        if let Some(path) = path
+            && path_forgotten(tx, ws, &path)?
+        {
+            forgotten += 1;
+        }
+    }
+    Ok(forgotten)
 }

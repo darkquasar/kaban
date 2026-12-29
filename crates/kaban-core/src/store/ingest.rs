@@ -301,14 +301,34 @@ pub trait IngestStore: Send + Sync {
         kind: &str,
         workspace_id: &str,
     ) -> Result<DocumentIndexSummary>;
-    /// The active rows of every history version of `path` inside `workspace_id` (spec 11 T19,
-    /// path forget): each Document a `git:CHANGES` edge targets whose text is `path`, whichever
-    /// repository wrote it, and the Sections and Chunks `PART_OF` it, ordered by id. Another
-    /// workspace's rows never are (S6).
+    /// `forget --document <path>` in one write transaction (spec 11 T19, owner decision
+    /// 2026-12-29): apply `batch` (the live Document's forget, no ops when none is stored) and
+    /// tombstone every history version of `path` in the batch's workspace, whichever repository
+    /// wrote it and whatever its lifecycle (a stored, not purged Document that a `git_history`
+    /// `CHANGES` edge from a Commit targets), with the active and archived Sections and Chunks
+    /// of its `git_history` `PART_OF` edges (Chunk -> Section -> Document). The versions are
+    /// listed inside the transaction and their children tombstoned by id, a page at a time.
+    /// Returns the report (`tombstoned` summed) and the smallest id of a history Document
+    /// (`None` when no version is stored).
+    ///
+    /// # Errors
+    /// `NotFound` when `batch` has no ops and no version is stored (nothing is written),
+    /// `WorkspaceMismatch`, the batch's own errors, backend errors.
+    fn forget_path(
+        &self,
+        batch: WriteBatch,
+        path: &str,
+        ctx: &WriteCtx,
+    ) -> Result<(BatchReport, Option<String>)>;
+    /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): a tombstoned or purged
+    /// Document of the path that a `git_history` `CHANGES` edge targets (any repository's
+    /// version) or that carries the `forgotten` mark of `forget --document`. The history
+    /// producer writes no version of a forgotten path, and a batch that `CHANGES` one writes
+    /// nothing and reports it in `stale_source`.
     ///
     /// # Errors
     /// Backend errors.
-    fn history_document_rows(&self, workspace_id: &str, path: &str) -> Result<Vec<Node>>;
+    fn path_forgotten(&self, workspace_id: &str, path: &str) -> Result<bool>;
 
     // C4.2 `kaban doctor` (core-spec §7; M4-19): the maintenance checks and the one maintenance
     // operation behind the diagnostic report. Busy and corrupt are outcomes, not errors, so
