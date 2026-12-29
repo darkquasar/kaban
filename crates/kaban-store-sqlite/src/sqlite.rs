@@ -426,13 +426,20 @@ impl SqliteStore {
         self.catalog.verify(&self.lock())
     }
 
-    /// Bind validated recall settings.
+    /// Bind validated recall settings: the loader's checks, `expand_cap` 1 to 1500 among them.
     /// # Errors
-    /// Invalid ranking configuration.
+    /// Invalid ranking configuration or graph cap.
     pub fn with_recall_config(mut self, recall: kaban_core::config::Recall) -> Result<Self> {
         recall.effective_rrf_k().map_err(|_| {
             StoreError::InvalidName("recall.fusion".into(), "invalid_configuration")
         })?;
+        let ceiling = kaban_core::config::Recall::default().expand_cap;
+        if recall.expand_cap == 0 || recall.expand_cap > ceiling {
+            return Err(StoreError::InvalidName(
+                "recall.expand_cap".into(),
+                "invalid_configuration",
+            ));
+        }
         self.recall = recall;
         self.configure_index();
         Ok(self)
@@ -1277,7 +1284,10 @@ impl MemoryStore for SqliteStore {
         anchors::coderefs_by_symbol(&self.lock(), p, key)
     }
     fn stats(&self, workspace_id: Option<&str>) -> Result<Value> {
-        let conn = self.lock();
+        let guard = self.lock();
+        // one read transaction: the counts, the file size and the schema version read one state
+        // of the database while another handle commits (review T18 end)
+        let conn = guard.unchecked_transaction().sql()?;
         // nodes inside the workspace, edges with both endpoints inside (review R1-5); the file
         // size is global and labelled as such
         let (by_kind, by_rel) = crate::query::memory::stats_counts(&conn, workspace_id)?;
