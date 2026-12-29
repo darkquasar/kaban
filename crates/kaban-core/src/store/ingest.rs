@@ -301,6 +301,14 @@ pub trait IngestStore: Send + Sync {
         kind: &str,
         workspace_id: &str,
     ) -> Result<DocumentIndexSummary>;
+    /// The active rows of every history version of `path` inside `workspace_id` (spec 11 T19,
+    /// path forget): each Document a `git:CHANGES` edge targets whose text is `path`, whichever
+    /// repository wrote it, and the Sections and Chunks `PART_OF` it, ordered by id. Another
+    /// workspace's rows never are (S6).
+    ///
+    /// # Errors
+    /// Backend errors.
+    fn history_document_rows(&self, workspace_id: &str, path: &str) -> Result<Vec<Node>>;
 
     // C4.2 `kaban doctor` (core-spec §7; M4-19): the maintenance checks and the one maintenance
     // operation behind the diagnostic report. Busy and corrupt are outcomes, not errors, so

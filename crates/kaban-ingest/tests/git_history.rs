@@ -18,8 +18,8 @@ use kaban_core::git::GIT_CANDIDATES;
 use kaban_core::process::{Exec, InheritedFds};
 use kaban_core::{
     Actor, ChangeLogStore, CodeKind, CodeLayerInput, CodeNode, CodeRange, CommitSha, GraphStore,
-    IngestStore, MemoryStore, NodeId, QueryLimits, SqlValue, Statement, TraverseDirection,
-    TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
+    IngestStore, MemoryStore, NodeId, QueryLimits, RecallQuery, SqlValue, Statement,
+    TraverseDirection, TraverseQuery, ViewName, WorkspaceId, WriteBatch, WriteCtx,
 };
 use kaban_ingest::{
     HistoryRepo, HistoryReport, IngestError, SourceId, WalkConfig, build_dictionary, document_id,
@@ -547,6 +547,117 @@ fn history_documents_leave_the_live_document_untouched() {
         .filter(|d| d.text == "docs/notes.md")
         .count();
     assert_eq!(notes, 1, "the live document only");
+}
+
+/// What a reader can still find of `docs/notes.md`: the history documents a commit `CHANGES`,
+/// the path's chunk texts, the `MENTIONS` edges, the hunks' chunk `TOUCHES` and the recall hits
+/// carrying its first version's text.
+fn notes_readable(store: &SqliteStore) -> (usize, Vec<String>, usize, usize, usize) {
+    let ws = WorkspaceId::default();
+    let changed = store
+        .query(
+            &Statement {
+                sql: "SELECT DISTINCT dst FROM \"git:CHANGES\"".into(),
+                params: Vec::new(),
+                view: ViewName::Main,
+            },
+            &QueryLimits::default(),
+        )
+        .unwrap()
+        .rows
+        .len();
+    let mut chunks: Vec<_> = store
+        .list_nodes("Chunk", ws.as_str(), 0, 500)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.props["path"] == "docs/notes.md")
+        .map(|c| c.text)
+        .collect();
+    chunks.sort();
+    let touches = facts(store)
+        .edges
+        .iter()
+        .filter(|e| e.1 == "git:TOUCHES" && e.2 == "Chunk")
+        .count();
+    let recalled = store
+        .recall(&RecallQuery {
+            query: "returns ten".to_owned(),
+            limit: 50,
+            ..RecallQuery::default()
+        })
+        .unwrap()
+        .iter()
+        .filter(|h| h.node.text.contains("returns ten"))
+        .count();
+    (changed, chunks, mentions(store).len(), touches, recalled)
+}
+
+/// Forgetting a path removes every history version of it with its live Document (owner
+/// decision 2026-12-29): no history document, chunk, chunk `TOUCHES`, `MENTIONS` or recall hit
+/// of the path is readable, and no later history run writes them again, neither over the same
+/// range nor over a range with a newer version of the path. Another path's live Document is
+/// untouched.
+#[test]
+fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
+    let rig = common::real::rig_on_disk("kaban-git-history", "forget", Policy::empty());
+    let (repo, shas) = fixture(&rig.root);
+    std::fs::write(repo.join("docs/other.md"), "# Other\n\nkept as it is.\n").unwrap();
+    let mut cfg = WalkConfig::new(repo.clone());
+    cfg.roots = vec![repo.join("docs")];
+    rig.run_with(&cfg);
+    import_view(&rig.store, &shas[0], 0, 6);
+    import_view(&rig.store, &shas[1], 0, 6);
+    import_view(&rig.store, &shas[2], 1, 5);
+    let other = document_id(&SourceId::new(
+        &WorkspaceId::default(),
+        &gate_path(&Policy::empty(), "docs/other.md").unwrap(),
+    ));
+    let other_row = || serde_json::to_value(rig.store.get(&other, false).unwrap()).unwrap();
+    let other_before = other_row();
+    assert!(!other_before.is_null(), "the other live document");
+
+    // the first version only: the third commit's newer version comes later
+    index(&rig.store, &repo, &shas[1]);
+    let (changed, chunks, mentions, touches, recalled) = notes_readable(&rig.store);
+    assert_eq!(changed, 1, "the history document before the forget");
+    assert_eq!(
+        chunks,
+        [
+            "alpha_fn returns ten.",
+            "alpha_fn returns ten.\nBetaFn returns nothing."
+        ],
+        "the history chunk and the live chunk before the forget"
+    );
+    assert!(mentions > 0 && touches > 0 && recalled > 0);
+
+    kaban_ingest::forget_document(
+        rig.store.as_ref(),
+        &Policy::empty(),
+        &ctx(),
+        "docs/notes.md",
+    )
+    .unwrap();
+    let gone = (0, Vec::<String>::new(), 0, 0, 0);
+    assert_eq!(
+        notes_readable(&rig.store),
+        gone,
+        "no version of the forgotten path is readable"
+    );
+
+    index(&rig.store, &repo, &shas[1]);
+    assert_eq!(notes_readable(&rig.store), gone, "a rerun restores nothing");
+    let report = index(&rig.store, &repo, "HEAD");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(
+        notes_readable(&rig.store),
+        gone,
+        "a newer version of the forgotten path is not written"
+    );
+    assert_eq!(
+        other_row(),
+        other_before,
+        "the other live Document is untouched"
+    );
 }
 
 /// A later view naming a mentioned symbol twice changes no stored mention: the unchanged chunk
