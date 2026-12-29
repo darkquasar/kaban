@@ -54,6 +54,17 @@ const TRUSTED_INTERNAL_SITES: [&str; 3] = [
 /// such as `/bin/sh -c 'exec "$0"'`.
 const GIT_SITES: [&str; 1] = ["crates/kaban-core/src/git.rs"];
 
+/// The admission of a strict git (`trusted_git`): besides the runner, the one production file
+/// that may name the candidate list `GIT_CANDIDATES` (a launcher built on it is a second runner).
+const GIT_ADMISSION: &str = "crates/kaban-index/src/identity_cli.rs";
+
+/// The one exempt `"git"` literal: the bench placeholder's display name (no program; W5 fills
+/// `kaban bench git`), matched as this exact file and trimmed line only.
+const GIT_STUB: (&str, &str) = (
+    "crates/kaban/src/bench/git.rs:",
+    ": super::not_delivered(\"git\")",
+);
+
 /// The workspace root: this crate's manifest directory is `<root>/crates/kaban`.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -380,15 +391,33 @@ fn no_trusted_internal_outside_runners() {
 fn git_has_one_runner() {
     let root = workspace_root();
     let files = sources(&root, false);
-    // a bench's display name (`not_delivered("git")`) names no program
-    let hit = |l: &str| {
-        (l.contains("\"git\"") && !l.contains("not_delivered("))
+    let launch = |l: &str| {
+        l.contains("\"git\"")
             || l.contains("/git\"")
             || ["fn git(", "fn git_with(", "fn git_show"]
                 .iter()
                 .any(|d| l.contains(d))
     };
-    let found = scan(&root, &files, &GIT_SITES, hit);
+    let candidates = |l: &str| has_word(l, "GIT_CANDIDATES");
+    let hit = |l: &str| launch(l) || candidates(l);
+    assert!(
+        hit("let refused = not_delivered(\"x\"); spawn(\"git\")"),
+        "a `not_delivered(` call hides no git program on its line"
+    );
+    assert!(
+        hit("for candidate in kaban_core::git::GIT_CANDIDATES {"),
+        "the candidate list is a git launcher outside the admission"
+    );
+    let mut found: Vec<String> = scan(&root, &files, &GIT_SITES, launch)
+        .into_iter()
+        .filter(|f| !(f.starts_with(GIT_STUB.0) && f.ends_with(GIT_STUB.1)))
+        .collect();
+    found.extend(scan(
+        &root,
+        &files,
+        &[GIT_SITES[0], GIT_ADMISSION],
+        candidates,
+    ));
     assert!(
         found.is_empty(),
         "git launched outside the git runner (DEL-06; allowed: {GIT_SITES:?}):\n{}",
@@ -396,7 +425,7 @@ fn git_has_one_runner() {
     );
     let runner = fs::read_to_string(root.join(GIT_SITES[0])).unwrap();
     assert!(
-        !violations(Path::new("git.rs"), &runner, hit).is_empty(),
+        !violations(Path::new("git.rs"), &runner, launch).is_empty(),
         "the runner names git (the lint sees real sites)"
     );
 }
