@@ -9,7 +9,9 @@ use crate::ontology::validate_kind_props;
 use crate::types::{CodeRefWire, RememberRequest, RememberResponse, RememberStatus};
 use kaban_codegraph::HeadInput;
 use kaban_core::ontology::resolve::normalise_stored;
-use kaban_core::{CodeRef, LinkReq, NewNode, NodeId, RememberOutcome, StoreScope, WorkspaceId};
+use kaban_core::{
+    CodeRef, LinkReq, NewNode, Node, NodeId, RememberOutcome, StoreScope, WorkspaceId,
+};
 use std::sync::Arc;
 
 const MAX_TAGS: usize = 32;
@@ -241,30 +243,11 @@ impl KabanApi {
         match outcome {
             RememberOutcome::Created(node) => {
                 let seq = ctx.terminal_seq();
-                // candidates are records of the same kind (the key is title and scope only)
-                let candidate_duplicates = match &node.dup_key {
-                    Some(k) => self
-                        .store
-                        .find_dup_key(&node.workspace_id, k)?
-                        .iter()
-                        .filter(|d| d.id != node.id && d.kind == node.kind)
-                        .filter_map(|d| self.project(d, false, None))
-                        .collect(),
-                    None => Vec::new(),
+                let read = match &node.dup_key {
+                    Some(k) => self.store.find_dup_key(&node.workspace_id, k),
+                    None => Ok(Vec::new()),
                 };
-                let receipt = self.committed_receipt(seq);
-                Ok(RememberResponse {
-                    status: RememberStatus::Created,
-                    id: node.id,
-                    kind: node.kind,
-                    redactions: red,
-                    links: Some(links.len()),
-                    links_created: links.len(),
-                    links_ignored: false,
-                    fields_ignored: Vec::new(),
-                    candidate_duplicates,
-                    receipt,
-                })
+                Ok(self.created(node, read, red, links.len(), seq))
             }
             RememberOutcome::Existing {
                 node,
@@ -283,6 +266,41 @@ impl KabanApi {
                 // a no-op write holds at the head like any other (SS-10)
                 receipt: self.committed_receipt(ctx.terminal_seq()),
             }),
+        }
+    }
+
+    /// The response of a committed create (`seq` its terminal position) from `read`, the
+    /// near-duplicate read that follows the commit: candidates are records of the same kind
+    /// (the key is title and scope only). The write stands when the read fails (SS-10): the
+    /// failure is logged and no candidate is listed.
+    fn created(
+        &self,
+        node: Node,
+        read: kaban_core::Result<Vec<Node>>,
+        redactions: Vec<String>,
+        links: usize,
+        seq: Option<u64>,
+    ) -> RememberResponse {
+        let read = read.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "near-duplicate candidates could not be read after a commit");
+            Vec::new()
+        });
+        let candidate_duplicates = read
+            .iter()
+            .filter(|d| d.id != node.id && d.kind == node.kind)
+            .filter_map(|d| self.project(d, false, None))
+            .collect();
+        RememberResponse {
+            status: RememberStatus::Created,
+            id: node.id,
+            kind: node.kind,
+            redactions,
+            links: Some(links),
+            links_created: links,
+            links_ignored: false,
+            fields_ignored: Vec::new(),
+            candidate_duplicates,
+            receipt: self.committed_receipt(seq),
         }
     }
 
@@ -408,4 +426,47 @@ impl KabanApi {
 /// Whether a ref needs the head: a `snapshot_commit` shorter than 40 hex (canonicalisation).
 fn needs_head(w: &CodeRefWire) -> bool {
     w.snapshot_commit.as_deref().is_some_and(|c| c.len() < 40)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // test code: failures are the assertion
+
+    use super::*;
+    use crate::types::WriteOutcome;
+    use kaban_core::{MemoryStore, StoreError};
+    use kaban_policy::Policy;
+    use kaban_store_sqlite::SqliteStore;
+
+    /// A create stands when the near-duplicate read after its commit fails (review M7): the
+    /// response is `created` with the committed receipt and no candidates, never the error a
+    /// transport answers with a `rejected` receipt; the failure is logged.
+    #[test]
+    fn a_failed_candidate_read_after_the_commit_keeps_the_created_outcome() {
+        let store = Arc::new(SqliteStore::open_memory().unwrap());
+        let signer = store.signer();
+        let api = KabanApi::new(store.clone(), Policy::empty(), signer);
+        let made = api
+            .remember(RememberRequest {
+                kind: "Fact".into(),
+                text: "the wren nests low".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let node = store
+            .get(&NodeId::parse(&made.id).unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let refused = StoreError::QueryRefused {
+            construct: "generation".into(),
+            reason: "the memory graph changed while it was read".into(),
+        };
+
+        let r = api.created(node, Err(refused), Vec::new(), 0, made.receipt.seq);
+
+        assert_eq!(r.status, RememberStatus::Created);
+        assert_eq!(r.id, made.id);
+        assert_eq!(r.receipt.outcome, WriteOutcome::Committed);
+        assert!(r.candidate_duplicates.is_empty());
+    }
 }
