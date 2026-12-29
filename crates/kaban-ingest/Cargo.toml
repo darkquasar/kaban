@@ -32,6 +32,7 @@ watch = []
 kaban-core.workspace = true
 kaban-policy.workspace = true
 kaban-api.workspace = true
+kaban-codegraph.workspace = true  # `SqliteCodeReader::at` over each commit's code view (spec 11 T19)
 blake3.workspace = true
 ignore.workspace = true
 globset.workspace = true
@@ -56,6 +57,7 @@ pdf_oxide = { workspace = true, optional = true }       # `pdf` (DI2.1; the one 
 
 [dev-dependencies]
 kaban-store-sqlite.workspace = true
+kaban-vtab = { workspace = true, features = ["process-bootstrap"] } # the query allocator before the first SQLite call (the code view reads of `git_history`)
 tracing-subscriber.workspace = true
 insta.workspace = true        # snapshots of `Extracted` over the Markdown fixtures (DI1.2)
 proptest.workspace = true     # gate properties (DI1.4)
