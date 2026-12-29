@@ -2891,7 +2891,7 @@ fn index_go_drivers_real() {
         );
         assert!(counts["files"].as_u64().unwrap() > 0);
     }
-    // the second run: the same commit imports again
+    // the second run: a replay of the live commit writes nothing and reports the stored layer
     let out = kaban_index(
         &home,
         &[
@@ -2903,7 +2903,7 @@ fn index_go_drivers_real() {
         ],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(json(&out)["class"].is_null());
+    assert_eq!(json(&out)["class"], "already_indexed", "{}", json(&out));
     // evidence run: cgo as the caller's (unset: Go autodetects); files and occurrences must
     // still equal the golden, the implementation-dependent counts are printed
     let out = kaban_index(&home, &["purge-derived", "--repo", repo.to_str().unwrap()]);
