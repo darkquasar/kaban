@@ -14,6 +14,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{SqliteStore, Tenant};
 
+pub(super) const FORGOTTEN_HISTORY_PREFIX: &str = "forgotten_history:";
+
 /// What every purge's post-commit hygiene leaves behind (SS-03): the freed pages and their
 /// bytes, until a VACUUM (`kaban doctor --optimize --vacuum`) rebuilds the file.
 const FREE_PAGE_RESIDUE: &str = "free-page residue until VACUUM";
@@ -153,13 +155,17 @@ impl SqliteStore {
             // `Lifecycle` is `non_exhaustive`: the table refuses anything it does not know
             _ => {}
         }
-        let props: serde_json::Value = serde_json::from_str(&props)?;
-        if props["history"].as_bool() == Some(true)
-            && let Some(path) = props["path"].as_str()
-            && super::batch::path_forgotten(conn, tenant.ws, path)?
-        {
+        let forgotten: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key=?1)",
+                [format!("{FORGOTTEN_HISTORY_PREFIX}{id}")],
+                |r| r.get(0),
+            )
+            .sql()?;
+        if forgotten {
             return Err(StoreError::InvalidName("document".into(), "forgotten"));
         }
+        let props: serde_json::Value = serde_json::from_str(&props)?;
         let owner = props.get("owner").and_then(serde_json::Value::as_str);
         kaban_core::reconciliation_transition(lifecycle, &kind, owner)?;
         conn.execute(

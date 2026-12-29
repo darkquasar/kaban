@@ -1839,3 +1839,36 @@ fn a_link_with_a_conflicting_producer_prop_stays_authored_against_producer_batch
         Some("authored")
     );
 }
+
+#[test]
+fn archived_fact_is_a_kind_mismatch_for_a_history_document() {
+    let store = SqliteStore::open_memory().unwrap();
+    let fact = NodeId::new();
+    let commit = NodeId::new();
+    store
+        .apply_batch(batch(vec![upsert(&fact, "Fact", "accounting")]), &ctx())
+        .unwrap();
+    store
+        .forget(&fact, kaban_core::ForgetMode::Archive, &ctx())
+        .unwrap();
+    let mut history = batch(vec![
+        upsert(&commit, "git:Commit", "revise notes"),
+        Op::UpsertNode {
+            id: fact.clone(),
+            node: NewNode {
+                props: Some(serde_json::json!({"history":true, "path":"notes.md"})),
+                ..node("Document", "notes.md")
+            },
+        },
+        edge(&commit, &fact, "git:CHANGES"),
+    ]);
+    history.edge_diff = EdgeDiff::Owned {
+        producer: kaban_core::Producer::GitHistory,
+    };
+    let result = store.apply_history_batch(history, &ctx());
+    assert!(
+        matches!(result, Err(StoreError::KindMismatch { stored, requested, .. }) if stored == "Fact" && requested == "Document"),
+        "archived Fact bypassed kind validation"
+    );
+    assert!(store.get(&commit, true).unwrap().is_none());
+}

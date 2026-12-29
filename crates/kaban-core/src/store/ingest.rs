@@ -188,8 +188,15 @@ pub trait IngestStore: Send + Sync {
     /// # Errors
     /// `WorkspaceMismatch`, `UnknownKind`, `UnknownRel`, `EndpointNotAllowed`, `SelfLink`,
     /// `NotFound` (unknown, purged or other-workspace id), `KindMismatch`, `InvalidTransition`
-    /// or a backend error.
+    /// or a backend error. A node carrying the reserved `history` property is refused
+    /// with `InvalidName("history", "reserved")`, regardless of producer stamps.
     fn apply_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport>;
+    /// Apply a commit prepared by git-history ingest. Only this writer may insert
+    /// Documents, Sections and Chunks carrying the reserved `history: true` property.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::apply_batch`].
+    fn apply_history_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport>;
     /// Re-judge one batch of stored rows against `policy_version` in one write transaction
     /// (core-spec S4; core-plan C2.7), resuming at `at` (the previous batch's
     /// [`RescanReport::cursor`], [`RescanCursor::Start`] to begin a run); the caller loops
@@ -326,9 +333,9 @@ pub trait IngestStore: Send + Sync {
     /// Whether `path` is forgotten in `workspace_id` (spec 11 T19): the forget key that
     /// [`Self::forget_path`] records is stored, whatever became of the forgotten rows (a live
     /// Document ingested again does not unforget the path). The history producer writes no
-    /// version of a forgotten path, and a batch whose `git_history` `CHANGES` targets one
-    /// (using the target's path after the node operations) writes nothing and reports it in
-    /// `stale_source`.
+    /// version of a forgotten path. A batch that inserts a marked row for that path or
+    /// targets it with a `git_history` `CHANGES` edge (using the retained target path)
+    /// writes nothing and reports it in `stale_source`.
     ///
     /// # Errors
     /// Backend errors.

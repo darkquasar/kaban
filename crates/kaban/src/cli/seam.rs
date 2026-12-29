@@ -127,7 +127,18 @@ where
         }
         Err(e) => {
             // error text is free text: masked for redact rules, replaced on a reject hit
-            let text = api.gate_response_text(&e.to_string()).map_or_else(
+            let (message, code) = match &e {
+                ApiError::Store(kaban_core::StoreError::InvalidName(field, "stale"))
+                    if tool == "forget" && field == "document" =>
+                {
+                    (
+                        "Document changed during forget. Retry the command.".to_owned(),
+                        ExitCode::from(EXIT_STORE_ERROR),
+                    )
+                }
+                _ => (e.to_string(), output::exit_code(&e)),
+            };
+            let text = api.gate_response_text(&message).map_or_else(
                 |_| ERROR_WITHHELD.to_owned(),
                 |safe| format!("error: {safe}"),
             );
@@ -138,7 +149,7 @@ where
             {
                 output::print_error(&format!("receipt: {document}"));
             }
-            output::exit_code(&e)
+            code
         }
     }
 }
@@ -255,5 +266,35 @@ mod tests {
             "no error text and no document on stdout: {stdout:?}"
         );
         assert_eq!(out.status.code(), Some(5), "exit 5: {stdout:?} {stderr:?}");
+    }
+
+    #[test]
+    fn stale_document_forget_prints_retry_guidance_and_exits_5() {
+        const CHILD: &str = "KABAN_FORGET_STALE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let store = std::sync::Arc::new(SqliteStore::open_memory().unwrap());
+            let api = KabanApi::new(store.clone(), kaban_policy::Policy::empty(), store.signer());
+            let code = run_write_tool::<Value, Value, _>(
+                &api,
+                "forget",
+                serde_json::json!({"document": "notes.md"}),
+                Format::Compact,
+                |_, _| Err(kaban_core::StoreError::InvalidName("document".into(), "stale").into()),
+            );
+            assert_eq!(code, ExitCode::from(EXIT_STORE_ERROR));
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.lines().next(),
+            Some("error: Document changed during forget. Retry the command.")
+        );
+        assert!(out.status.success(), "{stderr}");
     }
 }

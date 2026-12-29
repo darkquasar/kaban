@@ -657,9 +657,9 @@ pub fn forget_document(
     let id = document_id(&SourceId::new(ws, &gated));
     for _ in 0..TRIES {
         // a purged row keeps its id, not its content: nothing of it is left to forget
-        let live = store
-            .get(&id, true)?
-            .filter(|n| n.lifecycle != kaban_core::Lifecycle::Purged);
+        let live = store.get(&id, true)?.filter(|n| {
+            n.workspace_id == ws.as_str() && n.lifecycle != kaban_core::Lifecycle::Purged
+        });
         let ops = live.as_ref().map_or_else(Vec::new, |node| {
             forget_document_batch(&ExistingDocument::from_node(node), node, ws).ops
         });

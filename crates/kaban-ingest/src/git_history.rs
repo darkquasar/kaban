@@ -1,6 +1,6 @@
 //! The git history producer (spec 11 T19, GIT-01..03, PC-16): every commit of a revision range
 //! becomes a `Commit` row, each changed line range of its diff a `Hunk` row, written through
-//! `apply_batch` one commit at a time, oldest first.
+//! `apply_history_batch` one commit at a time, oldest first.
 //!
 //! ```text
 //!   index_history(range)                              a shallow repository is refused
@@ -15,7 +15,7 @@
 //!     |     Hunk -TOUCHES-> chunks in its byte span, Chunk -MENTIONS-> view symbols it names
 //!     |     (one dictionary per commit of the view's identifier-like symbol names)
 //!     v
-//!   apply_batch (EdgeDiff::None, edges stamped git_history)  =>  main, visible at commit
+//!   apply_history_batch (EdgeDiff::None, edges stamped git_history)  =>  main, visible at commit
 //! ```
 //!
 //! Every write is additive: a batch upserts rows under derived ids and names no edge diff, so a
@@ -349,7 +349,7 @@ impl Run<'_> {
         // `WriteBatch::new` keeps `EdgeDiff::None`: nothing older is ever deleted
         let written = self
             .store
-            .apply_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
+            .apply_history_batch(WriteBatch::new(ws.clone(), ops), self.ctx)?;
         if written.stale_source != 0 {
             // A path was forgotten or its Document became inactive during preparation.
             self.report.failed.push((

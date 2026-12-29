@@ -382,3 +382,34 @@ async fn submitted_edges_score_their_record_confidence_for_score_filtered_traver
     assert_eq!(derived.len(), 1, "{derived:?}");
     assert_eq!(derived[0].2, Some(0.8), "{derived:?}");
 }
+
+#[tokio::test]
+async fn reserved_history_skips_only_its_record() {
+    let rig = common::real::rig("kaban-submit", "reserved-history");
+    std::fs::write(rig.root.join("a.md"), "# Inventory\n\nTwo entries.\n").unwrap();
+    let api = api(&rig);
+    let prepared = brief(&api, &rig.root, "a.md", &IngestOpts::default())
+        .await
+        .unwrap();
+    let report = submit(
+        &api,
+        &rig.root,
+        json!({"job":prepared.job, "records":[
+            {"local_id":"valid","kind":"Fact","text":"First entry."},
+            {"local_id":"marked","kind":"Fact","text":"Second entry.","props":{"history":true}}
+        ]}),
+    )
+    .await
+    .expect("reserved history discarded the valid sibling");
+    assert_eq!(
+        report["skipped"],
+        json!([{"local_id":"marked","reason":"invalid_props","field":"props.history"}])
+    );
+    assert_eq!(report["created"], 1);
+    assert_eq!(report["records"][0]["local_id"], "valid");
+    let id = NodeId::parse(report["records"][0]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        rig.store.get(&id, false).unwrap().unwrap().text,
+        "First entry."
+    );
+}

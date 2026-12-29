@@ -786,7 +786,7 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
             },
         ],
     );
-    let report = rig.store.apply_batch(late, &ctx()).unwrap();
+    let report = rig.store.apply_history_batch(late, &ctx()).unwrap();
     assert_eq!(report.stale_source, 1, "{report:?}");
     assert!(rig.store.get(&version, true).unwrap().is_none());
     // the last upsert of a version decides its path (review CF-Md4)
@@ -822,7 +822,11 @@ fn forgetting_a_path_removes_its_history_and_later_runs_do_not_restore_it() {
             },
         ],
     );
-    let last_path = rig.store.apply_batch(renamed, &ctx()).unwrap().stale_source;
+    let last_path = rig
+        .store
+        .apply_history_batch(renamed, &ctx())
+        .unwrap()
+        .stale_source;
     // an authored CHANGES is no history version: not refused (review CF-Md3)
     let commit = NodeId::new();
     let authored = WriteBatch::new(
@@ -1420,13 +1424,15 @@ fn first_live_ingest_invalidates_an_empty_forget_batch() {
     assert!(!rig.store.path_forgotten(ws.as_str(), path).unwrap());
 }
 
-fn version_upsert(id: &NodeId, path: &str) -> Op {
+fn history_upsert(id: &NodeId, kind: &str, path: &str) -> Op {
     Op::UpsertNode {
         id: id.clone(),
         node: NewNode {
-            kind: "Document".into(),
+            kind: kind.into(),
             text: path.into(),
-            props: Some(serde_json::json!({"path": path, "history": true})),
+            props: Some(
+                serde_json::json!({"path": path, "history": true, "owner": kaban_core::INGEST_OWNER}),
+            ),
             ..NewNode::default()
         },
     }
@@ -1455,13 +1461,13 @@ fn retained_version_path_guards_the_entire_batch() {
     let batch = WriteBatch::new(
         WorkspaceId::default(),
         vec![
-            version_upsert(&version, path),
-            version_upsert(&version, "allowed.md"),
+            history_upsert(&version, "Document", path),
+            history_upsert(&version, "Document", "allowed.md"),
             history_change(&commit, &version),
         ],
     );
 
-    let report = store.apply_batch(batch, &ctx()).unwrap();
+    let report = store.apply_history_batch(batch, &ctx()).unwrap();
     assert_eq!(report.stale_source, 1, "retained path is forgotten");
     assert_eq!(store.changes_head().unwrap(), before);
     assert!(store.get(&version, true).unwrap().is_none());
@@ -1564,7 +1570,7 @@ fn a_prepared_history_commit_goes_stale_when_its_target_is_hidden() {
     for mode in [ForgetMode::Archive, ForgetMode::Purge] {
         store.forget(&version, mode, &ctx()).unwrap();
         let before = store.changes_head().unwrap();
-        let result = store.apply_batch(prepared.clone(), &ctx());
+        let result = store.apply_history_batch(prepared.clone(), &ctx());
         assert!(
             result.is_ok_and(|r| r.stale_source == 1),
             "inactive target must report a stale commit"
@@ -1606,11 +1612,14 @@ fn retained_versions_obey_upsert_identity_checks() {
     let version = NodeId::parse(&ids(&store, "SELECT dst FROM \"git:CHANGES\"")[0]).unwrap();
     let path = "docs/notes.md";
     let write = |ctx: &WriteCtx, id: &NodeId| {
-        let mut batch = WriteBatch::new(ctx.workspace_id.clone(), vec![version_upsert(id, path)]);
+        let mut batch = WriteBatch::new(
+            ctx.workspace_id.clone(),
+            vec![history_upsert(id, "Document", path)],
+        );
         batch.edge_diff = kaban_core::EdgeDiff::Owned {
             producer: kaban_core::Producer::GitHistory,
         };
-        store.apply_batch(batch, ctx)
+        store.apply_history_batch(batch, ctx)
     };
     let other = WriteCtx::new(WorkspaceId::new("other"), Actor::Agent);
     let invisible = |result| matches!(result, Err(kaban_core::StoreError::NotFound(id)) if id == version.as_str());
@@ -1626,4 +1635,141 @@ fn retained_versions_obey_upsert_identity_checks() {
     ));
     store.forget(&version, ForgetMode::Purge, &ctx()).unwrap();
     assert!(invisible(write(&ctx(), &version)));
+}
+
+#[test]
+fn ordinary_batches_cannot_claim_history_production() {
+    let store = SqliteStore::open_memory().unwrap();
+    let version = NodeId::new();
+    let commit = NodeId::new();
+    let mut named = WriteBatch::new(
+        ctx().workspace_id,
+        vec![history_upsert(&version, "Document", "notes.md")],
+    );
+    named.edge_diff = kaban_core::EdgeDiff::Owned {
+        producer: kaban_core::Producer::GitHistory,
+    };
+    let stamped = WriteBatch::new(
+        ctx().workspace_id,
+        vec![
+            Op::UpsertNode {
+                id: commit.clone(),
+                node: NewNode {
+                    kind: "git:Commit".into(),
+                    ..NewNode::default()
+                },
+            },
+            history_upsert(&version, "Document", "notes.md"),
+            history_change(&commit, &version),
+        ],
+    );
+    for batch in [named, stamped] {
+        assert!(
+            matches!(store.apply_batch(batch, &ctx()), Err(kaban_core::StoreError::InvalidName(field, "reserved")) if field == "history"),
+            "ordinary batch claimed the history mark"
+        );
+        assert!(store.get(&version, true).unwrap().is_none());
+    }
+}
+
+#[test]
+fn forgotten_path_blocks_marked_rows_without_edges() {
+    let store = SqliteStore::open_memory().unwrap();
+    let path = "journal/draft.md";
+    let ws = ctx().workspace_id;
+    let seed = WriteBatch::new(
+        ws.clone(),
+        vec![history_upsert(&NodeId::new(), "Document", path)],
+    );
+    store.apply_history_batch(seed, &ctx()).unwrap();
+    kaban_ingest::forget_document(&store, &Policy::empty(), &ctx(), path).unwrap();
+    let head = store.changes_head().unwrap();
+
+    for kind in ["Chunk", "Section", "Document"] {
+        let id = NodeId::new();
+        let other = NodeId::new();
+        let batch = WriteBatch::new(
+            ws.clone(),
+            vec![
+                history_upsert(&other, "Document", "allowed.md"),
+                history_upsert(&id, kind, path),
+            ],
+        );
+        let report = store.apply_history_batch(batch, &ctx()).unwrap();
+        assert_eq!(
+            report.stale_source, 1,
+            "accepted a marked {kind} of the forgotten path"
+        );
+        assert!(store.get(&id, true).unwrap().is_none());
+        assert!(store.get(&other, true).unwrap().is_none());
+        assert_eq!(store.changes_head().unwrap(), head);
+    }
+}
+
+#[test]
+fn redacting_a_forgotten_chunks_path_cannot_enable_reactivation() {
+    let store = Arc::new(SqliteStore::open_memory().unwrap());
+    let ws = ctx().workspace_id;
+    let path = "journal/redactme.md";
+    let chunk = NodeId::new();
+    let seed = WriteBatch::new(
+        ws.clone(),
+        vec![
+            history_upsert(&NodeId::new(), "Document", path),
+            history_upsert(&chunk, "Chunk", path),
+        ],
+    );
+    store.apply_history_batch(seed, &ctx()).unwrap();
+    // A row already hidden at forget time belongs to the forgotten path too.
+    store.forget(&chunk, ForgetMode::Tombstone, &ctx()).unwrap();
+    kaban_ingest::forget_document(store.as_ref(), &Policy::empty(), &ctx(), path).unwrap();
+
+    let api = kaban_api::KabanApi::new(store.clone(), policy(), store.signer());
+    api.rescan_if_policy_changed(&tokio_util::sync::CancellationToken::new())
+        .unwrap();
+    let masked = store.get(&chunk, true).unwrap().unwrap();
+    assert_ne!(masked.props["path"], path);
+    let batch = WriteBatch::new(ws, vec![Op::Reactivate { id: chunk.clone() }]);
+    assert!(
+        matches!(store.apply_batch(batch, &ctx()), Err(kaban_core::StoreError::InvalidName(field, "forgotten")) if field == "document"),
+        "rescan enabled forgotten chunk reactivation"
+    );
+    assert!(store.get(&chunk, false).unwrap().is_none());
+}
+
+#[test]
+fn foreign_live_id_does_not_block_a_history_only_forget() {
+    let store = SqliteStore::open_memory().unwrap();
+    let path = "journal/old.md";
+    let ws = ctx().workspace_id;
+    let version = NodeId::new();
+    let seed = WriteBatch::new(ws.clone(), vec![history_upsert(&version, "Document", path)]);
+    store.apply_history_batch(seed, &ctx()).unwrap();
+
+    let live = document_id(&SourceId::new(
+        &ws,
+        &gate_path(&Policy::empty(), path).unwrap(),
+    ));
+    let foreign = WriteCtx::new(WorkspaceId::new("other"), Actor::Agent);
+    let collision = WriteBatch::new(
+        foreign.workspace_id.clone(),
+        vec![Op::UpsertNode {
+            id: live.clone(),
+            node: NewNode {
+                kind: "Document".into(),
+                text: "foreign document".into(),
+                ..NewNode::default()
+            },
+        }],
+    );
+    store.apply_batch(collision, &foreign).unwrap();
+    let rev = store.get(&live, false).unwrap().unwrap().rev;
+
+    let result = kaban_ingest::forget_document(&store, &Policy::empty(), &ctx(), path);
+    assert!(
+        result.is_ok_and(|r| r.document_id == version.as_str()),
+        "foreign row blocked history-only forget"
+    );
+    assert!(store.get(&version, false).unwrap().is_none());
+    assert_eq!(store.get(&live, false).unwrap().unwrap().rev, rev);
 }

@@ -1612,7 +1612,10 @@ impl IngestStore for SqliteStore {
             .map(|rows| u64::try_from(rows).unwrap_or_default())
     }
     fn apply_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport> {
-        self.apply_batch_impl(batch, ctx)
+        self.apply_batch_impl(batch, ctx, false)
+    }
+    fn apply_history_batch(&self, batch: WriteBatch, ctx: &WriteCtx) -> Result<BatchReport> {
+        self.apply_batch_impl(batch, ctx, true)
     }
     fn rescan(
         &self,

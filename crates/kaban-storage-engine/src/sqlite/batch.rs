@@ -186,6 +186,7 @@ impl SqliteStore {
         &self,
         mut batch: WriteBatch,
         ctx: &WriteCtx,
+        history_writer: bool,
     ) -> Result<BatchReport> {
         // every row the batch touches must belong to one tenant
         // (R2-1): refused before the transaction opens
@@ -214,7 +215,7 @@ impl SqliteStore {
                     .sql()?,
                 None => 0,
             };
-            let mut report = self.apply_batch_body(txn.conn(), ws, batch)?;
+            let mut report = self.apply_batch_ops(txn.conn(), ws, batch, history_writer)?;
             if report.stale_source == 0 {
                 if let Some(code) = &code {
                     let db = self.path.as_deref().ok_or_else(|| {
@@ -314,6 +315,14 @@ impl SqliteStore {
                 [forget_key(ws, path)],
             )
             .sql()?;
+            // Remember even already-tombstoned members. A policy rescan may later
+            // redact their path, but their IDs are immutable and globally unique.
+            tx.execute(
+                &format!("INSERT INTO index_meta(key, value)
+                    SELECT ?3 || n.id, '1' FROM node n WHERE {HISTORY_PATH}
+                    AND n.kind IN ('Document', 'Section', 'Chunk') ON CONFLICT(key) DO NOTHING"),
+                params![ws, path, super::forget::FORGOTTEN_HISTORY_PREFIX],
+            ).sql()?;
             let workspace = batch.workspace_id.clone();
             batch.ops.extend(tombstones(&roots));
             let mut report = self.apply_batch_body(tx, ws, batch)?;
@@ -353,8 +362,31 @@ impl SqliteStore {
         &self,
         tx: &Connection,
         ws: &str,
-        mut batch: WriteBatch,
+        batch: WriteBatch,
     ) -> Result<BatchReport> {
+        self.apply_batch_ops(tx, ws, batch, false)
+    }
+
+    fn apply_batch_ops(
+        &self,
+        tx: &Connection,
+        ws: &str,
+        mut batch: WriteBatch,
+        history_writer: bool,
+    ) -> Result<BatchReport> {
+        for op in &batch.ops {
+            if let Op::UpsertNode { node, .. } = op
+                && node
+                    .props
+                    .as_ref()
+                    .is_some_and(|p| p.get("history").is_some())
+                && !(history_writer
+                    && is_history(node)
+                    && matches!(node.kind.as_str(), "Document" | "Section" | "Chunk"))
+            {
+                return Err(StoreError::InvalidName("history".into(), "reserved"));
+            }
+        }
         let batch_producer = batch.edge_diff.producer();
         let stale_source = super::artifacts::stale_sources(tx, &batch)?;
         if stale_source != 0 {
@@ -373,68 +405,46 @@ impl SqliteStore {
         let scoring = edge_write::scoring_columns(tx)?;
         // node ops first, in order; the rids of upserted nodes drive the edge diff (MD-23)
         let mut upserted: Vec<i64> = Vec::new();
-        let mut targets = Vec::new();
-        let mut parts = BTreeSet::new();
-        for (src, dst, rel) in batch
+        let mut targets: BTreeSet<_> = batch
             .ops
             .iter()
-            .filter_map(|op| history_edge(op, batch_producer))
-        {
-            match rel {
-                "git:CHANGES" => targets.push(dst),
-                "PART_OF" => {
-                    parts.insert(src);
-                }
-                _ => {}
+            .filter_map(|op| history_change_target(op, batch_producer))
+            .collect();
+        // A purged target can fail an upsert before edge resolution. Check lifecycle
+        // while holding the writer lock and before any operation can touch the batch.
+        for dst in &targets {
+            let inactive: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM node WHERE id=?1 AND workspace_id=?2
+                    AND kind = 'Document' AND lifecycle != 'active')",
+                    params![dst.as_str(), ws],
+                    |r| r.get(0),
+                )
+                .sql()?;
+            if inactive {
+                return Ok(BatchReport {
+                    stale_source: 1,
+                    ..BatchReport::default()
+                });
             }
         }
-        if !targets.is_empty() {
-            // A purged target can fail an upsert before edge resolution. Check lifecycle
-            // while holding the writer lock and before any operation can touch the batch.
-            for dst in &targets {
-                let inactive: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM node WHERE id=?1 AND workspace_id=?2
-                        AND lifecycle != 'active')",
-                        params![dst.as_str(), ws],
-                        |r| r.get(0),
-                    )
-                    .sql()?;
-                if inactive {
-                    return Ok(BatchReport {
-                        stale_source: 1,
-                        ..BatchReport::default()
-                    });
-                }
-            }
+        let check_paths = history_writer || !targets.is_empty();
+        if check_paths {
             tx.execute_batch("SAVEPOINT history_nodes").sql()?;
         }
         for op in &batch.ops {
             match op {
                 Op::UpsertNode { id, node } => {
-                    if node
-                        .props
-                        .as_ref()
-                        .is_some_and(|p| p.get("history").is_some())
-                    {
-                        // Only the named producer or its own stamped graph operations can
-                        // mark membership at the trusted batch boundary.
-                        let named = batch_producer == kaban_core::Producer::GitHistory;
-                        let produced = match node.kind.as_str() {
-                            "Document" => named || targets.contains(&id),
-                            "Section" | "Chunk" => named || parts.contains(id),
-                            _ => false,
-                        };
-                        if !produced || !is_history(node) {
-                            return Err(StoreError::InvalidName("history".into(), "reserved"));
-                        }
-                    }
                     let inserted = report.inserted;
                     let rid = Self::upsert_node(tx, &tenant, id, node, None, &mut report)?;
                     // A retained history row keeps its outgoing edges as well.
-                    if !is_history(node) || report.inserted != inserted {
-                        upserted.push(rid);
+                    if is_history(node) {
+                        if report.inserted == inserted {
+                            continue;
+                        }
+                        targets.insert(id);
                     }
+                    upserted.push(rid);
                 }
                 // the `ForgetMode::Tombstone` path: lifecycle only, no event, edges kept;
                 // already tombstoned or purged is a no-op (WD-3), unknown is `NotFound`; a
@@ -479,7 +489,7 @@ impl SqliteStore {
                 Op::UpsertEdge { .. } => {}
             }
         }
-        if !targets.is_empty() {
+        if check_paths {
             let stale_source = forgotten_versions(tx, ws, &targets)?;
             if stale_source != 0 {
                 tx.execute_batch("ROLLBACK TO history_nodes; RELEASE history_nodes")
@@ -675,12 +685,9 @@ pub(super) fn is_history(node: &kaban_core::NewNode) -> bool {
 }
 
 /// The history producer's edges carry its stamp, or inherit the batch's producer.
-fn history_edge(op: &Op, batch_producer: kaban_core::Producer) -> Option<(&NodeId, &NodeId, &str)> {
+fn history_change_target(op: &Op, batch_producer: kaban_core::Producer) -> Option<&NodeId> {
     let Op::UpsertEdge {
-        src,
-        dst,
-        rel,
-        props,
+        dst, rel, props, ..
     } = op
     else {
         return None;
@@ -691,11 +698,11 @@ fn history_edge(op: &Op, batch_producer: kaban_core::Producer) -> Option<(&NodeI
         .and_then(serde_json::Value::as_str)
         .and_then(kaban_core::Producer::parse)
         .unwrap_or(batch_producer);
-    (producer == kaban_core::Producer::GitHistory).then_some((src, dst, rel))
+    (producer == kaban_core::Producer::GitHistory && rel == "git:CHANGES").then_some(dst)
 }
 
 /// Read the path actually retained by the node operations, inside their transaction.
-fn forgotten_versions(tx: &Connection, ws: &str, targets: &[&NodeId]) -> Result<u32> {
+fn forgotten_versions(tx: &Connection, ws: &str, targets: &BTreeSet<&NodeId>) -> Result<u32> {
     let mut forgotten = 0;
     for dst in targets {
         let path = tx
