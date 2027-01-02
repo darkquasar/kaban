@@ -2976,8 +2976,8 @@
   ],
   "inputs": {
     ".cargo/config.toml": "f2e2fc8a56c1cf62697357291c53fe0321748664ac3abf68cce3f5c6970f06e5",
-    "Cargo.lock": "b166cc6e2c426bb6c981b9d167a76217a62b2aa40823b960cceef0a3b0e8c5f7",
-    "Cargo.toml": "3ee5c25723464f3adc0efca6d610ea8173998272b39687b6fb915a02e7dd2f95",
+    "Cargo.lock": "22675789ff1a4f3d14b0c164b27c49a82374aff636dca4c8dfdf2ffa58d67f31",
+    "Cargo.toml": "31ca71b87222b0c7bda5c0ea148c2e0554ef359bb8a7eca108e9bc9e350a7058",
     "crates/kaban-api/Cargo.toml": "177973cfb127fb2b0efa9327a4932a8a4055eb2698befab35272f27c914105b1",
     "crates/kaban-codegraph/Cargo.toml": "02bb34c92697074a1d030729f10edda327060dd17f6d9d34ccc581c592397bb3",
     "crates/kaban-core/Cargo.toml": "5378550d96b113f15559a4f8c7a38f4e0d2f26dcc1b644d9c640baf05af72e7d",

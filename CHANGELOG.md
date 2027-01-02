@@ -1,11 +1,9 @@
 # Changelog
 
-## Unreleased — 3.0.0 candidate
+## 4.0.0
 
-- Native Apple Silicon support and focused macOS CI.
-- Four full-profile package targets with PDF and Markdown splitting, exact notices,
-  extracted-binary checks and unsigned/ad-hoc macOS installation instructions.
-- External language producers remain separate installs; source defaults stay lean.
+- Breaking: the database schema version is 15. A database written by 3.0.0 is refused and
+  left unchanged; no upgrade path exists, so create a fresh project and re-ingest.
 - Code layers in the project database: `kaban-index index --db <kaban.db>` imports the
   checked-out commit as one layer over its parent's, into the workspace `--workspace`
   names (default: the repository root's name) as the actor `--actor-id` names. One
@@ -28,6 +26,13 @@
 - A code import runs under its own deadline, `catalog.code_import_deadline_ms` (default
   five minutes), separate from `catalog.maintenance_deadline_ms`; `kaban-index` prints
   the import's size and that limit before it starts, and a refusal names the key.
+
+## 3.0.0
+
+- Native Apple Silicon support and focused macOS CI.
+- Four full-profile package targets with PDF and Markdown splitting, exact notices,
+  extracted-binary checks and unsigned/ad-hoc macOS installation instructions.
+- External language producers remain separate installs; source defaults stay lean.
 
 
 - SQLite storage, Tantivy text search, document ingestion and governance.

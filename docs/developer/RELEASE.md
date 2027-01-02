@@ -1,6 +1,6 @@
 # Full-profile Linux and Apple Silicon packages
 
-The workspace version is **3.0.0**. See the
+The workspace version is **4.0.0**. See the
 [releases page](https://github.com/darkquasar/kaban/releases) for available downloads.
 The historical [3.0.0-alpha.1 Linux prerelease](https://github.com/darkquasar/kaban/releases/tag/v3.0.0-alpha.1)
 uses a different lean Linux profile. Publication requires the authorized release
@@ -39,7 +39,7 @@ Choose your target from the table. For example, on Apple Silicon, after stable
 publication:
 
 ```sh
-version=3.0.0
+version=4.0.0
 target=aarch64-apple-darwin
 archive="kaban-v$version-$target.tar.gz"
 base="https://github.com/darkquasar/kaban/releases/download/v$version"
@@ -105,9 +105,9 @@ Hooks are source scripts, not archive executables. After the version tag exists,
 download the matching source archive without building Rust:
 
 ```sh
-curl -fL https://github.com/darkquasar/kaban/archive/refs/tags/v3.0.0.tar.gz \
-  -o kaban-v3.0.0-source.tar.gz
-tar -xzf kaban-v3.0.0-source.tar.gz
+curl -fL https://github.com/darkquasar/kaban/archive/refs/tags/v4.0.0.tar.gz \
+  -o kaban-v4.0.0-source.tar.gz
+tar -xzf kaban-v4.0.0-source.tar.gz
 ```
 
 Follow that source's `hooks/README.md` and host instructions: copy Claude's
